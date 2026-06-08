@@ -4,7 +4,7 @@ mod database;
 mod shared;
 mod tracing_init;
 
-use crate::commands::commands::get_grouped_data;
+use crate::commands::commands::{get_grouped_data, get_icons};
 use crate::commands::autostart::{get_autostart_status, set_autostart};
 use crate::core::collector::run_collector;
 use crate::database::database as db;
@@ -34,7 +34,7 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            greet, get_grouped_data, set_autostart, get_autostart_status
+            greet, get_grouped_data, set_autostart, get_autostart_status, get_icons
         ])
         .setup(|app| {
             db::init_database(&app.handle())?;

@@ -40,11 +40,7 @@ pub async fn run_collector(app: AppHandle) {
                 .to_string_lossy()
                 .to_string(),
         );
-        debug!(
-            "Audio playing {} : {:?}",
-            audio_playing_apps.len(),
-            audio_playing_apps
-        );
+        debug!("Audio playing {} : {:?}", audio_playing_apps.len(), audio_playing_apps);
 
         let entry = match get_latest_entry() {
             Ok(Some(mut entry))
