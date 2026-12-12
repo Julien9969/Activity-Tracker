@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ActivityTracker - Settings</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;600;700&amp;family=JetBrains+Mono:wght@500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    "colors": {
+                        "tertiary-fixed-dim": "#ffb596",
+                        "on-surface": "#e1e2ed",
+                        "on-secondary-container": "#00311f",
+                        "on-primary-fixed-variant": "#003ea8",
+                        "on-tertiary": "#581e00",
+                        "primary": "#b4c5ff",
+                        "secondary": "#4edea3",
+                        "surface-tint": "#b4c5ff",
+                        "surface-container-low": "#191b23",
+                        "inverse-surface": "#e1e2ed",
+                        "secondary-container": "#00a572",
+                        "surface-container-lowest": "#0c0e16",
+                        "error-container": "#93000a",
+                        "primary-container": "#2563eb",
+                        "on-secondary-fixed-variant": "#005236",
+                        "tertiary-container": "#bc4800",
+                        "background": "#11131b",
+                        "secondary-fixed-dim": "#4edea3",
+                        "on-secondary-fixed": "#002113",
+                        "on-tertiary-container": "#ffede6",
+                        "on-error": "#690005",
+                        "surface-bright": "#373942",
+                        "tertiary-fixed": "#ffdbcd",
+                        "on-primary": "#002a78",
+                        "on-surface-variant": "#c3c6d7",
+                        "on-tertiary-fixed": "#360f00",
+                        "primary-fixed-dim": "#b4c5ff",
+                        "on-secondary": "#003824",
+                        "outline-variant": "#434655",
+                        "on-primary-container": "#eeefff",
+                        "surface-container-highest": "#32343d",
+                        "tertiary": "#ffb596",
+                        "surface-container": "#1d1f27",
+                        "secondary-fixed": "#6ffbbe",
+                        "surface-dim": "#11131b",
+                        "on-background": "#e1e2ed",
+                        "error": "#ffb4ab",
+                        "inverse-primary": "#0053db",
+                        "surface-variant": "#32343d",
+                        "outline": "#8d90a0",
+                        "inverse-on-surface": "#2e3039",
+                        "primary-fixed": "#dbe1ff",
+                        "on-error-container": "#ffdad6",
+                        "on-tertiary-fixed-variant": "#7d2d00",
+                        "surface-container-high": "#282a32",
+                        "surface": "#11131b",
+                        "on-primary-fixed": "#00174b",
+                        "panel-border": "#334155",
+                        "panel-bg": "#1E293B",
+                        "bg-base": "#0F172A",
+                        "focus-ring": "#2563EB"
+                    },
+                    "borderRadius": {
+                        "DEFAULT": "0.125rem",
+                        "lg": "0.25rem",
+                        "xl": "0.5rem",
+                        "full": "0.75rem"
+                    },
+                    "spacing": {
+                        "gutter": "16px",
+                        "unit": "4px",
+                        "card-padding": "20px",
+                        "stack-md": "16px",
+                        "stack-sm": "8px",
+                        "margin": "24px"
+                    },
+                    "fontFamily": {
+                        "display-lg": ["Geist"],
+                        "title-sm": ["Geist"],
+                        "label-caps": ["Geist"],
+                        "body-sm": ["Geist"],
+                        "mono-data": ["JetBrains Mono"],
+                        "headline-md": ["Geist"],
+                        "body-md": ["Geist"]
+                    },
+                    "fontSize": {
+                        "display-lg": ["48px", { "lineHeight": "1.1", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+                        "title-sm": ["18px", { "lineHeight": "1.4", "fontWeight": "600" }],
+                        "label-caps": ["11px", { "lineHeight": "1", "letterSpacing": "0.05em", "fontWeight": "700" }],
+                        "body-sm": ["13px", { "lineHeight": "1.5", "fontWeight": "400" }],
+                        "mono-data": ["14px", { "lineHeight": "1", "fontWeight": "500" }],
+                        "headline-md": ["24px", { "lineHeight": "1.2", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+                        "body-md": ["14px", { "lineHeight": "1.6", "fontWeight": "400" }]
+                    }
+                }
+            }
+        }
+    </script>
+<style>
+        body {
+            background-color: #0F172A;
+            color: #e1e2ed;
+        }
+        .material-symbols-outlined {
+            font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+        }
+        /* Custom Toggle Switch Styles */
+        .toggle-checkbox:checked {
+            right: 0;
+            border-color: #2563EB;
+        }
+        .toggle-checkbox:checked + .toggle-label {
+            background-color: #2563EB;
+        }
+        .toggle-checkbox:checked + .toggle-label:after {
+            transform: translateX(100%);
+            border-color: white;
+        }
+        .toggle-label {
+            width: 3rem;
+            height: 1.5rem;
+            background-color: #334155;
+            border-radius: 9999px;
+            position: relative;
+            cursor: pointer;
+            transition: background-color 0.2s ease-in-out;
+        }
+        .toggle-label:after {
+            content: '';
+            position: absolute;
+            top: 0.125rem;
+            left: 0.125rem;
+            width: 1.25rem;
+            height: 1.25rem;
+            background-color: white;
+            border-radius: 50%;
+            transition: transform 0.2s ease-in-out;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+        }
+        
+        /* Custom Range Slider */
+        input[type=range] {
+            -webkit-appearance: none;
+            width: 100%;
+            background: transparent;
+        }
+        input[type=range]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            height: 16px;
+            width: 16px;
+            border-radius: 50%;
+            background: #2563EB;
+            cursor: pointer;
+            margin-top: -6px;
+            box-shadow: 0 0 0 2px #0F172A;
+        }
+        input[type=range]::-webkit-slider-runnable-track {
+            width: 100%;
+            height: 4px;
+            cursor: pointer;
+            background: #334155;
+            border-radius: 2px;
+        }
+        input[type=range]:focus::-webkit-slider-runnable-track {
+            background: #434655;
+        }
+    </style>
+</head>
+<body class="font-body-md min-h-screen flex flex-col">
+<!-- TopAppBar -->
+<header class="bg-surface dark:bg-surface border-b border-outline-variant flex items-center justify-between px-margin h-16 w-full flex-shrink-0">
+<div class="flex items-center gap-gutter">
+<div class="font-display-lg text-[24px] font-bold text-primary dark:text-primary tracking-tight">ActivityTracker</div>
+<nav class="hidden md:flex gap-stack-md ml-8">
+<a class="font-title-sm text-title-sm text-on-surface-variant hover:text-primary transition-all" href="#">File</a>
+<a class="font-title-sm text-title-sm text-on-surface-variant hover:text-primary transition-all" href="#">Options</a>
+<a class="font-title-sm text-title-sm text-on-surface-variant hover:text-primary transition-all" href="#">View</a>
+<a class="font-title-sm text-title-sm text-on-surface-variant hover:text-primary transition-all" href="#">Profiles</a>
+</nav>
+</div>
+<div class="flex items-center gap-stack-sm">
+<button aria-label="dark_mode" class="p-2 text-on-surface-variant hover:text-primary transition-all rounded-full hover:bg-surface-container-high">
+<span class="material-symbols-outlined" data-icon="dark_mode">dark_mode</span>
+</button>
+<button aria-label="notifications" class="p-2 text-on-surface-variant hover:text-primary transition-all rounded-full hover:bg-surface-container-high">
+<span class="material-symbols-outlined" data-icon="notifications">notifications</span>
+</button>
+<button aria-label="sync" class="p-2 text-on-surface-variant hover:text-primary transition-all rounded-full hover:bg-surface-container-high">
+<span class="material-symbols-outlined" data-icon="sync">sync</span>
+</button>
+<div class="ml-4 h-8 w-8 rounded-full bg-primary-container overflow-hidden border border-outline-variant">
+<img alt="User profile" class="w-full h-full object-cover" data-alt="A close up portrait of a young professional woman with light skin and dark hair pulled back. She is looking slightly off camera with a neutral, calm expression. The background is a soft, out of focus dark grey. The lighting is studio quality, highlighting her features softly. The overall aesthetic fits a modern, professional application profile placeholder." src="https://lh3.googleusercontent.com/aida-public/AB6AXuC5AJVlliAyHOpPwO3vAdRJ8-4pL3Q_C23lk0fjj9DhB3sfKZb6fOIrl6lAY7s7MThxnAklSHhlgK7-KSnlWT2b18nQmpSaC8Sho62-uUIYFKBa5UzKdtwKPTyHwcWo3M8Z3HXglJb-iWXqrfrGpmnkyfaFBB3r2cBwPwQONXkEhlEMEG0lmdEzWhmeDQ7xWBVDMgQOrYfxRZp49ze8zwgSvV5A9mGFMNfxHUNN2KN5QraErHDlhJH8Y1sMRe2AU8mq5zgThsU0wxY"/>
+</div>
+</div>
+</header>
+<div class="flex flex-1 overflow-hidden">
+<!-- SideNavBar -->
+<aside class="hidden md:flex flex-col h-full w-64 bg-surface-container dark:bg-surface-container border-r border-outline-variant py-margin gap-stack-md flex-shrink-0">
+<div class="px-margin mb-4 flex flex-col gap-1">
+<span class="font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider">Pro Edition</span>
+</div>
+<nav class="flex-1 flex flex-col gap-2 px-gutter">
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
+<span class="font-body-md font-medium">Dashboard</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="apps">apps</span>
+<span class="font-body-md font-medium">Apps</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="history">history</span>
+<span class="font-body-md font-medium">Timeline</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="bar_chart">bar_chart</span>
+<span class="font-body-md font-medium">Reports</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-primary dark:text-primary font-bold border-r-2 border-primary bg-surface-container-high" href="#">
+<span class="material-symbols-outlined" data-icon="settings" data-weight="fill" style="font-variation-settings: 'FILL' 1;">settings</span>
+<span class="font-body-md font-medium">Settings</span>
+</a>
+</nav>
+</aside>
+<!-- Main Content -->
+<main class="flex-1 overflow-y-auto p-margin">
+<div class="max-w-5xl mx-auto">
+<header class="mb-8">
+<h1 class="font-headline-md text-headline-md text-on-surface mb-2">Settings</h1>
+<p class="font-body-md text-on-surface-variant">Configure your tracking preferences, privacy options, and application behavior.</p>
+</header>
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-gutter">
+<!-- Left Column: Tracking & Goals -->
+<div class="lg:col-span-7 flex flex-col gap-gutter">
+<!-- Tracking Rules Panel -->
+<section class="bg-panel-bg border border-panel-border rounded-xl p-card-padding">
+<div class="flex items-center gap-3 mb-6 pb-4 border-b border-panel-border">
+<span class="material-symbols-outlined text-primary" data-icon="rule">rule</span>
+<h2 class="font-title-sm text-title-sm text-on-surface">Tracking Rules</h2>
+</div>
+<div class="flex flex-col gap-6">
+<!-- Setting Item -->
+<div class="flex items-start justify-between">
+<div class="pr-4">
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Active Window Tracking</h3>
+<p class="font-body-sm text-on-surface-variant">Log time only for the application currently in focus.</p>
+</div>
+<div class="relative inline-block w-12 mr-2 align-middle select-none transition duration-200 ease-in mt-1">
+<input checked="" class="toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer z-10 opacity-0" id="toggle_active_window" name="toggle_active_window" type="checkbox"/>
+<label class="toggle-label block overflow-hidden h-6 rounded-full bg-panel-border cursor-pointer" for="toggle_active_window"></label>
+</div>
+</div>
+<!-- Setting Item -->
+<div class="flex flex-col gap-3">
+<div class="flex items-start justify-between">
+<div class="pr-4">
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Idle Timeout</h3>
+<p class="font-body-sm text-on-surface-variant">Stop tracking after a period of no mouse or keyboard input.</p>
+</div>
+<span class="font-mono-data text-mono-data text-primary bg-primary/10 px-2 py-1 rounded">5 min</span>
+</div>
+<div class="w-full px-2">
+<input class="w-full h-1 bg-panel-border rounded-lg appearance-none cursor-pointer" max="60" min="1" type="range" value="5"/>
+<div class="flex justify-between text-label-caps font-label-caps text-on-surface-variant mt-2 px-1">
+<span>1m</span>
+<span>15m</span>
+<span>30m</span>
+<span>60m</span>
+</div>
+</div>
+</div>
+<!-- Setting Item -->
+<div class="flex flex-col gap-3">
+<div>
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Excluded Applications</h3>
+<p class="font-body-sm text-on-surface-variant">Applications listed here will not be tracked.</p>
+</div>
+<div class="bg-bg-base border border-panel-border rounded-lg p-3 flex flex-wrap gap-2">
+<span class="inline-flex items-center gap-1 px-3 py-1 bg-surface-container-high border border-outline-variant rounded-full font-body-sm text-on-surface">
+                                            Spotify.exe
+                                            <button class="text-on-surface-variant hover:text-error transition-colors"><span class="material-symbols-outlined text-[16px]" data-icon="close">close</span></button>
+</span>
+<span class="inline-flex items-center gap-1 px-3 py-1 bg-surface-container-high border border-outline-variant rounded-full font-body-sm text-on-surface">
+                                            Calculator.exe
+                                            <button class="text-on-surface-variant hover:text-error transition-colors"><span class="material-symbols-outlined text-[16px]" data-icon="close">close</span></button>
+</span>
+<button class="inline-flex items-center gap-1 px-3 py-1 border border-dashed border-outline-variant rounded-full font-body-sm text-primary hover:bg-primary/10 transition-colors">
+<span class="material-symbols-outlined text-[16px]" data-icon="add">add</span> Add App
+                                        </button>
+</div>
+</div>
+</div>
+</section>
+<!-- Goals Panel -->
+<section class="bg-panel-bg border border-panel-border rounded-xl p-card-padding">
+<div class="flex items-center gap-3 mb-6 pb-4 border-b border-panel-border">
+<span class="material-symbols-outlined text-secondary" data-icon="flag">flag</span>
+<h2 class="font-title-sm text-title-sm text-on-surface">Daily Goals &amp; Limits</h2>
+</div>
+<div class="flex flex-col gap-4">
+<div class="bg-bg-base border border-panel-border rounded-lg p-4 flex items-center justify-between hover:bg-surface-container-high transition-colors">
+<div class="flex items-center gap-4">
+<div class="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center text-primary">
+<span class="material-symbols-outlined" data-icon="work">work</span>
+</div>
+<div>
+<h4 class="font-body-md font-semibold text-on-surface">Productive Work</h4>
+<p class="font-body-sm text-on-surface-variant">Target minimum active time</p>
+</div>
+</div>
+<div class="flex items-center gap-3">
+<input class="bg-panel-bg border border-panel-border rounded text-center w-20 py-1 font-mono-data text-on-surface focus:outline-none focus:ring-1 focus:ring-focus-ring" type="text" value="06:00"/>
+<span class="font-body-sm text-on-surface-variant">hrs</span>
+</div>
+</div>
+<div class="bg-bg-base border border-panel-border rounded-lg p-4 flex items-center justify-between hover:bg-surface-container-high transition-colors">
+<div class="flex items-center gap-4">
+<div class="w-10 h-10 rounded-full bg-error/20 flex items-center justify-center text-error">
+<span class="material-symbols-outlined" data-icon="sports_esports">sports_esports</span>
+</div>
+<div>
+<h4 class="font-body-md font-semibold text-on-surface">Entertainment Limit</h4>
+<p class="font-body-sm text-on-surface-variant">Maximum allowed time</p>
+</div>
+</div>
+<div class="flex items-center gap-3">
+<input class="bg-panel-bg border border-panel-border rounded text-center w-20 py-1 font-mono-data text-on-surface focus:outline-none focus:ring-1 focus:ring-focus-ring" type="text" value="02:00"/>
+<span class="font-body-sm text-on-surface-variant">hrs</span>
+</div>
+</div>
+<button class="w-full py-3 mt-2 border border-dashed border-panel-border rounded-lg text-primary hover:bg-primary/5 transition-colors font-body-md flex items-center justify-center gap-2">
+<span class="material-symbols-outlined" data-icon="add_circle">add_circle</span>
+                                    Create New Goal
+                                </button>
+</div>
+</section>
+</div>
+<!-- Right Column: Privacy & General -->
+<div class="lg:col-span-5 flex flex-col gap-gutter">
+<!-- Privacy Panel -->
+<section class="bg-panel-bg border border-panel-border rounded-xl p-card-padding">
+<div class="flex items-center gap-3 mb-6 pb-4 border-b border-panel-border">
+<span class="material-symbols-outlined text-tertiary-fixed-dim" data-icon="shield">shield</span>
+<h2 class="font-title-sm text-title-sm text-on-surface">Privacy &amp; Data</h2>
+</div>
+<div class="flex flex-col gap-6">
+<div class="flex items-start justify-between">
+<div class="pr-4">
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Local Storage Only</h3>
+<p class="font-body-sm text-on-surface-variant">Keep all tracking data strictly on this device.</p>
+</div>
+<div class="relative inline-block w-12 mr-2 align-middle select-none mt-1">
+<input checked="" class="toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer z-10 opacity-0" id="toggle_local" name="toggle_local" type="checkbox"/>
+<label class="toggle-label block overflow-hidden h-6 rounded-full bg-panel-border cursor-pointer" for="toggle_local"></label>
+</div>
+</div>
+<div class="flex items-start justify-between">
+<div class="pr-4">
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Data Encryption</h3>
+<p class="font-body-sm text-on-surface-variant">Encrypt local database using AES-256.</p>
+</div>
+<div class="relative inline-block w-12 mr-2 align-middle select-none mt-1">
+<input checked="" class="toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer z-10 opacity-0" id="toggle_encrypt" name="toggle_encrypt" type="checkbox"/>
+<label class="toggle-label block overflow-hidden h-6 rounded-full bg-panel-border cursor-pointer" for="toggle_encrypt"></label>
+</div>
+</div>
+<div class="pt-4 border-t border-panel-border flex flex-col gap-3">
+<h3 class="font-body-md font-semibold text-on-surface">Data Management</h3>
+<div class="flex gap-3">
+<button class="flex-1 px-4 py-2 bg-surface-container-high border border-panel-border hover:border-outline-variant rounded font-body-md text-on-surface transition-colors">Export Data</button>
+<button class="flex-1 px-4 py-2 border border-error/50 text-error hover:bg-error/10 rounded font-body-md transition-colors">Clear History</button>
+</div>
+</div>
+</div>
+</section>
+<!-- General Panel -->
+<section class="bg-panel-bg border border-panel-border rounded-xl p-card-padding">
+<div class="flex items-center gap-3 mb-6 pb-4 border-b border-panel-border">
+<span class="material-symbols-outlined text-outline" data-icon="tune">tune</span>
+<h2 class="font-title-sm text-title-sm text-on-surface">General</h2>
+</div>
+<div class="flex flex-col gap-6">
+<div class="flex flex-col gap-2">
+<label class="font-body-md font-semibold text-on-surface">Theme Preference</label>
+<div class="grid grid-cols-3 gap-2">
+<button class="p-3 border border-panel-border rounded bg-bg-base text-on-surface-variant hover:text-on-surface hover:border-outline flex flex-col items-center gap-2 transition-colors">
+<span class="material-symbols-outlined" data-icon="light_mode">light_mode</span>
+<span class="font-body-sm">Light</span>
+</button>
+<button class="p-3 border border-primary rounded bg-primary/10 text-primary flex flex-col items-center gap-2 transition-colors">
+<span class="material-symbols-outlined" data-icon="dark_mode">dark_mode</span>
+<span class="font-body-sm">Dark</span>
+</button>
+<button class="p-3 border border-panel-border rounded bg-bg-base text-on-surface-variant hover:text-on-surface hover:border-outline flex flex-col items-center gap-2 transition-colors">
+<span class="material-symbols-outlined" data-icon="desktop_windows">desktop_windows</span>
+<span class="font-body-sm">System</span>
+</button>
+</div>
+</div>
+<div class="flex items-start justify-between">
+<div class="pr-4">
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Launch on Startup</h3>
+<p class="font-body-sm text-on-surface-variant">Start tracking silently when OS boots.</p>
+</div>
+<div class="relative inline-block w-12 mr-2 align-middle select-none mt-1">
+<input checked="" class="toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer z-10 opacity-0" id="toggle_startup" name="toggle_startup" type="checkbox"/>
+<label class="toggle-label block overflow-hidden h-6 rounded-full bg-panel-border cursor-pointer" for="toggle_startup"></label>
+</div>
+</div>
+<div class="flex items-start justify-between">
+<div class="pr-4">
+<h3 class="font-body-md font-semibold text-on-surface mb-1">Hardware Acceleration</h3>
+<p class="font-body-sm text-on-surface-variant">Use GPU for smoother UI rendering.</p>
+</div>
+<div class="relative inline-block w-12 mr-2 align-middle select-none mt-1">
+<input class="toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer z-10 opacity-0" id="toggle_hw" name="toggle_hw" type="checkbox"/>
+<label class="toggle-label block overflow-hidden h-6 rounded-full bg-panel-border cursor-pointer" for="toggle_hw"></label>
+</div>
+</div>
+</div>
+</section>
+<!-- Save Actions -->
+<div class="flex justify-end gap-4 mt-4">
+<button class="px-6 py-2 border border-panel-border text-on-surface hover:bg-surface-container-high rounded-lg font-body-md transition-colors">Discard</button>
+<button class="px-6 py-2 bg-primary-container text-white hover:bg-inverse-primary rounded-lg font-body-md font-semibold transition-colors">Save Changes</button>
+</div>
+</div>
+</div>
+</div>
+</main>
+</div>
+</body></html>

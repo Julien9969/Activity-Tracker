@@ -175,3 +175,49 @@ pub fn get_grouped_entry(
 
     Ok(entries)
 }
+
+pub fn get_icon_path_for_process(
+    process_path: &str,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let conn = DB
+        .get()
+        .expect("Database not initialized")
+        .lock()
+        .unwrap();
+
+    let mut stmt = conn.prepare("SELECT icon_path FROM icons_entries WHERE process_path = ?")?;
+    let res = stmt.query_row(params![process_path], |row| Ok(row.get::<_, String>(0)?));
+
+    match res {
+        Ok(p) => Ok(Some(PathBuf::from(p))),
+        Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(Box::new(e)),
+    }
+}
+
+pub fn upsert_icon_entry(
+    process_path: &str,
+    icon_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = DB
+        .get()
+        .expect("Database not initialized")
+        .lock()
+        .unwrap();
+
+    let icon_path_str = icon_path.to_str().unwrap_or_default();
+
+    let rows = conn.execute(
+        "UPDATE icons_entries SET icon_path = ? WHERE process_path = ?",
+        params![icon_path_str, process_path],
+    )?;
+
+    if rows == 0 {
+        conn.execute(
+            "INSERT INTO icons_entries(process_path, icon_path) VALUES (?, ?)",
+            params![process_path, icon_path_str],
+        )?;
+    }
+
+    Ok(())
+}
