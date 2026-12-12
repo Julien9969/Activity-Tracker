@@ -14,6 +14,9 @@
     ZoomOut,
   } from "@lucide/svelte";
   import CalendarInput from "$lib/components/Calendar-input.svelte";
+    import { onMount } from "svelte";
+    import type { GroupedEntry } from "$lib/services/activityDataService";
+    import { invoke } from "@tauri-apps/api/core";
 
   type IconComponent = typeof Code;
 
@@ -25,7 +28,7 @@
     icon: IconComponent;
     iconClass: string;
     iconBgClass: string;
-    dotClass: string;
+    dotClass: string; // TODO categorize by color
     borderClass: string;
     durationClass: string;
     isIdle?: boolean;
@@ -93,11 +96,108 @@
       borderClass: "border-indigo-400/40",
       durationClass: "text-indigo-400",
     },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
+    {
+      time: "13:02",
+      app: "Discord",
+      detail: "#engineering-team - Chatting",
+      duration: "15m",
+      icon: MessageCircle,
+      iconClass: "text-indigo-400",
+      iconBgClass: "bg-indigo-950/40",
+      dotClass: "bg-indigo-400",
+      borderClass: "border-indigo-400/40",
+      durationClass: "text-indigo-400",
+    },
   ];
+  
+  type IconEntry = {
+    process_path: String,
+    icon_path: string,
+}
 
+  let icons: IconEntry[] = [];
   const dayLabel = "Today, Oct 26";
   const zoomLevel = 100;
   const currentIndicatorTop = "85%";
+
+  onMount(async () => {
+    icons = await invoke<IconEntry[]>("get_icons", {
+      date: new Date().toISOString(),
+    });
+    console.log("Received icons:", icons);
+  });
 </script>
 
 <main class="flex-1 bg-background">
@@ -114,6 +214,7 @@
       <CalendarInput />
     </header>
 
+    <!-- Zoom Controls / details views -->
     <!-- <div
         class="inline-flex items-center gap-2 rounded-lg border bg-card p-1 shadow-sm"
       >
@@ -132,7 +233,7 @@
       </div> -->
 
     <Card.Root class="flex min-h-130 flex-1 overflow-hidden">
-      <Card.Header class="pb-3">
+      <Card.Header>
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <Card.Title>Day Timeline</Card.Title>
@@ -146,33 +247,33 @@
           </Badge>
         </div>
       </Card.Header>
-      <Separator />
-      <Card.Content class="relative flex flex-1 flex-col gap-4 pb-6 pt-4">
+      <Card.Content class="relative flex flex-1 flex-col gap-4 pb-6">
         <div
           class="flex border-b border-border/60 pb-2 text-xs font-medium text-muted-foreground"
         >
-          <div class="w-20 shrink-0 text-right pr-4">Time</div>
-          <div class="flex flex-1 justify-between px-4">
+          <div class="shrink-0 text-right pr-1">Time</div>
+          <div class="flex flex-1 justify-between pl-18 px-4">
             <span>Application</span>
             <span>Duration</span>
           </div>
         </div>
 
-        <div class="relative flex-1 overflow-y-auto pr-2">
-          <div
-            class="absolute left-[88px] top-0 h-full w-px bg-border/70"
+        <div class="relative flex-1 pr-2">
+          <!-- vertical line -->
+          <div 
+            class="absolute left-12 top-0 h-full w-px bg-border/70"
           ></div>
-          <div class="relative flex flex-col gap-4">
+          <div class="relative flex flex-col">
             {#each timelineEntries as entry}
               <div
                 class={`group relative flex gap-4 ${entry.isIdle ? "opacity-70" : ""}`}
               >
                 <div
-                  class="w-20 shrink-0 text-right pr-2 pt-3 font-mono text-xs text-muted-foreground group-hover:text-foreground"
+                  class="w-8 shrink-0 text-right pr-2 pt-3 font-mono text-xs text-muted-foreground group-hover:text-foreground"
                 >
                   {entry.time}
                 </div>
-                <div class="relative flex w-4 justify-center">
+                <div class="flex pl-4 w-8 justify-center">
                   <div
                     class={`absolute top-4 size-3 rounded-full ${entry.dotClass} ring-4 ring-background`}
                   ></div>
@@ -207,7 +308,7 @@
                     </div>
                     <Badge
                       variant={entry.isIdle ? "outline" : "secondary"}
-                      class={`min-w-[72px] justify-center font-mono text-xs ${
+                      class={`min-w-18 justify-center font-mono text-xs ${
                         entry.durationClass
                       }`}
                     >
@@ -219,17 +320,19 @@
             {/each}
           </div>
 
-          <div
-            class="pointer-events-none absolute left-[88px] flex w-full items-center"
+
+          <!-- Horizontal indicator -->
+          <!-- <div
+            class="pointer-events-none absolute left-22 flex w-full items-center"
             style={`top: ${currentIndicatorTop};`}
           >
             <div
-              class="size-3 -ml-[5px] rounded-full bg-destructive ring-2 ring-background shadow-[0_0_10px_rgba(220,38,38,0.4)]"
+              class="size-3 -ml-1.25 rounded-full bg-destructive ring-2 ring-background shadow-[0_0_10px_rgba(220,38,38,0.4)]"
             ></div>
             <div
               class="h-px w-full bg-destructive/80 shadow-[0_0_8px_rgba(220,38,38,0.3)]"
             ></div>
-          </div>
+          </div> -->
         </div>
       </Card.Content>
     </Card.Root>

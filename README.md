@@ -56,3 +56,8 @@ npm run check
 
 - `src/` SvelteKit app
 - `src-tauri/` Tauri (Rust) backend
+
+
+# TODO 
+total time on hover calendar 
+snooze

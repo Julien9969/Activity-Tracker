@@ -2,6 +2,9 @@ use std::path::PathBuf;
 use crate::shared::paths;
 use crate::shared::structs::{GroupedEntry, IconEntry};
 use tracing::{debug, info, warn};
+use blake3;
+use std::error::Error;
+use crate::database::database as database;
 
 
 fn verify_create_assets_dir() -> std::io::Result<PathBuf> {
@@ -45,14 +48,32 @@ fn copy_app_icon(app_path: &str, dest_path: &PathBuf) {
 fn extract_app_icon(app_path: &str) -> std::path::PathBuf {
     let assets_path = verify_create_assets_dir().expect("Failed to create assets directory");
 
-    let app_name = std::path::Path::new(app_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("default_icon");
+    // Check DB cache first
+    match database::get_icon_path_for_process(app_path) {
+        Ok(Some(p)) => {
+            if p.exists() {
+                info!("Using cached icon for {} -> {}", app_path, p.display());
+                return p;
+            }
+        }
+        Ok(None) => {}
+        Err(e) => warn!("Error checking icon cache: {}", e),
+    }
 
-    let icon_path = assets_path.join(format!("{}.png", app_name));
+    // Use a hash of the full process path to avoid collisions
+    let id = blake3::hash(app_path.as_bytes()).to_hex();
+    let icon_path = assets_path.join(format!("{}.png", id));
+
     if !icon_path.exists() {
         copy_app_icon(app_path, &icon_path);
+
+        if icon_path.exists() {
+            if let Err(e) = database::upsert_icon_entry(app_path, &icon_path) {
+                warn!("Failed to upsert icon entry: {}", e);
+            }
+        } else {
+            warn!("Icon extraction failed for {} -> {}", app_path, icon_path.display());
+        }
     }
 
     icon_path
