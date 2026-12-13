@@ -16,6 +16,7 @@ describe("fetchSettings", () => {
       excludedTitlePatterns: ["confidential"],
       recordWindowTitles: false,
       fullscreenAndAudioCountAsActive: true,
+      retentionDays: 30,
     };
     const calls: Array<{ cmd: string; args: unknown }> = [];
     mockIPC((cmd, args) => {
@@ -48,6 +49,7 @@ describe("saveSettings", () => {
       excludedTitlePatterns: [],
       recordWindowTitles: true,
       fullscreenAndAudioCountAsActive: true,
+      retentionDays: 14,
     };
     // What the backend returns (e.g. after normalizing) may differ from input.
     const persisted: Settings = { ...settings, idleTimeoutSeconds: 600 };

@@ -59,6 +59,11 @@ pub struct Settings {
     /// Off by default, so existing behaviour is unchanged until the user
     /// opts in.
     pub fullscreen_and_audio_count_as_active: bool,
+    /// Data retention in days (roadmap item 13): rows whose session **ended**
+    /// more than this many days ago are purged when the app starts and when
+    /// settings are saved. `0` keeps everything forever — the default, so old
+    /// settings documents fall back to no purging with no migration.
+    pub retention_days: u32,
 }
 
 impl Default for Settings {
@@ -70,6 +75,7 @@ impl Default for Settings {
             excluded_title_patterns: Vec::new(),
             record_window_titles: true,
             fullscreen_and_audio_count_as_active: false,
+            retention_days: 0,
         }
     }
 }
@@ -107,5 +113,6 @@ mod tests {
         assert!(settings.excluded_title_patterns.is_empty());
         assert!(settings.record_window_titles);
         assert!(!settings.fullscreen_and_audio_count_as_active);
+        assert_eq!(settings.retention_days, 0);
     }
 }

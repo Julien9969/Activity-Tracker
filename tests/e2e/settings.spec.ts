@@ -13,6 +13,7 @@ const PERSISTED = {
   excludedTitlePatterns: [],
   recordWindowTitles: true,
   fullscreenAndAudioCountAsActive: false,
+  retentionDays: 0,
 };
 
 type IpcCall = { cmd: string; args: unknown };
@@ -88,6 +89,7 @@ test("toggling active window tracking writes the change through set_settings", a
     excludedTitlePatterns: [],
     recordWindowTitles: true,
     fullscreenAndAudioCountAsActive: false,
+    retentionDays: 0,
   });
 
   // The persisted response keeps the UI in the off position.
@@ -132,6 +134,7 @@ test("toggling audio and fullscreen as active writes the change through set_sett
     excludedTitlePatterns: [],
     recordWindowTitles: true,
     fullscreenAndAudioCountAsActive: true,
+    retentionDays: 0,
   });
 
   // The persisted response keeps the UI in the on position.
@@ -172,6 +175,7 @@ test("turning off window-title recording writes the change through set_settings"
     excludedTitlePatterns: [],
     recordWindowTitles: false,
     fullscreenAndAudioCountAsActive: false,
+    retentionDays: 0,
   });
 
   // The persisted response keeps the UI in the off position.
@@ -196,6 +200,29 @@ test("a persisted off document renders the window-title switch off", async ({ pa
   await page.waitForTimeout(500);
   const saves = (await ipcCalls(page)).filter((c) => c.cmd === "set_settings");
   expect(saves).toHaveLength(0);
+});
+
+test("the data retention period persists through set_settings", async ({ page }) => {
+  await openSettings(page);
+  const input = page.getByLabel("Data retention (days)");
+  // The persisted document keeps everything (0 = off), and the field shows it.
+  await expect(input).toHaveValue("0");
+
+  await updateScenario(page, { set_settings: { ...PERSISTED, retentionDays: 30 } });
+
+  await input.fill("30");
+  await expect
+    .poll(async () => (await settingsSaves(page)).some((s) => s.retentionDays === 30))
+    .toBe(true);
+  // The rest of the document travels unchanged alongside the new period.
+  expect((await settingsSaves(page)).at(-1)).toEqual({ ...PERSISTED, retentionDays: 30 });
+  await expect(input).toHaveValue("30");
+
+  // Clearing the field means "off" (0) — never NaN, null or a skipped save.
+  await input.fill("");
+  await expect
+    .poll(async () => (await settingsSaves(page)).some((s) => s.retentionDays === 0))
+    .toBe(true);
 });
 
 test("deleting everything requires an explicit confirmation", async ({ page }) => {

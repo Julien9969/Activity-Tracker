@@ -1,10 +1,11 @@
 pub mod timeline;
 
 use crate::shared::structs::{ActivityEntry, GroupedEntry, Settings};
+use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Shared database handle, stored in Tauri managed state as `Mutex<Database>`.
 pub type DbState = Mutex<Database>;
@@ -283,6 +284,37 @@ impl Database {
         Ok(rows)
     }
 
+    /// Deletes every row whose session **ended** before `cutoff`
+    /// (roadmap item 13). The anchor is `end_time`, not `start_time`: a
+    /// session that is still open — or was extended recently — is not old
+    /// data even if it began long ago, so purging can never touch the
+    /// current session. Returns the number of deleted rows.
+    pub fn purge_entries_older_than(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        let rows = self.conn.execute(
+            "DELETE FROM activityRecords WHERE epoch_ms(end_time) < ?",
+            params![cutoff.timestamp_millis()],
+        )?;
+        info!("Purged activity rows ended before {cutoff}: {rows}");
+        Ok(rows)
+    }
+
+    /// Purges expired rows when a retention period is configured, using the
+    /// shared `retention_cutoff` rule. Both enforcement points — collector
+    /// startup and after `set_settings` — call this one method, so the
+    /// purge behaviour is unit-testable in a single place. The outcome is
+    /// logged, never returned: a purge failure must not fail a save that
+    /// already succeeded (the caller round-trips the settings document).
+    pub fn purge_if_retention_configured(&self, settings: &Settings) {
+        let Some(cutoff) = retention_cutoff(Utc::now(), settings.retention_days) else {
+            return;
+        };
+        match self.purge_entries_older_than(cutoff) {
+            Ok(0) => debug!("Retention purge found no expired rows"),
+            Ok(rows) => info!("Retention purge removed {rows} expired rows"),
+            Err(e) => error!("Retention purge failed: {e}"),
+        }
+    }
+
     /// Sessions overlapping `[start_time_ms, end_time_ms)` are aggregated by
     /// `group_by`, with each session's duration **clipped to the range**: a
     /// session crossing local midnight contributes its first part to that
@@ -418,6 +450,24 @@ impl Database {
 
         Ok(())
     }
+}
+
+/// The earliest session end still kept for a data retention period
+/// (roadmap item 13). `retention_days` of `0` disables purging entirely —
+/// the default, so a settings document saved by an older version falls
+/// back to keeping everything with no migration. Pure, so the boundary is
+/// unit-tested without a database or a clock.
+pub(crate) fn retention_cutoff(now: DateTime<Utc>, retention_days: u32) -> Option<DateTime<Utc>> {
+    if retention_days == 0 {
+        return None;
+    }
+    // `checked_sub_signed`, not `-`: `u32::MAX` days is ~11.7 million years,
+    // which predates chrono's date range and would panic the subtraction.
+    // A panic here would poison the database lock, and `set_settings` runs
+    // while holding it. No cutoff means nothing is old enough to purge —
+    // the same behaviour as a disabled retention, which is exactly what a
+    // retention period that long intends.
+    now.checked_sub_signed(chrono::Duration::days(i64::from(retention_days)))
 }
 
 #[cfg(test)]
@@ -701,6 +751,112 @@ mod tests {
         // case-sensitive — "firefox" would match nothing).
         assert_eq!(db.delete_entries_for_app(" Firefox ").unwrap(), 1);
         assert!(stored_apps(&db).is_empty());
+    }
+
+    #[test]
+    fn retention_cutoff_is_none_when_disabled_and_shifts_by_days() {
+        let now = ts("2026-01-15T12:00:00Z");
+        // 0 days means "keep forever": no purge should run at all.
+        assert_eq!(retention_cutoff(now, 0), None);
+        // Otherwise the cutoff is exactly `retention_days` before `now`.
+        assert_eq!(retention_cutoff(now, 1), Some(ts("2026-01-14T12:00:00Z")));
+        assert_eq!(retention_cutoff(now, 10), Some(ts("2026-01-05T12:00:00Z")));
+        // An enormous period (u32::MAX days ≈ 11.7 million years) would
+        // overflow the subtraction — it must degrade to "nothing is old
+        // enough to purge", never panic.
+        assert_eq!(retention_cutoff(now, u32::MAX), None);
+    }
+
+    #[test]
+    fn purge_if_retention_configured_purges_only_when_enabled() {
+        let (_dir, db) = test_db();
+        // Old: predates every plausible cutoff, even a 1-day retention.
+        db.insert_activity_entry(&entry(
+            "OldApp",
+            "1999-12-31T23:00:00Z",
+            "2000-01-01T00:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Fresh: always within a 1-day retention, whatever day the test
+        // runs on (its end is one hour before the clock).
+        let fresh_end = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let fresh_start = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        db.insert_activity_entry(&entry("NewApp", &fresh_start, &fresh_end, false))
+            .unwrap();
+
+        // Disabled (0): nothing is purged, no matter how old the data is.
+        db.purge_if_retention_configured(&Settings {
+            retention_days: 0,
+            ..Default::default()
+        });
+        assert_eq!(stored_apps(&db), vec!["OldApp", "NewApp"]);
+
+        // Enabled (1 day): only the old row is purged, the fresh one stays.
+        db.purge_if_retention_configured(&Settings {
+            retention_days: 1,
+            ..Default::default()
+        });
+        assert_eq!(stored_apps(&db), vec!["NewApp"]);
+    }
+
+    #[test]
+    fn purge_removes_rows_ended_before_the_cutoff_and_keeps_newer_ones() {
+        let (_dir, db) = test_db();
+        // Old: ended before the cutoff.
+        db.insert_activity_entry(&entry(
+            "OldApp",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Spanning: started before the cutoff but ended after it — kept,
+        // because the anchor is the session end, not its start.
+        db.insert_activity_entry(&entry(
+            "SpanApp",
+            "2025-12-01T09:00:00Z",
+            "2026-01-10T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Boundary: ended exactly at the cutoff — the comparison is strict
+        // `<`, so this row is kept.
+        db.insert_activity_entry(&entry(
+            "EdgeApp",
+            "2026-01-04T23:00:00Z",
+            "2026-01-05T00:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Recent: ended after the cutoff.
+        db.insert_activity_entry(&entry(
+            "NewApp",
+            "2026-01-10T11:00:00Z",
+            "2026-01-10T12:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Still open (its end is extended into the future) — must never be
+        // purged while the session lives.
+        db.insert_activity_entry(&entry(
+            "LiveApp",
+            "2026-01-14T09:00:00Z",
+            "2026-12-31T00:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let cutoff = ts("2026-01-05T00:00:00Z");
+        assert_eq!(db.purge_entries_older_than(cutoff).unwrap(), 1);
+        assert_eq!(
+            stored_apps(&db),
+            vec!["SpanApp", "EdgeApp", "NewApp", "LiveApp"],
+            "only the row ended strictly before the cutoff may be removed"
+        );
+
+        // Purging again at the same cutoff is a no-op.
+        assert_eq!(db.purge_entries_older_than(cutoff).unwrap(), 0);
     }
 
     #[test]
@@ -1180,6 +1336,7 @@ mod tests {
             excluded_title_patterns: vec!["confidential".to_string()],
             record_window_titles: false,
             fullscreen_and_audio_count_as_active: true,
+            retention_days: 30,
         };
         db.set_settings(&custom).unwrap();
         assert_eq!(db.get_settings().unwrap(), custom);
@@ -1192,6 +1349,7 @@ mod tests {
             excluded_title_patterns: vec![],
             record_window_titles: true,
             fullscreen_and_audio_count_as_active: false,
+            retention_days: 7,
         };
         db.set_settings(&updated).unwrap();
         assert_eq!(db.get_settings().unwrap(), updated);

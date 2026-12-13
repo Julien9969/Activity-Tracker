@@ -443,6 +443,62 @@ without asking, with the reason.
 - **Export Data stays inert** — the button is a placeholder until item 14;
   this item only ships the delete paths.
 
+## Data retention period (roadmap item 13)
+
+- **Field: `retention_days: u32`, default `0` = keep forever** — zero is the
+  "off" value, chosen over `Option<u32>` so the UI mapping is a plain number
+  and `#[serde(default)]` gives old documents no purging with no migration
+  (the `structs.rs` fallback test now pins it).
+- **The anchor is `end_time`, not `start_time`** — a row is purged when its
+  session *ended* before the cutoff. "Older than the retention" is about data
+  no longer needed, and a session that is still open — or was extended
+  minutes ago — is not old even if it began long ago; anchoring on the start
+  would delete the live session's row. This is deliberately different from
+  item 12's date-range delete (anchored on the start): that answers "which
+  sessions happened on these days", this answers "which data is old".
+- **Comparison via `epoch_ms(end_time)`** — the same true-UTC-epoch pattern
+  as the verified delete and read paths, so purge boundaries cannot drift
+  from the dashboard's. The cutoff itself is the pure function
+  `retention_cutoff(now, days) -> Option<DateTime<Utc>>` (`None` = disabled),
+  unit-tested without a clock or a database.
+- **Overflow-proof cutoff** — the subtraction uses `checked_sub_signed`,
+  not `-`: `u32::MAX` days is ~11.7 million years, which predates chrono's
+  date range, where `-` panics. That panic would happen in `set_settings`
+  while holding the database lock (poisoning it, and Tauri never answers a
+  panicking command, so the frontend's save chain would block forever) and
+  again at collector startup on the next launch. An unrepresentable cutoff
+  degrades to `None` — "nothing is old enough to purge", the same behaviour
+  as a disabled retention, which is exactly what a period that long means.
+  The review's suggested `max` attribute on the input was judged redundant
+  now that the backend cannot fail on any value; an arbitrary cap would
+  also silently change what a huge number means.
+- **When purging runs** — once at collector startup (before the first tick,
+  so an app launched after a long absence cleans up immediately) and right
+  after a successful `set_settings`, so changing the period applies without
+  a restart. Both call sites are one-liners on a single seam,
+  `Database::purge_if_retention_configured(&settings)`, so the shared
+  behaviour is unit-tested in one place. A purge failure is logged and
+  swallowed in the seam: it must never stop the collector, and failing the
+  save command after the document is already persisted would trigger the
+  frontend's rollback chain for a save that actually succeeded.
+- **Frontend** — a number input in the Data Management block, kept as a
+  string mirror so empty means "off"; blank, invalid or negative input
+  parses to `0` (`Math.max(0, Math.floor(Number(...) || 0))`), never
+  `NaN`/`null`. `Number` rather than `parseInt` so `"1e5"` is 100000, not
+  1; `floor` so a fractional entry becomes whole days. After a save the UI
+  converges to the backend's returned document like every other field.
+- **Tests** — temp-DB purge test: an old row is deleted while a boundary row
+  (end exactly at the cutoff, comparison is strict `<`), a spanning row
+  (started before the cutoff, ended after), a recent row and an open session
+  (end extended into the future) all survive, and a second purge at the
+  same cutoff is a no-op. `retention_cutoff` is pinned for `0`, normal
+  shifts and `u32::MAX` (no panic, `None`). The seam is pinned with a
+  clock-deterministic old row (year 2000) and a fresh row (one hour before
+  "now"): disabled purges nothing, enabled purges only the old row. E2E:
+  typing a period produces a `set_settings` call carrying it with the rest
+  of the document unchanged, and clearing the field saves `0` — never
+  `NaN`.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

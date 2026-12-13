@@ -100,6 +100,20 @@ without it, and the reported row count matches what disappeared. A failed
 delete (e.g. DB locked by an external process) shows an error instead of a
 count.
 
+### Data retention period (roadmap item 13)
+
+> **Warning: purging is permanent.** Only test this on data you don't mind
+> losing — or copy the `activity.db` file aside first.
+
+1. Open Settings → Data Management → "Data retention (days)"; set it to `1`
+   (the value persists and the field shows it after a restart).
+2. Restart the app (purge runs once at startup, and immediately after the
+   settings save).
+3. Check the dashboard/history.
+→ Expected: rows whose sessions ended more than 1 day ago are gone; today's
+rows — including the still-open current session — remain. Setting the field
+back to `0` keeps everything and no purge runs.
+
 ### Sleep / hibernate / lock / shutdown (no phantom time)
 1. Note the current time, then suspend the machine (sleep) for ~10 minutes and
    resume.

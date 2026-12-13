@@ -63,6 +63,12 @@ pub async fn set_settings(db: State<'_, DbState>, settings: Settings) -> Result<
     let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     db.set_settings(&settings)
         .map_err(|e| format!("Error saving settings: {e}"))?;
+    // Roadmap item 13: a retention change is enforced immediately, so the
+    // new period applies without waiting for a restart. Purge failures are
+    // logged, never fail the command — the document is already persisted
+    // and the caller round-trips it, so erroring here would trigger a UI
+    // rollback for a save that actually succeeded.
+    db.purge_if_retention_configured(&settings);
     db.get_settings()
         .map_err(|e| format!("Error fetching settings: {e}"))
 }
