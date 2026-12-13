@@ -29,11 +29,22 @@ export const isLoading = writable(true);
 export const error = writable("");
 export const rangeLabel = writable("");
 
-function toStartOfDay(date: Date): Date {
+/**
+ * First millisecond of `date`'s local day. Built from local calendar getters,
+ * so it is DST-correct: consecutive days differ by 23h on spring-forward
+ * days and 25h on fall-back days (local time zones only — pass the result
+ * straight to the backend as epoch ms).
+ */
+export function toStartOfDay(date: Date): Date {
     return new Date(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
-function toEndOfDay(date: Date): Date {
+/**
+ * Last millisecond (23:59:59.999) of `date`'s local day. DST-correct like
+ * {@link toStartOfDay}. Used for inclusive day comparisons; queries pass the
+ * exclusive next-day start instead (the backend window is half-open).
+ */
+export function toEndOfDay(date: Date): Date {
     return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59, 999);
 }
 
@@ -85,9 +96,13 @@ export async function refreshData(): Promise<void> {
     if (!range?.start) return;
 
     const start = toStartOfDay(toLocalDate(range.start));
-    const end = toEndOfDay(toLocalDate(range.end ?? range.start));
+    const endDay = toLocalDate(range.end ?? range.start);
+    // The backend window is half-open [start, end): pass the first
+    // millisecond of the day *after* the end day, so no session time falls
+    // into a gap between 23:59:59.999 and the next midnight.
+    const end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() + 1);
 
-    rangeLabel.set(formatRangeLabel(start, end));
+    rangeLabel.set(formatRangeLabel(start, endDay));
     isLoading.set(true);
     error.set("");
 

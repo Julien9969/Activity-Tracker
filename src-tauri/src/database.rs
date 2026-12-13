@@ -203,6 +203,15 @@ impl Database {
         Ok(rows)
     }
 
+    /// Sessions overlapping `[start_time_ms, end_time_ms)` are aggregated by
+    /// `group_by`, with each session's duration **clipped to the range**: a
+    /// session crossing local midnight contributes its first part to that
+    /// day's query and its remainder to the next day's, so day views stay
+    /// correct across midnight, time zones and DST transitions (23-hour and
+    /// 25-hour local days). The range is half-open: a session starting
+    /// exactly at `end_time_ms` is excluded, one ending exactly at
+    /// `start_time_ms` has zero overlap and is excluded. An empty or inverted
+    /// range matches nothing.
     pub fn get_grouped_entry(
         &self,
         group_by: &str,
@@ -212,18 +221,30 @@ impl Database {
         if !GROUPABLE_COLUMNS.contains(&group_by) {
             return Err(format!("Unsupported group_by column: {group_by}").into());
         }
+        if start_time_ms >= end_time_ms {
+            return Ok(Vec::new());
+        }
 
+        // Each overlapping session is clipped with LEAST/GREATEST; the WHERE
+        // clause keeps only strictly positive overlaps (start < range end
+        // AND end > range start), so clipped durations are never negative and
+        // boundary-touching rows drop out.
         let sql = format!(
-            "SELECT {group_by} as name, SUM(epoch_ms(end_time) - epoch_ms(start_time)) as total_ms \
+            "SELECT {group_by} as name, SUM(LEAST(epoch_ms(end_time), ?) - GREATEST(epoch_ms(start_time), ?)) as total_ms \
             FROM activityRecords \
-            WHERE epoch_ms(start_time) >= ? AND epoch_ms(start_time) < ? AND (is_idle = 0 OR is_audio_playing = 1) \
+            WHERE epoch_ms(start_time) < ? AND epoch_ms(end_time) > ? AND (is_idle = 0 OR is_audio_playing = 1) \
             GROUP BY {group_by} \
             ORDER BY total_ms DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
 
         let mut entries = Vec::new();
-        let mut rows = stmt.query(params![start_time_ms, end_time_ms])?;
+        let mut rows = stmt.query(params![
+            end_time_ms,
+            start_time_ms,
+            end_time_ms,
+            start_time_ms
+        ])?;
 
         while let Some(row) = rows.next()? {
             entries.push(GroupedEntry {
@@ -277,7 +298,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, TimeZone, Utc};
     use tempfile::TempDir;
 
     fn ts(s: &str) -> DateTime<Utc> {
@@ -503,6 +524,186 @@ mod tests {
         }
         // The table must still be intact.
         assert!(db.get_latest_entry().is_ok());
+    }
+
+    /// Local midnight (epoch ms) of `y-m-d` in a fixed-offset zone, so tests
+    /// exercise the same calendar arithmetic the frontend does without relying
+    /// on the machine's real time zone.
+    fn local_midnight_ms(y: i32, m: u32, d: u32, offset_secs: i32) -> i64 {
+        chrono::FixedOffset::east_opt(offset_secs)
+            .unwrap()
+            .with_ymd_and_hms(y, m, d, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    /// A session crossing local midnight is split: the part before midnight
+    /// counts toward day 1, the part after counts toward day 2, and neither
+    /// day sees the other's time.
+    #[test]
+    fn grouped_entry_splits_sessions_across_local_midnight() {
+        let (_dir, db) = test_db();
+        // A fixed-offset zone 2h ahead of UTC. A session running from
+        // 22:00 local day 1 to 02:00 local day 2 crosses local midnight.
+        let off = 2 * 3600;
+        let day1 = local_midnight_ms(2026, 1, 10, off);
+        let day2 = local_midnight_ms(2026, 1, 11, off);
+        let day3 = local_midnight_ms(2026, 1, 12, off);
+
+        // 2026-01-10 22:00 local -> 2026-01-11 02:00 local (= 20:00Z -> 00:00Z next day)
+        db.insert_activity_entry(&ActivityEntry {
+            start_time: chrono::FixedOffset::east_opt(off)
+                .unwrap()
+                .with_ymd_and_hms(2026, 1, 10, 22, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            end_time: chrono::FixedOffset::east_opt(off)
+                .unwrap()
+                .with_ymd_and_hms(2026, 1, 11, 2, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            title: "Crossing".to_string(),
+            process_path: PathBuf::from("C:\\Program Files\\Cross\\cross.exe"),
+            app_name: "Cross".to_string(),
+            is_idle: false,
+            is_audio_playing: false,
+        })
+        .unwrap();
+
+        // Day 1 window [day1, day2): only 22:00->24:00 local = 2h.
+        let day1_rows = db.get_grouped_entry("app_name", day1, day2).unwrap();
+        assert_eq!(day1_rows.len(), 1);
+        assert_eq!(day1_rows[0].name, "Cross");
+        assert_eq!(day1_rows[0].total_ms, 2 * 3600 * 1000);
+
+        // Day 2 window [day2, day3): only 00:00->02:00 local = 2h.
+        let day2_rows = db.get_grouped_entry("app_name", day2, day3).unwrap();
+        assert_eq!(day2_rows.len(), 1);
+        assert_eq!(day2_rows[0].total_ms, 2 * 3600 * 1000);
+
+        // A full-day query spanning both returns the whole 4h, deduplicated.
+        let both = db.get_grouped_entry("app_name", day1, day3).unwrap();
+        assert_eq!(both[0].total_ms, 4 * 3600 * 1000);
+    }
+
+    /// The query window is half-open and clips sessions to its edges: a
+    /// session ending exactly at the start is excluded, one starting exactly
+    /// at the end is excluded, and a session overlapping is clipped, not
+    /// counted whole.
+    #[test]
+    fn grouped_entry_clips_to_half_open_window() {
+        let (_dir, db) = test_db();
+        let start = ts("2026-01-10T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-11T00:00:00Z").timestamp_millis();
+
+        // Ends exactly at the window start -> zero overlap -> excluded.
+        db.insert_activity_entry(&entry(
+            "Before",
+            "2026-01-09T23:00:00Z",
+            "2026-01-10T00:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Starts exactly at the window end -> zero overlap -> excluded.
+        db.insert_activity_entry(&entry(
+            "After",
+            "2026-01-11T00:00:00Z",
+            "2026-01-11T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Overlaps the window -> clipped to [start, end), not counted whole.
+        db.insert_activity_entry(&entry(
+            "Overlaps",
+            "2026-01-09T23:00:00Z",
+            "2026-01-10T02:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let rows = db.get_grouped_entry("app_name", start, end).unwrap();
+        assert_eq!(rows.len(), 1, "only the overlapping session is counted");
+        assert_eq!(rows[0].name, "Overlaps");
+        assert_eq!(rows[0].total_ms, 2 * 3600 * 1000, "clipped to the window");
+    }
+
+    /// An empty or inverted range matches nothing and never errors.
+    #[test]
+    fn grouped_entry_empty_or_inverted_range_is_noop() {
+        let (_dir, db) = test_db();
+        let start = ts("2026-01-10T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-11T00:00:00Z").timestamp_millis();
+        db.insert_activity_entry(&entry(
+            "App",
+            "2026-01-10T05:00:00Z",
+            "2026-01-10T06:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        // Empty range (start == end) and inverted range (start > end).
+        assert!(db
+            .get_grouped_entry("app_name", start, start)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_grouped_entry("app_name", end, start)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Real DST days: the aggregation windows are built from actual
+    /// Europe/Paris 2025 transition instants (fall-back Oct 26 is a 25 h
+    /// real-time day, spring-forward Mar 30 a 23 h one), so totals follow
+    /// real elapsed time instead of assuming a fixed 24 h day.
+    #[test]
+    fn grouped_entry_handles_dst_length_windows() {
+        let (_dir, db) = test_db();
+        // Paris offsets: CEST = UTC+2 (summer), CET = UTC+1 (winter).
+        let cest = 2 * 3600;
+        let cet = 3600;
+
+        // Fall-back: local midnight Oct 26 (CEST) -> local midnight Oct 27
+        // (CET) spans 25 h of real time; the 03:00 CEST -> 02:00 CET
+        // transition happens inside this window.
+        let fall_start = local_midnight_ms(2025, 10, 26, cest);
+        let fall_end = local_midnight_ms(2025, 10, 27, cet);
+        assert_eq!(fall_end - fall_start, 25 * 3600 * 1000);
+        db.insert_activity_entry(&entry(
+            "FallSpan",
+            "2025-10-25T22:00:00Z",
+            "2025-10-26T23:00:00Z",
+            false,
+        ))
+        .unwrap();
+        let fall_rows = db
+            .get_grouped_entry("app_name", fall_start, fall_end)
+            .unwrap();
+        assert_eq!(fall_rows[0].total_ms, 25 * 3600 * 1000);
+
+        // A 24 h window on the same day clips the session to 24 h, not 25 h.
+        let day_rows = db
+            .get_grouped_entry("app_name", fall_start, fall_start + 24 * 3600 * 1000)
+            .unwrap();
+        assert_eq!(day_rows[0].total_ms, 24 * 3600 * 1000);
+
+        // Spring-forward: local midnight Mar 30 (CET) -> local midnight Mar 31
+        // (CEST) spans 23 h of real time; the 02:00 CET -> 03:00 CEST
+        // transition happens inside this window.
+        let spring_start = local_midnight_ms(2025, 3, 30, cet);
+        let spring_end = local_midnight_ms(2025, 3, 31, cest);
+        assert_eq!(spring_end - spring_start, 23 * 3600 * 1000);
+        db.insert_activity_entry(&entry(
+            "SpringSpan",
+            "2025-03-29T23:00:00Z",
+            "2025-03-30T22:00:00Z",
+            false,
+        ))
+        .unwrap();
+        let spring_rows = db
+            .get_grouped_entry("app_name", spring_start, spring_end)
+            .unwrap();
+        assert_eq!(spring_rows[0].total_ms, 23 * 3600 * 1000);
     }
 
     #[test]

@@ -15,7 +15,7 @@
   } from "@lucide/svelte";
   import CalendarInput from "$lib/components/Calendar-input.svelte";
     import { onMount } from "svelte";
-    import type { GroupedEntry } from "$lib/services/activityDataService";
+    import { toStartOfDay } from "$lib/services/activityDataService";
     import { invoke } from "@tauri-apps/api/core";
 
   type IconComponent = typeof Code;
@@ -193,8 +193,13 @@
   const currentIndicatorTop = "85%";
 
   onMount(async () => {
+    const today = new Date();
+    // get_icons expects a half-open [start, end) window in epoch ms: pass the
+    // first millisecond of tomorrow so the full local day is covered.
+    const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
     icons = await invoke<IconEntry[]>("get_icons", {
-      date: new Date().toISOString(),
+      startTime: toStartOfDay(today).getTime(),
+      endTime: tomorrow.getTime(),
     });
     console.log("Received icons:", icons);
   });

@@ -8,6 +8,8 @@ import {
   isLoading,
   refreshData,
   selectedRange,
+  toEndOfDay,
+  toStartOfDay,
   totalMinutes,
 } from "./activityDataService";
 
@@ -51,9 +53,10 @@ describe("refreshData", () => {
     const start = new Date(args.startTime);
     expect([start.getFullYear(), start.getMonth(), start.getDate()]).toEqual([2026, 0, 15]);
     expect([start.getHours(), start.getMinutes(), start.getSeconds()]).toEqual([0, 0, 0]);
+    // endTime is the exclusive boundary: first ms of the next local day.
     const end = new Date(args.endTime);
-    expect(end.getDate()).toBe(15);
-    expect([end.getHours(), end.getMinutes(), end.getSeconds()]).toEqual([23, 59, 59]);
+    expect([end.getFullYear(), end.getMonth(), end.getDate()]).toEqual([2026, 0, 16]);
+    expect([end.getHours(), end.getMinutes(), end.getSeconds()]).toEqual([0, 0, 0]);
     expect(args.endTime).toBeGreaterThan(args.startTime);
 
     expect(get(chartData)).toEqual([
@@ -111,5 +114,46 @@ describe("refreshData", () => {
 
     expect(get(error)).toContain("db exploded");
     expect(get(isLoading)).toBe(false);
+  });
+});
+
+// The TZ is pinned to Europe/Paris in vitest.config.ts, so these assert real
+// DST-correct day lengths rather than a fixed 24h.
+describe("local day boundaries (DST)", () => {
+  const HOUR = 3_600_000;
+
+  it("ordinary days are 24h long", () => {
+    const start = toStartOfDay(new Date(2026, 0, 15)).getTime();
+    const next = toStartOfDay(new Date(2026, 0, 16)).getTime();
+    expect(next - start).toBe(24 * HOUR);
+  });
+
+  it("fall-back day is 25h long (Europe/Paris 2025-10-26)", () => {
+    const start = toStartOfDay(new Date(2025, 9, 26)).getTime();
+    const next = toStartOfDay(new Date(2025, 9, 27)).getTime();
+    expect(next - start).toBe(25 * HOUR);
+    expect(toEndOfDay(new Date(2025, 9, 26)).getTime()).toBe(next - 1);
+  });
+
+  it("spring-forward day is 23h long (Europe/Paris 2025-03-30)", () => {
+    const start = toStartOfDay(new Date(2025, 2, 30)).getTime();
+    const next = toStartOfDay(new Date(2025, 2, 31)).getTime();
+    expect(next - start).toBe(23 * HOUR);
+    expect(toEndOfDay(new Date(2025, 2, 30)).getTime()).toBe(next - 1);
+  });
+
+  it("queries the fall-back day with its real 25h epoch span", async () => {
+    const calls: Array<{ cmd: string; args: GroupedDataArgs }> = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as GroupedDataArgs });
+      return [];
+    });
+
+    selectDay(2025, 10, 26);
+    await refreshData();
+
+    expect(calls).toHaveLength(1);
+    // Exclusive end: the fall-back day query spans its full real 25 h.
+    expect(calls[0].args.endTime - calls[0].args.startTime).toBe(25 * HOUR);
   });
 });
