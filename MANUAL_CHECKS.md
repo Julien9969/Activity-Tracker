@@ -16,11 +16,17 @@ Format: what to check → steps → expected result.
 new session; no rows appear for windows you never opened.
 
 ### Idle detection
+The idle threshold is configurable on the settings page ("Idle timeout" slider,
+1–60 minutes, default 5 minutes) and takes effect live — no restart needed.
 1. Leave the machine untouched (no mouse/keyboard) for longer than the idle
-   threshold (default 5 minutes once item 7 ships).
+   threshold (default 5 minutes).
 2. Check recorded data afterwards.
 → Expected: time is marked idle; idle time without audio is excluded from active
 aggregations.
+3. Change the slider to a lower value (e.g. 1 minute), leave the machine
+   untouched for ~2 minutes, and check again.
+→ Expected: the new threshold applies within one collector tick (~5 s) without
+restarting the app.
 
 ### Audio playback detection
 1. Play audio/video in a browser or media player while idle-ish.
