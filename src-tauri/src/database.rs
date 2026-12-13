@@ -1,7 +1,9 @@
 pub mod timeline;
 
 use crate::core::categorize;
-use crate::shared::structs::{ActivityEntry, CategorizationRule, Category, GroupedEntry, Settings};
+use crate::shared::structs::{
+    ActivityEntry, CategorizationRule, Category, GroupedEntry, Settings, PRODUCTIVITY_LEVELS,
+};
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
 use std::path::{Path, PathBuf};
@@ -52,6 +54,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 4,
         apply: migrate_v4,
+    },
+    Migration {
+        version: 5,
+        apply: migrate_v5,
     },
 ];
 
@@ -193,6 +199,50 @@ fn migrate_v4(conn: &Connection) -> Result<()> {
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (4)", params![])?;
     Ok(())
+}
+
+/// v5 adds the productivity level to categories (roadmap item 18): one of
+/// `productive` / `neutral` / `distracting` ([`PRODUCTIVITY_LEVELS`]),
+/// stored as plain TEXT. `ALTER TABLE ADD COLUMN` cannot carry a portable
+/// `NOT NULL DEFAULT` on this DuckDB build, so the column is nullable and
+/// every existing row is backfilled to `'neutral'` — the honest default
+/// for a category whose productivity nobody has judged yet. The UPDATE is
+/// idempotent, so a retry after a crash is safe (bookkeeping row last).
+fn migrate_v5(conn: &Connection) -> Result<()> {
+    let column_exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns
+         WHERE table_name = 'categories' AND column_name = 'productivity_level'",
+        params![],
+        |row| row.get(0),
+    )?;
+    if !column_exists {
+        conn.execute(
+            "ALTER TABLE categories ADD COLUMN productivity_level TEXT",
+            params![],
+        )?;
+    }
+    conn.execute(
+        "UPDATE categories SET productivity_level = 'neutral'
+         WHERE productivity_level IS NULL",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (5)", params![])?;
+    Ok(())
+}
+
+/// Productivity levels are one of three fixed strings ([`PRODUCTIVITY_LEVELS`]);
+/// anything else is rejected with a friendly error **before any write** —
+/// the same discipline as the category name pre-checks (a DB-level failure
+/// here would risk poisoning the connection). Case-sensitive on purpose:
+/// the stored values are exactly the three constants.
+fn validate_productivity_level(level: &str) -> std::result::Result<(), String> {
+    if PRODUCTIVITY_LEVELS.contains(&level) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid productivity level \"{level}\": expected productive, neutral or distracting"
+        ))
+    }
 }
 
 /// Escapes LIKE metacharacters for `ESCAPE '!'` matching: the escape
@@ -503,17 +553,23 @@ impl Database {
         Ok(count)
     }
 
-    /// All categories ordered by id (roadmap item 16).
+    /// All categories ordered by id (roadmap item 16), including the
+    /// productivity level (item 18). A `NULL` level — only possible on a
+    /// hand-written row the migration never saw — reads back as
+    /// `"neutral"`.
     pub fn list_categories(&self) -> Result<Vec<Category>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, color FROM categories ORDER BY id")?;
+            .prepare("SELECT id, name, color, productivity_level FROM categories ORDER BY id")?;
         let mut categories = Vec::new();
         for row in stmt.query_map([], |row| {
             Ok(Category {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 color: row.get(2)?,
+                productivity_level: row
+                    .get::<_, Option<String>>(3)?
+                    .unwrap_or_else(|| "neutral".to_string()),
             })
         })? {
             categories.push(row?);
@@ -521,22 +577,26 @@ impl Database {
         Ok(categories)
     }
 
-    /// Creates a category with the given colour and returns it. The id is
-    /// the next free one — DuckDB has no auto-increment, and the single
-    /// database mutex makes the read-then-insert race-free.
+    /// Creates a category with the given colour and productivity level and
+    /// returns it. The id is the next free one — DuckDB has no
+    /// auto-increment, and the single database mutex makes the read-then-
+    /// insert race-free.
     ///
-    /// A duplicate name is rejected by an explicit **pre-check**, never by
-    /// the UNIQUE constraint: on this DuckDB build a statement that fails
-    /// on a constraint poisons the connection — every later statement on
-    /// the same connection then hangs or fails with "resource deadlock
-    /// would occur" (observed empirically while writing this item's
-    /// tests). The constraint stays in the schema as a safety net the API
-    /// cannot reach.
+    /// A duplicate name or an invalid productivity level is rejected by an
+    /// explicit **pre-check**, never by a DB-level failure: on this DuckDB
+    /// build a statement that fails on a constraint poisons the connection
+    /// — every later statement on the same connection then hangs or fails
+    /// with "resource deadlock would occur" (observed empirically while
+    /// writing these items' tests). The UNIQUE constraint stays in the
+    /// schema as a safety net the API cannot reach.
     pub fn create_category(
         &self,
         name: &str,
         color: &str,
+        productivity_level: &str,
     ) -> std::result::Result<Category, Box<dyn std::error::Error>> {
+        validate_productivity_level(productivity_level)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         let taken: bool = self.conn.query_row(
             "SELECT COUNT(*) > 0 FROM categories WHERE name = ?1",
             params![name],
@@ -551,29 +611,36 @@ impl Database {
             |row| row.get(0),
         )?;
         self.conn.execute(
-            "INSERT INTO categories (id, name, color) VALUES (?1, ?2, ?3)",
-            params![next_id, name, color],
+            "INSERT INTO categories (id, name, color, productivity_level)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![next_id, name, color, productivity_level],
         )?;
-        info!("Created category {next_id} ({name})");
+        info!("Created category {next_id} ({name}, {productivity_level})");
         Ok(Category {
             id: next_id,
             name: name.to_string(),
             color: color.to_string(),
+            productivity_level: productivity_level.to_string(),
         })
     }
 
-    /// Renames and recolours a category. Fails when `id` does not exist
-    /// ([`duckdb::Error::QueryReturnedNoRows`], which the commands map to
-    /// "Category {id} does not exist") or when **another** category
-    /// already uses `name` — rejected by pre-check, for the same
-    /// connection-poisoning reason documented on `create_category`.
-    /// Renaming a category to its own current name is not a conflict.
+    /// Renames, recolours and re-levels a category. Fails when `id` does
+    /// not exist ([`duckdb::Error::QueryReturnedNoRows`], which the commands
+    /// map to "Category {id} does not exist"), when **another** category
+    /// already uses `name`, or when the productivity level is not one of
+    /// [`PRODUCTIVITY_LEVELS`] — the latter two rejected by pre-check, for
+    /// the same connection-poisoning reason documented on
+    /// `create_category`. Renaming a category to its own current name is
+    /// not a conflict.
     pub fn update_category(
         &self,
         id: i64,
         name: &str,
         color: &str,
+        productivity_level: &str,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        validate_productivity_level(productivity_level)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         self.require_category(id)?;
         let taken: bool = self.conn.query_row(
             "SELECT COUNT(*) > 0 FROM categories WHERE name = ?1 AND id != ?2",
@@ -584,10 +651,11 @@ impl Database {
             return Err(format!("Category name \"{name}\" is already in use").into());
         }
         self.conn.execute(
-            "UPDATE categories SET name = ?2, color = ?3 WHERE id = ?1",
-            params![id, name, color],
+            "UPDATE categories SET name = ?2, color = ?3, productivity_level = ?4
+             WHERE id = ?1",
+            params![id, name, color, productivity_level],
         )?;
-        info!("Updated category {id} ({name})");
+        info!("Updated category {id} ({name}, {productivity_level})");
         Ok(())
     }
 
@@ -2243,7 +2311,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
     }
 
     #[test]
@@ -2286,9 +2354,10 @@ mod tests {
         // Opening with the current code migrates the file in place: v1 adds
         // the bookkeeping, v2 adds the settings table, v3 adds the categories
         // table (with the default categories seeded), v4 adds the
-        // categorization rules and the `category_id` link column.
+        // categorization rules and the `category_id` link column, and v5
+        // adds the categories' productivity level.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -2305,10 +2374,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 4, nothing is duplicated.
+        // Re-opening is stable: version stays 5, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -2331,14 +2400,14 @@ mod tests {
         assert_eq!(legacy_category, None);
 
         // The version guard must also not re-run the migrations: exactly one
-        // bookkeeping row per applied version (v1 + v2 + v3 + v4). (MAX()
+        // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5). (MAX()
         // would hide duplicates, so count explicitly; the PRIMARY KEY on
         // schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 4, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 5, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -2359,10 +2428,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
 
         // The retried migration created everything that was missing, and v2,
-        // v3 and v4 then applied on top of it.
+        // v3, v4 and v5 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -2379,19 +2448,19 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 4);
+        assert_eq!(meta_rows, 5);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2, v3 and v4 schemas exist, but schema_meta still says
+        // the full v2–v5 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
-        // the v4 column check skips the existing column, the INSERTs land
+        // the v4/v5 column checks skip the existing columns, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 4 and nothing would retry, so every
+        // MAX(version) would still be 5 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -2404,6 +2473,14 @@ mod tests {
                 false,
             ))
             .unwrap();
+            // A user-set productivity level before the rollback: the retried
+            // v5 backfill must not reset it (it only fills NULLs).
+            db.conn
+                .execute(
+                    "UPDATE categories SET productivity_level = 'productive' WHERE id = 1",
+                    params![],
+                )
+                .unwrap();
             // Roll the bookkeeping back: both schemas stay, their version
             // rows are removed.
             db.conn
@@ -2412,19 +2489,30 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
             "the retry must not touch existing rows"
         );
-        // The retried v3 seeding did not duplicate the defaults.
-        assert_eq!(db.list_categories().unwrap().len(), 6);
+        // The retried v3 seeding did not duplicate the defaults, and the
+        // retried v5 backfill left the user-set level alone.
+        let categories = db.list_categories().unwrap();
+        assert_eq!(categories.len(), 6);
+        assert_eq!(
+            categories
+                .iter()
+                .find(|c| c.id == 1)
+                .unwrap()
+                .productivity_level,
+            "productive",
+            "the v5 backfill only fills NULLs — a user-set level survives"
+        );
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 4);
+        assert_eq!(meta_rows, 5);
     }
 
     #[test]
@@ -2555,8 +2643,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            4,
-            "v2, v3 and v4 must apply on top of v1"
+            5,
+            "v2, v3, v4 and v5 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -2564,16 +2652,22 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly the four bookkeeping rows, no
+        // v1 did not re-run: exactly the five bookkeeping rows, no
         // duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 4);
+        assert_eq!(meta_rows, 5);
 
-        // The v3 defaults were seeded by the upgrade.
-        assert_eq!(db.list_categories().unwrap().len(), 6);
+        // The v3 defaults were seeded by the upgrade, and the v5 level
+        // column reads back as the neutral default on every one of them.
+        let seeded = db.list_categories().unwrap();
+        assert_eq!(seeded.len(), 6);
+        assert!(
+            seeded.iter().all(|c| c.productivity_level == "neutral"),
+            "v5 backfill must level every pre-existing category"
+        );
 
         // The v4 feature works on the upgraded database: the rules table is
         // usable and the pre-existing row simply has no category yet.
@@ -2748,6 +2842,8 @@ mod tests {
             id: *id,
             name: (*name).to_string(),
             color: (*color).to_string(),
+            // Item 18: the defaults carry no productivity judgement yet.
+            productivity_level: "neutral".to_string(),
         })
         .collect();
         assert_eq!(db.list_categories().unwrap(), expected);
@@ -2758,14 +2854,17 @@ mod tests {
         let (_dir, db) = test_db();
 
         // Create: the new category gets the next free id and reads back.
-        let created = db.create_category("Research", "#ff00aa").unwrap();
+        let created = db
+            .create_category("Research", "#ff00aa", "neutral")
+            .unwrap();
         assert_eq!(created.id, 7);
         assert_eq!(created.name, "Research");
         assert_eq!(created.color, "#ff00aa");
+        assert_eq!(created.productivity_level, "neutral");
         assert_eq!(db.list_categories().unwrap().len(), 7);
 
-        // Update: the rename and recolour are visible to readers.
-        db.update_category(created.id, "Deep Work", "#00ff00")
+        // Update: the rename, recolour and new level are visible to readers.
+        db.update_category(created.id, "Deep Work", "#00ff00", "productive")
             .unwrap();
         let updated: Vec<Category> = db
             .list_categories()
@@ -2779,6 +2878,7 @@ mod tests {
                 id: 7,
                 name: "Deep Work".to_string(),
                 color: "#00ff00".to_string(),
+                productivity_level: "productive".to_string(),
             }]
         );
 
@@ -2786,12 +2886,16 @@ mod tests {
         // friendly error — never by the UNIQUE constraint, whose failure
         // would poison the connection — and the rejected writes changed
         // nothing.
-        let dup = db.create_category("Work", "#123456").unwrap_err();
+        let dup = db
+            .create_category("Work", "#123456", "neutral")
+            .unwrap_err();
         assert!(
             dup.to_string().contains("already in use"),
             "unexpected error: {dup}"
         );
-        let dup = db.update_category(7, "Work", "#123456").unwrap_err();
+        let dup = db
+            .update_category(7, "Work", "#123456", "neutral")
+            .unwrap_err();
         assert!(
             dup.to_string().contains("already in use"),
             "unexpected error: {dup}"
@@ -2799,7 +2903,8 @@ mod tests {
         assert_eq!(db.list_categories().unwrap().len(), 7);
 
         // Renaming a category to its own current name is not a conflict.
-        db.update_category(7, "Deep Work", "#00ff00").unwrap();
+        db.update_category(7, "Deep Work", "#00ff00", "productive")
+            .unwrap();
 
         // Missing id: update and delete fail with the error the command
         // layer maps to "Category {id} does not exist" — not silently no-op.
@@ -2808,7 +2913,8 @@ mod tests {
                 .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
         };
         assert!(is_no_rows(
-            db.update_category(9999, "Ghost", "#000000").unwrap_err()
+            db.update_category(9999, "Ghost", "#000000", "neutral")
+                .unwrap_err()
         ));
         assert!(is_no_rows(db.delete_category(9999).unwrap_err()));
 
@@ -2819,6 +2925,178 @@ mod tests {
         let categories = db.list_categories().unwrap();
         assert_eq!(categories.len(), 6);
         assert!(categories.iter().all(|c| c.id <= 6));
+    }
+
+    /// Roadmap item 18, storage acceptance: the level is stored per category
+    /// and readable through the commands, and every write path rejects an
+    /// unknown level before touching the database.
+    #[test]
+    fn productivity_levels_are_validated_and_stored() {
+        let (_dir, db) = test_db();
+
+        // Create: a non-default level survives the round trip through the
+        // stored row (list_categories reads the column back).
+        let created = db
+            .create_category("Deep Work", "#111111", "productive")
+            .unwrap();
+        assert_eq!(created.productivity_level, "productive");
+        let listed: Vec<Category> = db
+            .list_categories()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.id == created.id)
+            .collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].productivity_level, "productive");
+
+        // Update: the new level is visible to readers too.
+        db.update_category(created.id, "Deep Work", "#111111", "distracting")
+            .unwrap();
+        let listed: Vec<Category> = db
+            .list_categories()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.id == created.id)
+            .collect();
+        assert_eq!(listed[0].productivity_level, "distracting");
+
+        // Validation: an unknown level is rejected with a friendly error
+        // before any write — on create and on update, and case-sensitively
+        // ("Productive" is not one of the three constants). The rejected
+        // writes changed nothing.
+        let bad = db
+            .create_category("Bad", "#222222", "Productive")
+            .unwrap_err();
+        assert!(
+            bad.to_string().contains("Invalid productivity level"),
+            "unexpected error: {bad}"
+        );
+        let bad = db
+            .update_category(created.id, "Deep Work", "#111111", "bogus")
+            .unwrap_err();
+        assert!(
+            bad.to_string().contains("Invalid productivity level"),
+            "unexpected error: {bad}"
+        );
+        let listed: Vec<Category> = db
+            .list_categories()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.id == created.id)
+            .collect();
+        assert_eq!(listed[0].productivity_level, "distracting");
+        assert_eq!(db.list_categories().unwrap().len(), 7);
+
+        // The connection stays usable after the rejections — the delete
+        // below follows two failed writes.
+        db.delete_category(created.id).unwrap();
+        assert_eq!(db.list_categories().unwrap().len(), 6);
+    }
+
+    /// Roadmap item 18, migration acceptance: a v4-era database (rules and
+    /// the link column present, categories without a level, bookkeeping
+    /// 1–4) opens as v5 with every existing category backfilled to
+    /// 'neutral', and levels are writable right away.
+    #[test]
+    fn v4_database_is_upgraded_with_productivity_levels() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v4.duckdb");
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN,
+                    category_id INTEGER
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                    'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false, 2
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO categories VALUES (2, 'Work', '#3b82f6')",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categorization_rules (
+                    id INTEGER PRIMARY KEY,
+                    priority INTEGER NOT NULL,
+                    app_pattern TEXT NOT NULL,
+                    process_pattern TEXT NOT NULL,
+                    title_pattern TEXT NOT NULL,
+                    category_id INTEGER NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            for version in 1..=4 {
+                conn.execute(
+                    &format!("INSERT INTO schema_meta VALUES ({version})"),
+                    params![],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+
+        // The pre-existing data survived, and the backfill levelled the
+        // column: 'neutral' is stored in the row, not just assumed on read.
+        let categories = db.list_categories().unwrap();
+        assert_eq!(categories.len(), 1);
+        assert_eq!(categories[0].productivity_level, "neutral");
+        let stored: String = db
+            .conn
+            .query_row(
+                "SELECT productivity_level FROM categories WHERE id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "neutral");
+
+        // The v4 feature still works, and the new one is usable immediately:
+        // a level can be written and read back without reopening.
+        assert!(db.list_categorization_rules().unwrap().is_empty());
+        db.update_category(2, "Work", "#3b82f6", "productive")
+            .unwrap();
+        assert_eq!(
+            db.list_categories()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == 2)
+                .unwrap()
+                .productivity_level,
+            "productive"
+        );
     }
 
     #[test]
@@ -2839,8 +3117,8 @@ mod tests {
     }
 
     /// Roadmap item 17, migration acceptance: a v3-era database (activity
-    /// rows, categories, bookkeeping 1–3) is upgraded to v4 without any
-    /// data loss, and the new feature is usable right away.
+    /// rows, categories, bookkeeping 1–3) is upgraded through v4 and v5
+    /// without any data loss, and the new features are usable right away.
     #[test]
     fn v3_database_is_upgraded_with_rules_and_link_column() {
         let dir = TempDir::new().unwrap();
@@ -2903,7 +3181,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -2916,7 +3194,11 @@ mod tests {
             .unwrap();
         assert_eq!(category, None);
 
-        // The v4 feature is usable on the upgraded database.
+        // The v5 column was backfilled, and the v4 feature is usable on the
+        // upgraded database.
+        let categories = db.list_categories().unwrap();
+        assert_eq!(categories.len(), 1);
+        assert_eq!(categories[0].productivity_level, "neutral");
         assert!(db.list_categorization_rules().unwrap().is_empty());
         let rule = db
             .create_categorization_rule(1, "", "oldapp", "", 3)
@@ -3118,7 +3400,9 @@ mod tests {
     #[test]
     fn deleting_a_category_clears_entries_and_their_rules() {
         let (_dir, db) = test_db();
-        let category = db.create_category("Research", "#ff00aa").unwrap(); // id 7
+        let category = db
+            .create_category("Research", "#ff00aa", "neutral")
+            .unwrap(); // id 7
         db.create_categorization_rule(1, "code", "", "", category.id)
             .unwrap();
         db.insert_activity_entry(&entry(

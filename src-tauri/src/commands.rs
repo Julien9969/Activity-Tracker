@@ -195,31 +195,36 @@ pub async fn get_categories(db: State<'_, DbState>) -> Result<Vec<Category>, Str
         .map_err(|e| format!("Error loading categories: {e}"))
 }
 
-/// Roadmap item 16: creates a category with the given name and display
-/// colour. Fails if the name is already used by another category.
+/// Roadmap items 16 and 18: creates a category with the given name, display
+/// colour and productivity level (`productive` / `neutral` / `distracting`).
+/// Fails if the name is already used by another category or the level is
+/// unknown.
 #[tauri::command]
 pub async fn create_category(
     db: State<'_, DbState>,
     name: String,
     color: String,
+    productivity_level: String,
 ) -> Result<Category, String> {
     db.lock()
         .map_err(|e| format!("Database lock error: {e}"))?
-        .create_category(&name, &color)
+        .create_category(&name, &color, &productivity_level)
         .map_err(|e| format!("Error creating category: {e}"))
 }
 
-/// Roadmap item 16: renames a category and changes its colour.
+/// Roadmap items 16 and 18: renames a category, changes its colour and
+/// sets its productivity level.
 #[tauri::command]
 pub async fn update_category(
     db: State<'_, DbState>,
     id: i64,
     name: String,
     color: String,
+    productivity_level: String,
 ) -> Result<(), String> {
     db.lock()
         .map_err(|e| format!("Database lock error: {e}"))?
-        .update_category(id, &name, &color)
+        .update_category(id, &name, &color, &productivity_level)
         .map_err(|e| category_error(id, "updating", e))
 }
 
