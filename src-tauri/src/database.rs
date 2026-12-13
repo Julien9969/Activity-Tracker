@@ -14,6 +14,64 @@ pub type DbState = Mutex<Database>;
 /// this allowlist instead of being interpolated into SQL.
 const GROUPABLE_COLUMNS: &[&str] = &["app_name", "process_path", "title"];
 
+/// One step of the schema evolution. `version` is the schema version the
+/// database is brought **to**; migrations run in ascending order and only
+/// when the database records a version below it.
+struct Migration {
+    version: u32,
+    apply: fn(&Connection) -> Result<()>,
+}
+
+/// All migrations, in order. v1 is the baseline schema that older app versions
+/// created implicitly with `CREATE TABLE IF NOT EXISTS`; because every step is
+/// idempotent, running v1 against a legacy database is a no-op that only adds
+/// the `schema_meta` bookkeeping — no existing row is touched.
+///
+/// If a migration fails midway the version is not advanced (it is written
+/// last), so the next open retries — safely, because every statement is
+/// `IF NOT EXISTS` or an insert into a table the same migration just created.
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    apply: migrate_v1,
+}];
+
+fn migrate_v1(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS activityRecords (
+            start_time TIMESTAMP,
+            end_time TIMESTAMP,
+            title TEXT,
+            process_path TEXT,
+            app_name TEXT,
+            is_idle BOOLEAN,
+            is_audio_playing BOOLEAN
+        )",
+        params![],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_start_time ON activityRecords(start_time)",
+        params![],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS icons_entries (
+            process_path TEXT PRIMARY KEY,
+            icon_path TEXT
+        )",
+        params![],
+    )?;
+    // PRIMARY KEY (not just UNIQUE): if the `version > current` guard in
+    // `open` ever regressed and a migration re-ran, the bookkeeping INSERT
+    // would fail loudly instead of silently accumulating duplicate rows.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+        params![],
+    )?;
+    // Bookkeeping last: a crash before this line leaves the version behind,
+    // so the migration is retried on the next open.
+    conn.execute("INSERT INTO schema_meta(version) VALUES (1)", params![])?;
+    Ok(())
+}
+
 /// Owns the DuckDB connection. All database access goes through this type so
 /// tests can open isolated temporary databases without touching globals.
 pub struct Database {
@@ -21,41 +79,61 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens (creating it if needed) the database at `path` and ensures the
-    /// schema exists. Non-destructive: existing data is kept.
+    /// Opens (creating it if needed) the database at `path` and brings its
+    /// schema up to date. Non-destructive: existing data is kept.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        Self::initialize(&conn)?;
-        info!("Database initialized at {}", path.display());
-        Ok(Self { conn })
+        let current = Self::read_schema_version(&conn)?;
+        for migration in MIGRATIONS {
+            if migration.version > current {
+                (migration.apply)(&conn)?;
+                info!(
+                    "Applied database migration to schema v{}",
+                    migration.version
+                );
+            }
+        }
+        let db = Self { conn };
+        let version = db.schema_version()?;
+        if let Some(latest) = MIGRATIONS.last().map(|m| m.version) {
+            if version > latest {
+                warn!(
+                    "Database at {} is schema v{}, newer than this build supports (v{}); \
+                     continuing anyway, but unknown features may misbehave",
+                    path.display(),
+                    version,
+                    latest
+                );
+            }
+        }
+        info!("Database ready at {} (schema v{})", path.display(), version);
+        Ok(db)
     }
 
-    fn initialize(conn: &Connection) -> Result<()> {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS activityRecords (
-                start_time TIMESTAMP,
-                end_time TIMESTAMP,
-                title TEXT,
-                process_path TEXT,
-                app_name TEXT,
-                is_idle BOOLEAN,
-                is_audio_playing BOOLEAN
-            )",
-            params![],
+    /// Schema version recorded in the database: 0 for a legacy database that
+    /// predates `schema_meta`.
+    fn read_schema_version(conn: &Connection) -> Result<u32> {
+        let has_meta: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_name = 'schema_meta'",
+            [],
+            |row| row.get(0),
         )?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_start_time ON activityRecords(start_time)",
-            params![],
+        if !has_meta {
+            return Ok(0);
+        }
+        let version: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_meta",
+            [],
+            |row| row.get(0),
         )?;
+        // Clamp: a corrupted/negative version must not wrap to a huge u32 and
+        // skip every migration.
+        Ok(version.max(0) as u32)
+    }
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS icons_entries (
-                process_path TEXT PRIMARY KEY,
-                icon_path TEXT
-            )",
-            params![],
-        )?;
-        Ok(())
+    /// Current schema version of the open database.
+    pub fn schema_version(&self) -> Result<u32> {
+        Self::read_schema_version(&self.conn)
     }
 
     pub fn insert_activity_entry(&self, entry: &ActivityEntry) -> Result<()> {
@@ -425,6 +503,127 @@ mod tests {
         }
         // The table must still be intact.
         assert!(db.get_latest_entry().is_ok());
+    }
+
+    #[test]
+    fn fresh_database_records_schema_version() {
+        let (_dir, db) = test_db();
+        assert_eq!(db.schema_version().unwrap(), 1);
+    }
+
+    #[test]
+    fn legacy_database_is_migrated_without_data_loss() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("legacy.duckdb");
+
+        // Build a database the way an old app version would have left it:
+        // the baseline tables exist, but there is no schema_meta at all.
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE icons_entries (process_path TEXT PRIMARY KEY, icon_path TEXT)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                    'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false
+                )",
+                params![],
+            )
+            .unwrap();
+        }
+
+        // Opening with the current code migrates the file in place.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+
+        // Every pre-existing row survived the migration.
+        let latest = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(latest.app_name, "OldApp");
+        assert_eq!(latest.title, "old title");
+
+        // The migrated schema is fully usable: new writes and reads work.
+        db.insert_activity_entry(&entry(
+            "NewApp",
+            "2026-01-02T09:00:00Z",
+            "2026-01-02T09:10:00Z",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
+
+        // Re-opening is stable: version stays 1, nothing is duplicated.
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "migration must not duplicate or drop rows");
+        // The version guard must also not re-run the migration: exactly one
+        // bookkeeping row. (MAX() would hide duplicates, so count explicitly;
+        // the PRIMARY KEY on schema_meta.version makes this fail loudly too.)
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(meta_rows, 1, "re-open must not duplicate schema_meta rows");
+    }
+
+    #[test]
+    fn migration_retries_after_partial_state() {
+        // Simulate a crash partway through v1: schema_meta exists (created by
+        // migrate_v1) but the bookkeeping INSERT never landed, so no version
+        // is recorded. The next open must retry and finish cleanly.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("partial.duckdb");
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            // No rows, no activityRecords, no icons_entries.
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+
+        // The retried migration created everything that was missing.
+        db.insert_activity_entry(&entry(
+            "PostCrashApp",
+            "2026-01-01T08:00:00Z",
+            "2026-01-01T08:05:00Z",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            db.get_latest_entry().unwrap().unwrap().app_name,
+            "PostCrashApp"
+        );
+
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(meta_rows, 1);
     }
 
     #[test]

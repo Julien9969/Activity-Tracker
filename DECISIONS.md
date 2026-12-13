@@ -35,6 +35,15 @@ recorded here) when the corresponding roadmap items are built.
   interpolated into SQL. Tested with injection attempts.
 - **Schema creation stays `CREATE TABLE IF NOT EXISTS`** — non-destructive by
   construction; versioned migrations arrive with roadmap item 1.
+- **Migrations rely on per-statement idempotency, not explicit transactions**
+  (roadmap item 1). The version row is inserted *last*, so a crash mid-migration
+  leaves the version behind and the next open retries every statement safely
+  (`IF NOT EXISTS` DDL). `schema_meta.version` is a `PRIMARY KEY`, so a regressed
+  version guard fails loudly instead of accumulating duplicate bookkeeping rows.
+  Future migrations that cannot be made idempotent (e.g. `ALTER TABLE ADD COLUMN`
+  — DuckDB has no `IF NOT EXISTS` for it) must wrap their statements in
+  `BEGIN`/`COMMIT` with `ROLLBACK` on error, or gate on
+  `information_schema.columns` like the retry path does.
 
 ## Code structure
 

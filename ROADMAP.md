@@ -7,7 +7,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
 
 ## M1. Reliable tracking
 
-- [ ] 1. Versioned, non-destructive database migrations
+- [x] 1. Versioned, non-destructive database migrations
   - Accept: a `schema_version` (or equivalent) is recorded; opening a legacy database file migrates it without losing rows; a test builds an "old schema" DB, upgrades it, and asserts all pre-existing data survives and new schema features work.
 - [ ] 2. Merge consecutive samples into sessions; fast aggregation over a year of data
   - Accept: consecutive samples of the same app/state collapse into single session rows (test with synthetic samples); an aggregation query over ~100k+ synthetic rows in a temporary database stays within a sane time budget.
