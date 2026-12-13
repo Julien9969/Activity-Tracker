@@ -80,6 +80,31 @@ recorded here) when the corresponding roadmap items are built.
   `next_session_end`) are pure and unit-tested; real sleep/lock/shutdown
   verification stays manual (see `MANUAL_CHECKS.md`) and is never claimed
   otherwise.
+- **Day attribution clips overlapping sessions (roadmap item 4)** —
+  `get_grouped_entry` aggregates sessions *overlapping* `[start, end)` with
+  each duration clipped to the range (`LEAST`/`GREATEST`), replacing the old
+  "starts inside the range" filter that attributed a midnight-crossing
+  session wholly to its start day and left the next day's view short. The
+  window is half-open: rows touching a boundary have zero overlap and drop
+  out; an empty or inverted range returns nothing. Day totals therefore stay
+  correct across midnight, time zones and DST.
+- **Calendar-day math lives only in the frontend; the backend is pure epoch
+  ms (roadmap item 4)** — `get_icons` previously computed "UTC midnight +
+  24 h" in Rust, which is wrong for any local zone (off by the UTC offset,
+  and blind to 23 h/25 h DST days). It now takes `startTime`/`endTime` like
+  `get_grouped_data`, and `toStartOfDay` (built from JS local calendar
+  getters, DST-correct by construction) computes the local day span.
+  Callers pass the first millisecond of the day *after* the selected end day
+  as the exclusive `endTime`, matching the backend's half-open window, so no
+  millisecond is dropped at a day boundary.
+- **DST is tested with fixed offsets and a pinned TZ — no `chrono-tz`**
+  (roadmap item 4). Rust tests build real Europe/Paris 2025 transition
+  windows from fixed winter/summer offsets (CET +1 h / CEST +2 h): the
+  fall-back day of Oct 26 spans 25 h of real time, the spring-forward day of
+  Mar 30 spans 23 h, and both directions clip spanning sessions exactly.
+  The Vitest config sets `TZ=Europe/Paris` so the frontend boundary tests
+  assert the same transitions deterministically on any machine. A
+  timezone-database dependency would add weight for no extra coverage.
 
 ## Frontend testing
 
