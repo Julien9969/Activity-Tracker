@@ -2,7 +2,8 @@ pub mod timeline;
 
 use crate::core::categorize;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, GroupedEntry, Settings, PRODUCTIVITY_LEVELS,
+    ActivityEntry, CategorizationRule, Category, GroupedEntry, Project, Settings, Tag,
+    PRODUCTIVITY_LEVELS,
 };
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
@@ -58,6 +59,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 5,
         apply: migrate_v5,
+    },
+    Migration {
+        version: 6,
+        apply: migrate_v6,
     },
 ];
 
@@ -227,6 +232,79 @@ fn migrate_v5(conn: &Connection) -> Result<()> {
         params![],
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (5)", params![])?;
+    Ok(())
+}
+
+/// v6 adds projects and tags (roadmap item 19): two plain user-created
+/// entities and four many-to-many link tables, plus a stable `id` column on
+/// `activityRecords` so entries can be referenced from link tables.
+///
+/// The `id` backfill assigns every pre-existing row its physical `rowid`
+/// (unique per row by construction); every later insert takes `MAX(id)+1`,
+/// so ids never collide and are never reused — a deleted entry's id stays
+/// dead, and link rows are cleaned up on every deletion path.
+///
+/// Like the rest of the schema there are **no foreign keys and no composite
+/// primary keys**: a constraint-violating statement poisons the connection
+/// (item 16's lesson), so link integrity — existing owner, existing
+/// targets, no duplicate pairs — is enforced with COUNT pre-checks in
+/// code ([`Database::set_links`]).
+///
+/// Idempotent and crash-retry safe: the column check guards the ALTER, the
+/// backfill only fills `NULL` ids (a retry after a crash between the two
+/// statements finishes the job), and the bookkeeping row lands last.
+fn migrate_v6(conn: &Connection) -> Result<()> {
+    let column_exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns
+         WHERE table_name = 'activityRecords' AND column_name = 'id'",
+        params![],
+        |row| row.get(0),
+    )?;
+    if !column_exists {
+        conn.execute(
+            "ALTER TABLE activityRecords ADD COLUMN id INTEGER",
+            params![],
+        )?;
+    }
+    conn.execute(
+        "UPDATE activityRecords SET id = rowid WHERE id IS NULL",
+        params![],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE
+        )",
+        params![],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS tags (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE
+        )",
+        params![],
+    )?;
+    // The four many-to-many link tables. Deliberately no PRIMARY KEY and no
+    // foreign keys — see the doc comment above; `Database::set_links`
+    // de-duplicates the input and pre-checks every target, so no dangling
+    // or duplicate pair can reach a table through the API.
+    for create in [
+        "CREATE TABLE IF NOT EXISTS entry_projects (
+            entry_id INTEGER NOT NULL, project_id INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS entry_tags (
+            entry_id INTEGER NOT NULL, tag_id INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS category_projects (
+            category_id INTEGER NOT NULL, project_id INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS category_tags (
+            category_id INTEGER NOT NULL, tag_id INTEGER NOT NULL
+        )",
+    ] {
+        conn.execute(create, params![])?;
+    }
+    conn.execute("INSERT INTO schema_meta(version) VALUES (6)", params![])?;
     Ok(())
 }
 
@@ -666,12 +744,21 @@ impl Database {
     /// whose category is gone has nothing left to route to, and keeping it
     /// would let the next backfill or insert silently re-assign the
     /// dangling id (which a later `MAX(id)+1` create could even reuse for a
-    /// different category). Fails with [`duckdb::Error::QueryReturnedNoRows`]
-    /// when `id` does not exist.
+    /// different category). The project and tag links (roadmap item 19)
+    /// die with it for the same reason. Fails with
+    /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist.
     pub fn delete_category(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.require_category(id)?;
         self.conn.execute(
             "DELETE FROM categorization_rules WHERE category_id = ?1",
+            params![id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM category_projects WHERE category_id = ?1",
+            params![id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM category_tags WHERE category_id = ?1",
             params![id],
         )?;
         self.conn
@@ -936,6 +1023,473 @@ impl Database {
         Ok(changed as usize)
     }
 
+    // ------------------------------------------------------------------
+    // Projects, tags and their many-to-many links (roadmap item 19)
+    // ------------------------------------------------------------------
+    //
+    // The four link tables (`entry_projects`, `entry_tags`,
+    // `category_projects`, `category_tags`) deliberately carry **no
+    // primary keys and no foreign keys**: on this DuckDB build a failed
+    // constraint statement poisons the connection (see `create_category`),
+    // and every integrity rule is therefore a COUNT pre-check before the
+    // write. Ids *are* reused — `MAX(id)+1` reassigns them once a table
+    // empties — so a link can never silently point at a different entity
+    // after a delete-and-recreate only because every deletion path removes
+    // the deleted entity's link rows first (see `delete_project`,
+    // `delete_tag`, `delete_category` and the entry-deletion paths).
+    //
+    // In the `set_links`/`linked_ids` helpers below only internal
+    // constants (table and column names chosen at each call site) are
+    // interpolated into the statement text; all ids are bound parameters.
+
+    /// All projects ordered by id.
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM projects ORDER BY id")?;
+        let mut projects = Vec::new();
+        for row in stmt.query_map([], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })? {
+            projects.push(row?);
+        }
+        Ok(projects)
+    }
+
+    /// All tags ordered by id.
+    pub fn list_tags(&self) -> Result<Vec<Tag>> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM tags ORDER BY id")?;
+        let mut tags = Vec::new();
+        for row in stmt.query_map([], |row| {
+            Ok(Tag {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })? {
+            tags.push(row?);
+        }
+        Ok(tags)
+    }
+
+    /// Creates a project and returns it. Same pre-check discipline as
+    /// `create_category`: a duplicate name is rejected by an explicit
+    /// COUNT before the write, and the id is the next free one
+    /// (`MAX(id)+1`, race-free under the database mutex).
+    pub fn create_project(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Project, Box<dyn std::error::Error>> {
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM projects WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(format!("Project name \"{name}\" is already in use").into());
+        }
+        let next_id: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM projects", [], |row| {
+                    row.get(0)
+                })?;
+        self.conn.execute(
+            "INSERT INTO projects (id, name) VALUES (?1, ?2)",
+            params![next_id, name],
+        )?;
+        info!("Created project {next_id} ({name})");
+        Ok(Project {
+            id: next_id,
+            name: name.to_string(),
+        })
+    }
+
+    /// Creates a tag and returns it — same discipline as `create_project`.
+    pub fn create_tag(&self, name: &str) -> std::result::Result<Tag, Box<dyn std::error::Error>> {
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM tags WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(format!("Tag name \"{name}\" is already in use").into());
+        }
+        let next_id: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM tags", [], |row| {
+                    row.get(0)
+                })?;
+        self.conn.execute(
+            "INSERT INTO tags (id, name) VALUES (?1, ?2)",
+            params![next_id, name],
+        )?;
+        info!("Created tag {next_id} ({name})");
+        Ok(Tag {
+            id: next_id,
+            name: name.to_string(),
+        })
+    }
+
+    /// Renames a project. Fails with
+    /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist
+    /// (the commands map that to "Project {id} does not exist"), and when
+    /// **another** project already uses `name` (COUNT pre-check, see
+    /// `create_project`). Renaming to its own current name is not a
+    /// conflict. The links survive the rename untouched.
+    pub fn update_project(
+        &self,
+        id: i64,
+        name: &str,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_project(id)?;
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM projects WHERE name = ?1 AND id != ?2",
+            params![name, id],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(format!("Project name \"{name}\" is already in use").into());
+        }
+        self.conn.execute(
+            "UPDATE projects SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        info!("Updated project {id} ({name})");
+        Ok(())
+    }
+
+    /// Renames a tag — same discipline as `update_project`.
+    pub fn update_tag(
+        &self,
+        id: i64,
+        name: &str,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_tag(id)?;
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM tags WHERE name = ?1 AND id != ?2",
+            params![name, id],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(format!("Tag name \"{name}\" is already in use").into());
+        }
+        self.conn
+            .execute("UPDATE tags SET name = ?2 WHERE id = ?1", params![id, name])?;
+        info!("Updated tag {id} ({name})");
+        Ok(())
+    }
+
+    /// Deletes a project and every link pointing at it — both
+    /// `entry_projects` and `category_projects` rows. Entries and
+    /// categories survive — deleting a project must never delete recorded
+    /// time, the same rule as deleting a category. The category-side
+    /// cleanup is not optional: project ids are reused via `MAX(id)+1`
+    /// once the table empties, so a dangling `category_projects` row
+    /// would silently re-link the category to the next project that
+    /// happens to get the old id. Fails with
+    /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist.
+    pub fn delete_project(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_project(id)?;
+        self.conn.execute(
+            "DELETE FROM entry_projects WHERE project_id = ?1",
+            params![id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM category_projects WHERE project_id = ?1",
+            params![id],
+        )?;
+        self.conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        info!("Deleted project {id}");
+        Ok(())
+    }
+
+    /// Deletes a tag and every link pointing at it — both `entry_tags`
+    /// and `category_tags` rows. Entries and categories survive.
+    pub fn delete_tag(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_tag(id)?;
+        self.conn
+            .execute("DELETE FROM entry_tags WHERE tag_id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM category_tags WHERE tag_id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM tags WHERE id = ?1", params![id])?;
+        info!("Deleted tag {id}");
+        Ok(())
+    }
+
+    /// Replaces the **complete** set of links from one owner to the given
+    /// targets (full-set-replace semantics): the owner's current links are
+    /// dropped and exactly `target_ids` are inserted, de-duplicated and
+    /// in first-seen order. An empty `target_ids` clears the owner's links.
+    ///
+    /// Every target is COUNT pre-checked before any write — an unknown id
+    /// fails with a friendly "… id N does not exist" error and leaves the
+    /// owner's existing links intact, never poisoning the connection (the
+    /// tables have no FKs on purpose, see the section header). The owner's
+    /// existence is the caller's job (`set_entry_*`/`set_category_*` call
+    /// `require_entry`/`require_category` first).
+    fn set_links(
+        &self,
+        link_table: &str,
+        owner_col: &str,
+        target_col: &str,
+        target_table: &str,
+        owner_id: i64,
+        target_ids: &[i64],
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut unique: Vec<i64> = Vec::new();
+        for &id in target_ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        for &id in &unique {
+            let exists: bool = self.conn.query_row(
+                &format!("SELECT COUNT(*) > 0 FROM {target_table} WHERE id = ?1"),
+                params![id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(format!("{target_table} id {id} does not exist").into());
+            }
+        }
+        self.conn.execute(
+            &format!("DELETE FROM {link_table} WHERE {owner_col} = ?1"),
+            params![owner_id],
+        )?;
+        for &id in &unique {
+            self.conn.execute(
+                &format!("INSERT INTO {link_table} ({owner_col}, {target_col}) VALUES (?1, ?2)"),
+                params![owner_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// All target ids currently linked to one owner, ordered by target id.
+    fn linked_ids(
+        &self,
+        link_table: &str,
+        owner_col: &str,
+        owner_id: i64,
+        target_col: &str,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {target_col} FROM {link_table} WHERE {owner_col} = ?1
+             ORDER BY {target_col}"
+        ))?;
+        let mut ids = Vec::new();
+        for row in stmt.query_map(params![owner_id], |row| row.get(0))? {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Sets an entry's projects to exactly `project_ids` (see `set_links`).
+    /// Fails with [`duckdb::Error::QueryReturnedNoRows`] when the entry
+    /// does not exist.
+    pub fn set_entry_projects(
+        &self,
+        entry_id: i64,
+        project_ids: &[i64],
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_entry(entry_id)?;
+        self.set_links(
+            "entry_projects",
+            "entry_id",
+            "project_id",
+            "projects",
+            entry_id,
+            project_ids,
+        )
+    }
+
+    /// Sets an entry's tags to exactly `tag_ids` (see `set_links`).
+    pub fn set_entry_tags(
+        &self,
+        entry_id: i64,
+        tag_ids: &[i64],
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_entry(entry_id)?;
+        self.set_links(
+            "entry_tags",
+            "entry_id",
+            "tag_id",
+            "tags",
+            entry_id,
+            tag_ids,
+        )
+    }
+
+    /// Sets a category's projects to exactly `project_ids` (see
+    /// `set_links`). Fails with [`duckdb::Error::QueryReturnedNoRows`]
+    /// when the category does not exist.
+    pub fn set_category_projects(
+        &self,
+        category_id: i64,
+        project_ids: &[i64],
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_category(category_id)?;
+        self.set_links(
+            "category_projects",
+            "category_id",
+            "project_id",
+            "projects",
+            category_id,
+            project_ids,
+        )
+    }
+
+    /// Sets a category's tags to exactly `tag_ids` (see `set_links`).
+    pub fn set_category_tags(
+        &self,
+        category_id: i64,
+        tag_ids: &[i64],
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_category(category_id)?;
+        self.set_links(
+            "category_tags",
+            "category_id",
+            "tag_id",
+            "tags",
+            category_id,
+            tag_ids,
+        )
+    }
+
+    /// An entry's projects, in id order. The link table is filtered
+    /// against the full project list in Rust rather than with a dynamic
+    /// IN clause: both tables are tiny (a personal tracker's worth of
+    /// rows), and it keeps the SQL fixed-text.
+    pub fn list_entry_projects(&self, entry_id: i64) -> Result<Vec<Project>> {
+        self.require_entry(entry_id)?;
+        let ids = self.linked_ids("entry_projects", "entry_id", entry_id, "project_id")?;
+        Ok(self
+            .list_projects()?
+            .into_iter()
+            .filter(|project| ids.contains(&project.id))
+            .collect())
+    }
+
+    /// An entry's tags, in id order — same filtering as
+    /// `list_entry_projects`.
+    pub fn list_entry_tags(&self, entry_id: i64) -> Result<Vec<Tag>> {
+        self.require_entry(entry_id)?;
+        let ids = self.linked_ids("entry_tags", "entry_id", entry_id, "tag_id")?;
+        Ok(self
+            .list_tags()?
+            .into_iter()
+            .filter(|tag| ids.contains(&tag.id))
+            .collect())
+    }
+
+    /// A category's projects, in id order — same filtering as
+    /// `list_entry_projects`.
+    pub fn list_category_projects(&self, category_id: i64) -> Result<Vec<Project>> {
+        self.require_category(category_id)?;
+        let ids = self.linked_ids(
+            "category_projects",
+            "category_id",
+            category_id,
+            "project_id",
+        )?;
+        Ok(self
+            .list_projects()?
+            .into_iter()
+            .filter(|project| ids.contains(&project.id))
+            .collect())
+    }
+
+    /// A category's tags, in id order — same filtering as
+    /// `list_entry_projects`.
+    pub fn list_category_tags(&self, category_id: i64) -> Result<Vec<Tag>> {
+        self.require_category(category_id)?;
+        let ids = self.linked_ids("category_tags", "category_id", category_id, "tag_id")?;
+        Ok(self
+            .list_tags()?
+            .into_iter()
+            .filter(|tag| ids.contains(&tag.id))
+            .collect())
+    }
+
+    /// Every entry's stable id, oldest first — the UI's handle for asking
+    /// "which entries carry which tags?" (roadmap item 19). The
+    /// `ActivityEntry` struct itself stays id-free on purpose: its shape
+    /// is frozen by the CSV/JSON export, which builds every field by
+    /// hand.
+    pub fn all_entry_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM activityRecords ORDER BY start_time, id")?;
+        let mut ids = Vec::new();
+        for row in stmt.query_map([], |row| row.get(0))? {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Every entry carrying `tag_id`, oldest first — the acceptance
+    /// criterion "filtering by tag works". A tag with no links (or a
+    /// deleted one) simply matches nothing; entries and tags survive
+    /// independently of this query.
+    pub fn entries_for_tag(&self, tag_id: i64) -> Result<Vec<ActivityEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.start_time, e.end_time, e.title, e.process_path, e.app_name,
+                    e.is_idle, e.is_audio_playing
+             FROM activityRecords e
+             JOIN entry_tags t ON t.entry_id = e.id
+             WHERE t.tag_id = ?1
+             ORDER BY e.start_time",
+        )?;
+        let mut entries = Vec::new();
+        for row in stmt.query_map(params![tag_id], |row| {
+            Ok(ActivityEntry {
+                start_time: row.get(0)?,
+                end_time: row.get(1)?,
+                title: row.get(2)?,
+                process_path: PathBuf::from(row.get::<_, String>(3)?),
+                app_name: row.get(4)?,
+                is_idle: row.get(5)?,
+                is_audio_playing: row.get(6)?,
+            })
+        })? {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Fails unless an entry with `id` exists — same pattern as
+    /// `require_category`.
+    fn require_entry(&self, id: i64) -> Result<()> {
+        self.conn.query_row(
+            "SELECT 1 FROM activityRecords WHERE id = ?1",
+            params![id],
+            |_| Ok(()),
+        )?;
+        Ok(())
+    }
+
+    /// Fails unless a project with `id` exists — same pattern as
+    /// `require_category`.
+    fn require_project(&self, id: i64) -> Result<()> {
+        self.conn
+            .query_row("SELECT 1 FROM projects WHERE id = ?1", params![id], |_| {
+                Ok(())
+            })?;
+        Ok(())
+    }
+
+    /// Fails unless a tag with `id` exists — same pattern as
+    /// `require_category`.
+    fn require_tag(&self, id: i64) -> Result<()> {
+        self.conn
+            .query_row("SELECT 1 FROM tags WHERE id = ?1", params![id], |_| Ok(()))?;
+        Ok(())
+    }
+
     /// Schema version recorded in the database: 0 for a legacy database that
     /// predates `schema_meta`.
     fn read_schema_version(conn: &Connection) -> Result<u32> {
@@ -973,11 +1527,28 @@ impl Database {
         let rules = self.list_categorization_rules()?;
         let category_id =
             categorize::select_category(&rules, &entry.app_name, process_path, &entry.title);
+        // Stable row identity for the v6 link tables (roadmap item 19):
+        // the next free id — MAX+1 over the live rows, race-free under
+        // the database mutex, the same pattern as categories. Ids are
+        // unique among live entries; after a delete-all the sequence
+        // restarts, which is safe because every deletion path removes
+        // link rows before the entries, so a recycled id can never
+        // inherit links. The `MAX(id)` lookup is a scan of an unindexed
+        // column on the collector's hot path — accepted for now (a
+        // sequence or counter table was weighed and rejected in
+        // DECISIONS.md); an index on `id` is the cheap fallback if
+        // profiling ever shows it.
+        let next_id: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM activityRecords",
+            [],
+            |row| row.get(0),
+        )?;
         self.conn.execute(
             "INSERT INTO activityRecords
-            (start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing, category_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (id, start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing, category_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
+                next_id,
                 entry.start_time,
                 entry.end_time,
                 entry.title,
@@ -1069,6 +1640,11 @@ impl Database {
     /// rows. This is the "everything" mode of roadmap item 12; the UI is
     /// required to ask for an explicit confirmation before invoking it.
     pub fn delete_all_entries(&self) -> Result<usize> {
+        // The link rows die with their entries (roadmap item 19): every
+        // entry goes, so every entry-side link goes. The project and tag
+        // entities themselves survive.
+        self.conn.execute("DELETE FROM entry_projects", [])?;
+        self.conn.execute("DELETE FROM entry_tags", [])?;
         let rows = self.conn.execute("DELETE FROM activityRecords", [])?;
         info!("Deleted all activity rows: {rows}");
         Ok(rows)
@@ -1087,6 +1663,21 @@ impl Database {
             debug!("Empty or inverted delete range; nothing to delete");
             return Ok(0);
         }
+        // Link rows are removed with the entries they point at, before the
+        // entries themselves go (the subquery needs the rows to still
+        // exist). Only rows whose start is inside the range are touched.
+        self.conn.execute(
+            "DELETE FROM entry_projects
+             WHERE entry_id IN (SELECT id FROM activityRecords
+                                WHERE epoch_ms(start_time) >= ? AND epoch_ms(start_time) < ?)",
+            params![start_time_ms, end_time_ms],
+        )?;
+        self.conn.execute(
+            "DELETE FROM entry_tags
+             WHERE entry_id IN (SELECT id FROM activityRecords
+                                WHERE epoch_ms(start_time) >= ? AND epoch_ms(start_time) < ?)",
+            params![start_time_ms, end_time_ms],
+        )?;
         let rows = self.conn.execute(
             "DELETE FROM activityRecords
              WHERE epoch_ms(start_time) >= ? AND epoch_ms(start_time) < ?",
@@ -1107,6 +1698,18 @@ impl Database {
             debug!("Empty app name; nothing to delete");
             return Ok(0);
         }
+        // Link rows die with the entries (roadmap item 19) — same
+        // subquery-first order as `delete_entries_between`.
+        self.conn.execute(
+            "DELETE FROM entry_projects
+             WHERE entry_id IN (SELECT id FROM activityRecords WHERE app_name = ?)",
+            params![app_name],
+        )?;
+        self.conn.execute(
+            "DELETE FROM entry_tags
+             WHERE entry_id IN (SELECT id FROM activityRecords WHERE app_name = ?)",
+            params![app_name],
+        )?;
         let rows = self.conn.execute(
             "DELETE FROM activityRecords WHERE app_name = ?",
             params![app_name],
@@ -1121,6 +1724,20 @@ impl Database {
     /// data even if it began long ago, so purging can never touch the
     /// current session. Returns the number of deleted rows.
     pub fn purge_entries_older_than(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        // Link rows die with the purged entries (roadmap item 19) — same
+        // subquery-first order as the other deletion paths.
+        self.conn.execute(
+            "DELETE FROM entry_projects
+             WHERE entry_id IN (SELECT id FROM activityRecords
+                                WHERE epoch_ms(end_time) < ?)",
+            params![cutoff.timestamp_millis()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM entry_tags
+             WHERE entry_id IN (SELECT id FROM activityRecords
+                                WHERE epoch_ms(end_time) < ?)",
+            params![cutoff.timestamp_millis()],
+        )?;
         let rows = self.conn.execute(
             "DELETE FROM activityRecords WHERE epoch_ms(end_time) < ?",
             params![cutoff.timestamp_millis()],
@@ -2311,7 +2928,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
     }
 
     #[test]
@@ -2354,15 +2971,42 @@ mod tests {
         // Opening with the current code migrates the file in place: v1 adds
         // the bookkeeping, v2 adds the settings table, v3 adds the categories
         // table (with the default categories seeded), v4 adds the
-        // categorization rules and the `category_id` link column, and v5
-        // adds the categories' productivity level.
+        // categorization rules and the `category_id` link column, v5 adds
+        // the categories' productivity level, and v6 adds the entry ids,
+        // projects, tags and their link tables.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
+
+        // v6 backfilled the legacy row's id from its rowid: no row is left
+        // without one, and the id works as a link target right away.
+        let missing_ids: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM activityRecords WHERE id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            missing_ids, 0,
+            "the v6 backfill must give every legacy row an id"
+        );
+        let legacy_id: i64 = db
+            .conn
+            .query_row(
+                "SELECT id FROM activityRecords WHERE app_name = 'OldApp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tag = db.create_tag("legacy-check").unwrap();
+        db.set_entry_tags(legacy_id, &[tag.id]).unwrap();
+        assert_eq!(db.entries_for_tag(tag.id).unwrap().len(), 1);
 
         // The migrated schema is fully usable: new writes and reads work.
         db.insert_activity_entry(&entry(
@@ -2374,10 +3018,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 5, nothing is duplicated.
+        // Re-opening is stable: version stays 6, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -2400,14 +3044,14 @@ mod tests {
         assert_eq!(legacy_category, None);
 
         // The version guard must also not re-run the migrations: exactly one
-        // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5). (MAX()
-        // would hide duplicates, so count explicitly; the PRIMARY KEY on
-        // schema_meta.version makes this fail loudly too.)
+        // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6).
+        // (MAX() would hide duplicates, so count explicitly; the PRIMARY KEY
+        // on schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 5, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 6, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -2428,10 +3072,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
 
         // The retried migration created everything that was missing, and v2,
-        // v3, v4 and v5 then applied on top of it.
+        // v3, v4, v5 and v6 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -2448,19 +3092,19 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 5);
+        assert_eq!(meta_rows, 6);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2–v5 schemas exist, but schema_meta still says
+        // the full v2–v6 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
-        // the v4/v5 column checks skip the existing columns, the INSERTs land
+        // the v4–v6 column checks skip the existing columns, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 5 and nothing would retry, so every
+        // MAX(version) would still be 6 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -2489,7 +3133,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -2512,7 +3156,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 5);
+        assert_eq!(meta_rows, 6);
     }
 
     #[test]
@@ -2643,8 +3287,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            5,
-            "v2, v3, v4 and v5 must apply on top of v1"
+            6,
+            "v2, v3, v4, v5 and v6 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -2658,7 +3302,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 5);
+        assert_eq!(meta_rows, 6);
 
         // The v3 defaults were seeded by the upgrade, and the v5 level
         // column reads back as the neutral default on every one of them.
@@ -2772,13 +3416,17 @@ mod tests {
 
         // A year of 5-second samples across 50 apps: 150k rows, inserted in a
         // single bulk statement (row-by-row inserts would measure the wrong
-        // thing — this test is about aggregation speed).
+        // thing — this test is about aggregation speed). The bulk insert
+        // carries explicit ids (the generate_series counter) so the fixture
+        // keeps the post-v6 invariant every live row has an id — otherwise
+        // 150k NULL-id rows would outlive the migration that backfilled them.
         let insert_start = std::time::Instant::now();
         db.conn
             .execute(
                 "INSERT INTO activityRecords
-                    (start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing)
+                    (id, start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing)
                 SELECT
+                    i,
                     TIMESTAMP '2025-01-01 00:00:00' + INTERVAL '1 second' * (i * 210),
                     TIMESTAMP '2025-01-01 00:00:00' + INTERVAL '1 second' * (i * 210) + INTERVAL '5 seconds',
                     'Sample ' || i,
@@ -2995,8 +3643,8 @@ mod tests {
 
     /// Roadmap item 18, migration acceptance: a v4-era database (rules and
     /// the link column present, categories without a level, bookkeeping
-    /// 1–4) opens as v5 with every existing category backfilled to
-    /// 'neutral', and levels are writable right away.
+    /// 1–4) opens at the current schema with every existing category
+    /// backfilled to 'neutral', and levels are writable right away.
     #[test]
     fn v4_database_is_upgraded_with_productivity_levels() {
         let dir = TempDir::new().unwrap();
@@ -3066,7 +3714,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
 
         // The pre-existing data survived, and the backfill levelled the
         // column: 'neutral' is stored in the row, not just assumed on read.
@@ -3117,7 +3765,7 @@ mod tests {
     }
 
     /// Roadmap item 17, migration acceptance: a v3-era database (activity
-    /// rows, categories, bookkeeping 1–3) is upgraded through v4 and v5
+    /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5 and v6
     /// without any data loss, and the new features are usable right away.
     #[test]
     fn v3_database_is_upgraded_with_rules_and_link_column() {
@@ -3181,7 +3829,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -3212,6 +3860,605 @@ mod tests {
             })
             .unwrap();
         assert_eq!(category, Some(3));
+    }
+
+    /// Roadmap item 19, migration acceptance: a v5-era database (entries
+    /// with category_id, categorised categories, bookkeeping 1–5) is
+    /// upgraded to v6 without data loss, every legacy entry gets a unique
+    /// id, and projects and tags are usable right away.
+    #[test]
+    fn v5_database_is_upgraded_with_projects_and_tags() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v5.duckdb");
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN,
+                    category_id INTEGER
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES
+                    ('2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                     'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false, NULL),
+                    ('2026-01-02 10:00:00', '2026-01-02 10:05:00',
+                     'newer title', 'C:\\Program Files\\NewApp\\new.exe', 'NewApp', true, false, 1)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL,
+                    productivity_level TEXT NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO categories VALUES
+                    (1, 'Work', '#3b82f6', 'productive'),
+                    (2, 'Personal', '#22c55e', 'neutral')",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categorization_rules (
+                    id INTEGER PRIMARY KEY,
+                    priority INTEGER NOT NULL,
+                    app_pattern TEXT NOT NULL,
+                    process_pattern TEXT NOT NULL,
+                    title_pattern TEXT NOT NULL,
+                    category_id INTEGER NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            for version in 1..=5 {
+                conn.execute(
+                    &format!("INSERT INTO schema_meta VALUES ({version})"),
+                    params![],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+
+        // Both legacy rows survived with their data, and every one of them
+        // got a unique id — no NULLs left behind.
+        let entries = db.all_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].app_name, "OldApp");
+        assert_eq!(entries[1].app_name, "NewApp");
+        let ids = db.all_entry_ids().unwrap();
+        assert_eq!(ids.len(), 2);
+        let unique: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 2, "backfilled ids must be unique");
+
+        // The v5 data is intact.
+        let categories = db.list_categories().unwrap();
+        assert_eq!(categories.len(), 2);
+        assert_eq!(categories[0].name, "Work");
+        assert_eq!(categories[0].productivity_level, "productive");
+
+        // The new features are usable on the upgraded database without a
+        // reopen: links work on the backfilled ids right away.
+        let project = db.create_project("Website").unwrap();
+        let tag = db.create_tag("urgent").unwrap();
+        db.set_entry_projects(ids[0], &[project.id]).unwrap();
+        db.set_entry_tags(ids[1], &[tag.id]).unwrap();
+        assert_eq!(db.list_entry_projects(ids[0]).unwrap(), vec![project]);
+        assert_eq!(db.entries_for_tag(tag.id).unwrap().len(), 1);
+        assert_eq!(db.list_entry_tags(ids[1]).unwrap(), vec![tag]);
+
+        // A fresh insert continues the id sequence past the backfilled ones.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-03T10:00:00Z",
+            "2026-01-03T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let new_ids = db.all_entry_ids().unwrap();
+        assert_eq!(new_ids.len(), 3);
+        assert!(
+            new_ids[2] > *ids.iter().max().unwrap(),
+            "new ids must continue past the backfilled ones"
+        );
+    }
+
+    /// Roadmap item 19, CRUD acceptance: projects and tags are created
+    /// with the next free id, listed in id order, renamed (their own name
+    /// is never a conflict, another entity's name in the same table is),
+    /// and deleted — in their own name spaces, and a missing id fails
+    /// loudly instead of silently doing nothing.
+    #[test]
+    fn project_and_tag_crud() {
+        let (_dir, db) = test_db();
+        // A fresh database has no projects and no tags — unlike categories,
+        // which come pre-seeded with six defaults.
+        assert!(db.list_projects().unwrap().is_empty());
+        assert!(db.list_tags().unwrap().is_empty());
+
+        // Create: ids start at 1 in each table, independently.
+        let project = db.create_project("Website").unwrap();
+        assert_eq!(project.id, 1);
+        let tag = db.create_tag("urgent").unwrap();
+        assert_eq!(tag.id, 1);
+        let second = db.create_tag("waiting").unwrap();
+        assert_eq!(second.id, 2);
+        let mobile = db.create_project("Mobile").unwrap();
+        assert_eq!(mobile.id, 2);
+        assert_eq!(
+            db.list_projects().unwrap(),
+            vec![project.clone(), mobile.clone()]
+        );
+        assert_eq!(db.list_tags().unwrap(), vec![tag.clone(), second.clone()]);
+
+        // The name spaces are independent: a tag may carry the name a
+        // project already uses, and vice versa.
+        db.create_tag("Website").unwrap();
+        db.create_project("urgent").unwrap();
+
+        // Update: renames stick; renaming to the entity's own current name
+        // is not a conflict; another entity's name in the same table is.
+        db.update_project(project.id, "Website v2").unwrap();
+        db.update_project(project.id, "Website v2").unwrap();
+        db.update_tag(tag.id, "urgent!").unwrap();
+        let taken = db.update_tag(second.id, "urgent!").unwrap_err();
+        assert!(
+            taken.to_string().contains("already in use"),
+            "unexpected error: {taken}"
+        );
+        let dup = db.create_project("Mobile").unwrap_err();
+        assert!(
+            dup.to_string().contains("already in use"),
+            "unexpected error: {dup}"
+        );
+
+        // Missing ids fail loudly instead of silently doing nothing.
+        let is_no_rows = |e: Box<dyn std::error::Error>| {
+            e.downcast_ref::<duckdb::Error>()
+                .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
+        };
+        assert!(is_no_rows(db.update_project(9999, "Ghost").unwrap_err()));
+        assert!(is_no_rows(db.delete_project(9999).unwrap_err()));
+        assert!(is_no_rows(db.update_tag(9999, "Ghost").unwrap_err()));
+        assert!(is_no_rows(db.delete_tag(9999).unwrap_err()));
+        assert!(matches!(
+            db.list_entry_projects(9999).unwrap_err(),
+            duckdb::Error::QueryReturnedNoRows
+        ));
+        assert!(matches!(
+            db.list_category_tags(9999).unwrap_err(),
+            duckdb::Error::QueryReturnedNoRows
+        ));
+
+        // Delete: the entity goes, in its own table only.
+        db.delete_project(project.id).unwrap();
+        db.delete_tag(tag.id).unwrap();
+        let projects = db.list_projects().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0], mobile);
+        assert_eq!(projects[1].name, "urgent");
+        let tags = db.list_tags().unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].name, "waiting");
+        assert_eq!(tags[1].name, "Website");
+    }
+
+    /// Roadmap item 19, linking acceptance: entries and categories both
+    /// link many-to-many to projects and tags. Setting links replaces the
+    /// full set (duplicates in the input ignored); an unknown target fails
+    /// friendly and leaves the old links untouched; deleting a project or
+    /// tag removes exactly its links and nothing else.
+    #[test]
+    fn links_are_many_to_many_and_replace_as_a_full_set() {
+        let (_dir, db) = test_db();
+        let p1 = db.create_project("Alpha").unwrap();
+        let p2 = db.create_project("Beta").unwrap();
+        let t1 = db.create_tag("red").unwrap();
+        let t2 = db.create_tag("blue").unwrap();
+
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-02T10:00:00Z",
+            "2026-01-02T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-03T10:00:00Z",
+            "2026-01-03T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let ids = db.all_entry_ids().unwrap();
+        assert_eq!(ids.len(), 3);
+
+        // Several links at once; duplicates in the input are ignored, and
+        // the read-back is in id order.
+        db.set_entry_projects(ids[0], &[p2.id, p1.id, p1.id])
+            .unwrap();
+        db.set_entry_tags(ids[0], &[t1.id, t2.id]).unwrap();
+        assert_eq!(
+            db.list_entry_projects(ids[0]).unwrap(),
+            vec![p1.clone(), p2.clone()]
+        );
+        assert_eq!(
+            db.list_entry_tags(ids[0]).unwrap(),
+            vec![t1.clone(), t2.clone()]
+        );
+
+        // Many-to-many in both directions: the same tag lands on several
+        // entries, and entries_for_tag sees exactly them, oldest first.
+        db.set_entry_tags(ids[1], &[t1.id]).unwrap();
+        db.set_entry_tags(ids[2], &[t1.id]).unwrap();
+        let tagged = db.entries_for_tag(t1.id).unwrap();
+        assert_eq!(tagged.len(), 3);
+        assert_eq!(tagged[0].app_name, "Code");
+        assert_eq!(tagged[1].app_name, "Firefox");
+        assert_eq!(tagged[2].app_name, "Code");
+
+        // Full-set replacement: the old links are gone, the new ones are
+        // in; an empty set clears the owner's links.
+        db.set_entry_tags(ids[0], &[t2.id]).unwrap();
+        assert_eq!(db.list_entry_tags(ids[0]).unwrap(), vec![t2.clone()]);
+        db.set_entry_projects(ids[0], &[]).unwrap();
+        assert!(db.list_entry_projects(ids[0]).unwrap().is_empty());
+
+        // Categories link the same way.
+        let category = db.list_categories().unwrap()[0].id;
+        db.set_category_projects(category, &[p1.id]).unwrap();
+        db.set_category_tags(category, &[t2.id]).unwrap();
+        assert_eq!(
+            db.list_category_projects(category).unwrap(),
+            vec![p1.clone()]
+        );
+        assert_eq!(db.list_category_tags(category).unwrap(), vec![t2.clone()]);
+
+        // Unknown targets fail friendly — with the full message — and
+        // leave the owner's existing links intact (the pre-check runs
+        // before any write, so the connection is never poisoned either).
+        let err = db.set_entry_tags(ids[1], &[t1.id, 9999]).unwrap_err();
+        assert!(
+            err.to_string().contains("tags id 9999 does not exist"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(db.list_entry_tags(ids[1]).unwrap(), vec![t1.clone()]);
+        let err = db.set_category_projects(category, &[9999]).unwrap_err();
+        assert!(
+            err.to_string().contains("projects id 9999 does not exist"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            db.list_category_projects(category).unwrap(),
+            vec![p1.clone()]
+        );
+
+        // Unknown owners fail with the no-rows error the command layer
+        // maps to "{Entity} {id} does not exist".
+        assert!(db.set_entry_projects(9999, &[p1.id]).is_err());
+        assert!(db.set_entry_tags(9999, &[t1.id]).is_err());
+        assert!(db.set_category_projects(9999, &[p1.id]).is_err());
+        assert!(db.set_category_tags(9999, &[t1.id]).is_err());
+        // Reading links for a missing owner fails the same way.
+        assert!(matches!(
+            db.list_entry_projects(9999).unwrap_err(),
+            duckdb::Error::QueryReturnedNoRows
+        ));
+        assert!(matches!(
+            db.list_category_tags(9999).unwrap_err(),
+            duckdb::Error::QueryReturnedNoRows
+        ));
+
+        // Deleting a project removes exactly its links: the category's
+        // project link goes, entries and the other entities survive.
+        db.delete_project(p1.id).unwrap();
+        assert!(db.list_category_projects(category).unwrap().is_empty());
+        // Raw counts as well: the getters above filter against live
+        // entities and would hide a dangling row, and a dangling
+        // `category_projects` row is not cosmetic — see the id-reuse
+        // check at the end of this test.
+        assert_eq!(category_link_rows(&db, category), (0, 1));
+        assert_eq!(db.list_projects().unwrap(), vec![p2.clone()]);
+        assert_eq!(db.all_entries().unwrap().len(), 3);
+        assert_eq!(db.list_categories().unwrap().len(), 6);
+
+        // Deleting a tag removes exactly its links, on entries and
+        // categories alike — and never touches the other tag's links.
+        db.delete_tag(t2.id).unwrap();
+        assert!(db.list_entry_tags(ids[0]).unwrap().is_empty());
+        assert!(db.list_category_tags(category).unwrap().is_empty());
+        // ids[0] carried t2 only (its project links were cleared above),
+        // the category carried t2 only.
+        assert_eq!(entry_link_rows(&db, ids[0]), (0, 0));
+        assert_eq!(category_link_rows(&db, category), (0, 0));
+        assert_eq!(db.entries_for_tag(t1.id).unwrap().len(), 2); // ids[1], ids[2]
+        assert_eq!(db.list_tags().unwrap(), vec![t1.clone()]);
+        assert_eq!(db.list_entry_tags(ids[1]).unwrap(), vec![t1]);
+
+        // Why the raw counts matter: entity ids are reused via
+        // `MAX(id)+1` once a table empties. A dangling `category_projects`
+        // row left by `delete_project` would silently re-link the category
+        // to the next project that inherits the old id — and the
+        // live-filtered getter would happily show it.
+        db.delete_project(p2.id).unwrap();
+        assert!(db.list_projects().unwrap().is_empty());
+        let p3 = db.create_project("Gamma").unwrap();
+        assert_eq!(p3.id, p1.id, "the emptied table reuses the old id");
+        assert!(db.list_category_projects(category).unwrap().is_empty());
+        assert_eq!(category_link_rows(&db, category), (0, 0));
+    }
+
+    /// Roadmap item 19, acceptance criterion: "filtering by tag works" —
+    /// exactly the linked entries come back, oldest first; a tag nobody
+    /// carries matches nothing.
+    #[test]
+    fn filtering_by_tag_returns_linked_entries() {
+        let (_dir, db) = test_db();
+        let invoices = db.create_tag("invoices").unwrap();
+        let fyi = db.create_tag("fyi").unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-02T10:00:00Z",
+            "2026-01-02T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-03T10:00:00Z",
+            "2026-01-03T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let ids = db.all_entry_ids().unwrap();
+
+        db.set_entry_tags(ids[1], &[invoices.id]).unwrap();
+        db.set_entry_tags(ids[2], &[fyi.id]).unwrap();
+
+        let filtered = db.entries_for_tag(invoices.id).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].app_name, "Firefox");
+        assert_eq!(filtered[0].start_time, ts("2026-01-02T10:00:00Z"));
+
+        // Oldest first when several entries carry the tag (Jan 3 carries
+        // "fyi", not "invoices").
+        db.set_entry_tags(ids[0], &[invoices.id]).unwrap();
+        let filtered = db.entries_for_tag(invoices.id).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].start_time, ts("2026-01-01T10:00:00Z"));
+        assert_eq!(filtered[1].start_time, ts("2026-01-02T10:00:00Z"));
+
+        // A tag nobody carries matches nothing.
+        let lonely = db.create_tag("lonely").unwrap();
+        assert!(db.entries_for_tag(lonely.id).unwrap().is_empty());
+    }
+
+    /// Entry ids are unique among live entries. After a delete-all the
+    /// sequence restarts at MAX(id) + 1 over the remaining rows, so a
+    /// deleted id can come back — safe, because every deletion path
+    /// removes link rows before the entries, so no links are left for a
+    /// recycled id to inherit.
+    #[test]
+    fn entry_id_reuse_after_delete_all_inherits_no_links() {
+        let (_dir, db) = test_db();
+        let project = db.create_project("Alpha").unwrap();
+        let tag = db.create_tag("red").unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-02T10:00:00Z",
+            "2026-01-02T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(db.all_entry_ids().unwrap(), vec![1, 2]);
+        db.set_entry_tags(1, &[tag.id]).unwrap();
+        db.set_entry_projects(2, &[project.id]).unwrap();
+
+        // Delete-all: the entries go and their link rows go with them
+        // (links first), so nothing can outlive its entry.
+        db.delete_all_entries().unwrap();
+        assert!(db.all_entry_ids().unwrap().is_empty());
+        assert_eq!(entry_link_rows(&db, 1), (0, 0));
+        assert_eq!(entry_link_rows(&db, 2), (0, 0));
+
+        // The sequence restarts — id 1 is back — and starts with empty
+        // links: nothing is inherited from the old entry.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-03T10:00:00Z",
+            "2026-01-03T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(db.all_entry_ids().unwrap(), vec![1]);
+        assert_eq!(entry_link_rows(&db, 1), (0, 0));
+        assert!(db.list_entry_tags(1).unwrap().is_empty());
+        assert!(db.list_entry_projects(1).unwrap().is_empty());
+        assert!(db.entries_for_tag(tag.id).unwrap().is_empty());
+    }
+
+    /// Counts the entry-side link rows for one entry id, raw — the public
+    /// API cannot see the links of entries that no longer exist, and that
+    /// is exactly what the deletion paths must clean up.
+    fn entry_link_rows(db: &Database, entry_id: i64) -> (i64, i64) {
+        let projects: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_projects WHERE entry_id = ?1",
+                params![entry_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tags: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_tags WHERE entry_id = ?1",
+                params![entry_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (projects, tags)
+    }
+
+    /// Counts the category-side link rows for one category id, raw — the
+    /// live-filtered getters hide rows pointing at a deleted category, and
+    /// a dangling row plus an id reused by `MAX(id)+1` would silently
+    /// re-link a brand-new entity to it.
+    fn category_link_rows(db: &Database, category_id: i64) -> (i64, i64) {
+        let projects: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM category_projects WHERE category_id = ?1",
+                params![category_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tags: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM category_tags WHERE category_id = ?1",
+                params![category_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (projects, tags)
+    }
+
+    /// Roadmap item 19, deletion acceptance: every path that removes
+    /// entries also removes their links — and only their links. Projects
+    /// and tags themselves survive; surviving entries keep theirs.
+    #[test]
+    fn entry_deletion_paths_clean_up_links() {
+        let (_dir, db) = test_db();
+        let project = db.create_project("Alpha").unwrap();
+        let tag = db.create_tag("red").unwrap();
+
+        // Four entries: two apps across four days.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-02T10:00:00Z",
+            "2026-01-02T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-03T10:00:00Z",
+            "2026-01-03T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-04T10:00:00Z",
+            "2026-01-04T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let ids = db.all_entry_ids().unwrap();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        // E1 -> project+tag, E2 -> tag, E3 -> project, E4 -> project+tag.
+        db.set_entry_projects(ids[0], &[project.id]).unwrap();
+        db.set_entry_tags(ids[0], &[tag.id]).unwrap();
+        db.set_entry_tags(ids[1], &[tag.id]).unwrap();
+        db.set_entry_projects(ids[2], &[project.id]).unwrap();
+        db.set_entry_projects(ids[3], &[project.id]).unwrap();
+        db.set_entry_tags(ids[3], &[tag.id]).unwrap();
+
+        // App deletion: only the Firefox entries lose their links.
+        assert_eq!(db.delete_entries_for_app("Firefox").unwrap(), 2);
+        assert_eq!(entry_link_rows(&db, ids[1]), (0, 0));
+        assert_eq!(entry_link_rows(&db, ids[3]), (0, 0));
+        assert_eq!(entry_link_rows(&db, ids[0]), (1, 1));
+        assert_eq!(entry_link_rows(&db, ids[2]), (1, 0));
+        assert_eq!(db.entries_for_tag(tag.id).unwrap().len(), 1); // only E1; E3 carries the project, not the tag
+
+        // Range deletion: only the Jan 1 entry loses its links.
+        let start = epoch_ms("2026-01-01T00:00:00Z");
+        let end = epoch_ms("2026-01-02T00:00:00Z");
+        assert_eq!(db.delete_entries_between(start, end).unwrap(), 1);
+        assert_eq!(entry_link_rows(&db, ids[0]), (0, 0));
+        assert_eq!(entry_link_rows(&db, ids[2]), (1, 0));
+
+        // Purge: entries ending before the cutoff lose theirs.
+        let purged = db
+            .purge_entries_older_than(ts("2026-01-04T00:00:00Z"))
+            .unwrap();
+        assert_eq!(purged, 1); // E3; E4 already went with the app deletion
+        assert_eq!(entry_link_rows(&db, ids[2]), (0, 0));
+        assert!(db.entries_for_tag(tag.id).unwrap().is_empty());
+
+        // Delete-all: the last entry goes and every entry-side link row
+        // with it.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-02-01T10:00:00Z",
+            "2026-02-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let fresh = db.all_entry_ids().unwrap();
+        // The sequence restarts at MAX(id) + 1 over the (now empty) table:
+        // id 1 is back — safe, because E1's links died with E1.
+        assert_eq!(fresh, vec![1]);
+        db.set_entry_projects(fresh[0], &[project.id]).unwrap();
+        db.set_entry_tags(fresh[0], &[tag.id]).unwrap();
+        assert_eq!(db.delete_all_entries().unwrap(), 1);
+        assert_eq!(entry_link_rows(&db, fresh[0]), (0, 0));
+        assert!(db.all_entry_ids().unwrap().is_empty());
+
+        // The entities themselves survived every deletion path.
+        assert_eq!(db.list_projects().unwrap(), vec![project]);
+        assert_eq!(db.list_tags().unwrap(), vec![tag]);
     }
 
     /// Roadmap item 17, insert-path acceptance: entries are categorized the
@@ -3354,7 +4601,7 @@ mod tests {
             .execute(
                 "INSERT INTO activityRecords VALUES (
                     '2026-01-01 10:00:00', '2026-01-01 10:05:00',
-                    'SALE 50%_OFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL
+                    'SALE 50%_OFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL, 1
                 )",
                 params![],
             )
@@ -3365,7 +4612,7 @@ mod tests {
             .execute(
                 "INSERT INTO activityRecords VALUES (
                     '2026-01-01 11:00:00', '2026-01-01 11:05:00',
-                    'SALE 50XOFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL
+                    'SALE 50XOFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL, 2
                 )",
                 params![],
             )
@@ -3420,8 +4667,34 @@ mod tests {
         ))
         .unwrap();
 
+        // Roadmap item 19: the category's project and tag links die with
+        // it. The raw counts prove the cleanup — the live-filtered getters
+        // cannot see rows pointing at a deleted category, and a dangling
+        // row would re-surface the moment an id is reused.
+        let project = db.create_project("Archive").unwrap();
+        let tag = db.create_tag("old").unwrap();
+        db.set_category_projects(category.id, &[project.id])
+            .unwrap();
+        db.set_category_tags(category.id, &[tag.id]).unwrap();
+        assert_eq!(category_link_rows(&db, category.id), (1, 1));
+
         db.delete_category(category.id).unwrap();
 
+        assert_eq!(
+            category_link_rows(&db, category.id),
+            (0, 0),
+            "project and tag links must go with the category"
+        );
+        assert_eq!(
+            db.list_projects().unwrap().len(),
+            1,
+            "the project entity itself survives"
+        );
+        assert_eq!(
+            db.list_tags().unwrap().len(),
+            1,
+            "the tag entity itself survives"
+        );
         assert!(
             db.list_categorization_rules().unwrap().is_empty(),
             "rules routing to a deleted category must go with it"

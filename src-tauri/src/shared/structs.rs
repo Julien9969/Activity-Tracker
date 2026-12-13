@@ -74,6 +74,28 @@ pub struct CategorizationRule {
     pub category_id: i64,
 }
 
+/// A project entries and categories can be grouped under (roadmap item 19).
+/// Projects are plain user-created containers: no colour, no defaults —
+/// the user decides what a project means. Linking is many-to-many through
+/// the `entry_projects` / `category_projects` tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+}
+
+/// A tag entries and categories can be labelled with (roadmap item 19).
+/// Like projects, tags are plain user-created names; linking is
+/// many-to-many through `entry_tags` / `category_tags`. Filtering entries
+/// by tag reads through the same link tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tag {
+    pub id: i64,
+    pub name: String,
+}
+
 /// Application settings, persisted as a single JSON document in the
 /// `app_settings` table (roadmap item 6). `#[serde(default)]` on the struct
 /// means a document saved by an older version that lacks a field falls back
