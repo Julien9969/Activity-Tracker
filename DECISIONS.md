@@ -16,9 +16,26 @@ without asking, with the reason.
   downloaded into the Playwright cache (outside the repo, standard tooling
   behaviour, not a project dependency).
 
-No other dependencies were added. Notably **no** `tauri-plugin-single-instance`,
-notification, hotkey or other runtime plugins yet — they will be added (and
-recorded here) when the corresponding roadmap items are built.
+- **`tauri-plugin-single-instance` (runtime plugin)** — added for roadmap item
+  5: exactly one collector process may ever write to the database, and the
+  plugin is the supported way to enforce that (see "Code structure" below).
+- **MSVC 14.5x workaround for duckdb's vendored fmt (build fix, no dependency
+  change)** — the VS 18 STL removed the deprecated `stdext` namespace, but
+  duckdb 1.4.4 vendors fmt 6.1.2, which references `stdext::checked_array_iterator`
+  under `#ifdef _SECURE_SCL` (the STL always defines that macro), so a fresh
+  `libduckdb-sys` build failed with error C2653 on every target. `src-tauri/.cargo/config.toml`
+  sets `CXXFLAGS=-FI…/build-support/msvc-secure-scl-shim.h`; cc-rs appends it to
+  every C++ compile. The shim includes the STL headers, then `#undef`s
+  `_SECURE_SCL`, so fmt 6.1.2 takes its portable `checked_ptr = T*` branch —
+  the same one later fmt versions use. Iterator debugging is off in these
+  compiles, so nothing else changes. Upgrading duckdb was rejected: the
+  available versions are a large, untested jump that would put every committed
+  database test at risk. Known limitations, accepted: the `-FI` flag is
+  MSVC-only and the config path is machine-specific, and cargo only discovers
+  `.cargo/config.toml` from the working directory upwards (the verify chain
+  runs cargo inside `src-tauri`, so it applies there). Non-Windows builds and
+  checkouts moved elsewhere must adjust or remove it — deferred to roadmap
+  item 45, which is the first item that needs to build off-Windows.
 
 ## Database and testing
 
@@ -105,6 +122,33 @@ recorded here) when the corresponding roadmap items are built.
   The Vitest config sets `TZ=Europe/Paris` so the frontend boundary tests
   assert the same transitions deterministically on any machine. A
   timezone-database dependency would add weight for no extra coverage.
+- **Collector persistence goes through an `ActivityStore` seam (roadmap
+  item 5)** — `collect_tick(store, sample, now)` holds the whole per-tick
+  decision and write logic (extend-or-insert, gap tolerance, clock clamps)
+  with the store and clock injected, so tests can inject failing
+  reads/inserts/updates and prove a bad tick degrades to a skipped emit
+  instead of killing the loop; recovery on the next tick is tested too.
+  System-API sampling (`sample_environment`) stays outside the seam. A tick
+  whose write fails is logged and emits nothing, rather than emitting an
+  entry that was never persisted; an update that matches zero rows (the row
+  vanished between read and write — only possible once a second DB writer
+  exists) is likewise treated as not persisted, and recovery is tested on the
+  *same* store instance (fail, then succeed → extend, never re-insert).
+- **The collector survives a poisoned mutex (roadmap item 5)** — a panic
+  while the `DbState` lock was held would otherwise kill the collector task
+  on the next `lock().unwrap()`, silently stopping tracking. DuckDB
+  statements are atomic, so the data stays usable; the loop recovers with
+  `unwrap_or_else(|e| e.into_inner())` instead of dying.
+- **Single instance via `tauri-plugin-single-instance` (roadmap item 5)** —
+  the plugin enforces one OS-level process; a second launch focuses the
+  existing window instead of starting a second collector (only one process
+  ever writes to the database). The double-launch check is manual and lives
+  in `MANUAL_CHECKS.md`.
+- **Local logging is tested through the writer the app actually uses** —
+  `log_file_writer` (daily-rolling `activity-watch.log.*`) is shared by
+  `init_tracing` and a test that logs through a scoped subscriber
+  (`with_default`, so no global init conflicts) and reads the file back from
+  disk.
 
 ## Frontend testing
 
@@ -146,3 +190,10 @@ recorded here) when the corresponding roadmap items are built.
   `cargo test`. Any failure exits non-zero.
 - **Conventional Commits**, one per feature, with the roadmap item marked `[x]`
   in the same commit.
+- **"Verified via `MANUAL_CHECKS.md`" means the procedure is documented and
+  the behaviour is never claimed working** (roadmap items 3, 5, …) — the hard
+  rule puts anything not automatable there with steps to test it. Performing
+  a live GUI double-launch would open the real database outside the repo
+  (forbidden during automated runs), so the recorded procedure plus the
+  automatable parts of the acceptance criteria satisfy the item; the manual
+  step stays for the user to perform and confirm.

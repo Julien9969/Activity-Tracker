@@ -1,7 +1,8 @@
-use crate::database::DbState;
+use crate::database::{Database, DbState};
 use crate::shared::structs::ActivityEntry;
 use active_win_pos_rs::{get_active_window, ActiveWindow};
 use chrono::{DateTime, TimeDelta, Utc};
+use std::path::PathBuf;
 use system_idle_time::get_idle_time;
 use tokio::time::{interval, Duration};
 use tracing::{debug, error, info, trace};
@@ -96,6 +97,150 @@ pub fn send_status(app: &AppHandle, status_update: ActivityEntry) {
     .unwrap();
 }
 
+/// The persistence operations one collector tick needs. `Database` implements
+/// this; tests inject stores that fail on demand to prove a bad tick
+/// degrades gracefully instead of killing the loop.
+pub(crate) trait ActivityStore {
+    fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>>;
+    fn store_entry(&self, entry: &ActivityEntry) -> duckdb::Result<()>;
+    fn extend_latest_entry(&self, entry: &ActivityEntry) -> duckdb::Result<usize>;
+}
+
+impl ActivityStore for Database {
+    fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>> {
+        Database::get_latest_entry(self)
+    }
+    fn store_entry(&self, entry: &ActivityEntry) -> duckdb::Result<()> {
+        Database::insert_activity_entry(self, entry)
+    }
+    fn extend_latest_entry(&self, entry: &ActivityEntry) -> duckdb::Result<usize> {
+        Database::update_latest_entry(self, entry)
+    }
+}
+
+/// One environment sample: what the collector observed this tick.
+pub(crate) struct Sample {
+    pub app_name: String,
+    pub title: String,
+    pub process_path: PathBuf,
+    pub is_idle: bool,
+    pub is_audio_playing: bool,
+}
+
+/// Read the current environment (active window, idle state, audio). Returns
+/// `None` — after logging the reason — when idle state or window info is
+/// unavailable, so the loop simply skips this tick; an audio-session query
+/// failure degrades to "no audio playing" instead of skipping the tick.
+fn sample_environment() -> Option<Sample> {
+    let is_idle = is_user_idle()?;
+    let window_infos = get_active_window_infos()?;
+    let audio_playing_apps = get_audio_playing_apps();
+
+    let is_audio_playing = audio_playing_apps.contains(
+        &window_infos
+            .process_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    );
+    debug!(
+        "Audio playing {} : {:?}",
+        audio_playing_apps.len(),
+        audio_playing_apps
+    );
+
+    Some(Sample {
+        app_name: window_infos.app_name,
+        title: window_infos.title,
+        process_path: window_infos.process_path,
+        is_idle,
+        is_audio_playing,
+    })
+}
+
+/// The persistence step of one collector tick, with the store and clock
+/// injected so it is unit-testable with failure injection. The DB read
+/// happens first and `now` is taken afterwards, so the gap check includes
+/// any read latency (larger gap → new session, never phantom time).
+///
+/// Returns `Some(entry)` when the sample was persisted (the caller should
+/// emit it) and `None` when any DB operation failed. Failures are logged
+/// and swallowed: a failing read, insert or update never kills the collector
+/// loop — the next tick simply tries again, and nothing is emitted that was
+/// not actually persisted.
+pub(crate) fn collect_tick(
+    store: &impl ActivityStore,
+    sample: &Sample,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Option<ActivityEntry> {
+    let latest = match store.latest_entry() {
+        Ok(latest) => latest,
+        Err(e) => {
+            error!("Error getting latest entry: {}", e);
+            return None;
+        }
+    };
+    // One timestamp per tick, taken after the DB read so the gap check
+    // includes any read latency (larger gap → new session, never phantom
+    // time). The gap check and both written times derive from it.
+    let now = now();
+    match latest {
+        Some(mut entry)
+            if should_extend_session(
+                &entry,
+                &sample.app_name,
+                sample.is_idle,
+                sample.is_audio_playing,
+            ) && is_time_continuous(entry.end_time, now, SESSION_GAP_TOLERANCE) =>
+        {
+            entry.end_time = next_session_end(now, entry.end_time);
+            match store.extend_latest_entry(&entry) {
+                Ok(0) => {
+                    // The row to extend vanished between the read and the
+                    // update — only possible with a second DB writer. It
+                    // persisted nothing, so nothing may be emitted.
+                    error!("Updating latest entry matched no rows; not persisted");
+                    None
+                }
+                Ok(_) => {
+                    info!("Updated latest entry: {}", entry);
+                    Some(entry)
+                }
+                Err(e) => {
+                    error!("Error updating latest entry: {}", e);
+                    None
+                }
+            }
+        }
+        previous => {
+            // New session: first sample ever, state change, or a gap too
+            // large to be one continuous activity (sleep, hibernate,
+            // shutdown, crash, long lock) — the gap counts for nothing.
+            // `next_session_start` guarantees the new row starts strictly
+            // after the previous one's end: no overlap, and no ties on
+            // `start_time` (which `update_latest_entry` keys on) even when
+            // the clock steps backwards.
+            let start_time = next_session_start(now, previous.map(|entry| entry.end_time));
+            let entry = ActivityEntry {
+                start_time,
+                end_time: start_time,
+                title: sample.title.clone(),
+                process_path: sample.process_path.clone(),
+                app_name: sample.app_name.clone(),
+                is_idle: sample.is_idle,
+                is_audio_playing: sample.is_audio_playing,
+            };
+            if let Err(e) = store.store_entry(&entry) {
+                error!("Error inserting activity entry: {}", e);
+                return None;
+            }
+            info!("Inserted new entry: {}", entry);
+            Some(entry)
+        }
+    }
+}
+
 pub async fn run_collector(app: AppHandle) {
     let db = app.state::<DbState>();
     let mut ticker = interval(Duration::from_secs(5));
@@ -103,82 +248,25 @@ pub async fn run_collector(app: AppHandle) {
     loop {
         ticker.tick().await;
 
-        let Some(is_idle) = is_user_idle() else {
+        let Some(sample) = sample_environment() else {
             continue;
         };
-        let Some(window_infos) = get_active_window_infos() else {
-            continue;
+
+        // The lock guard is scoped so it is released before the event emit.
+        // A tick whose DB operations fail returns `None` (logged inside
+        // `collect_tick`); the loop simply continues — a failing insert can
+        // never kill the collector.
+        let entry = {
+            // Recover from a poisoned mutex: a panic while the lock was held
+            // leaves the data usable (DuckDB statements are atomic), and
+            // losing the collector task entirely would silently stop
+            // tracking for the rest of the session.
+            let store = db.lock().unwrap_or_else(|e| e.into_inner());
+            collect_tick(&*store, &sample, Utc::now)
         };
-        let audio_playing_apps = get_audio_playing_apps();
-
-        let is_audio_playing = audio_playing_apps.contains(
-            &window_infos
-                .process_path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        );
-        debug!(
-            "Audio playing {} : {:?}",
-            audio_playing_apps.len(),
-            audio_playing_apps
-        );
-
-        // Scoped so the mutex guard is released before the match arms lock again.
-        let latest = db.lock().unwrap().get_latest_entry();
-        // One timestamp per tick, taken after the DB read so the gap check
-        // includes any read latency (larger gap → new session, never phantom
-        // time). The gap check and both written times derive from it.
-        let now = Utc::now();
-        let entry = match latest {
-            Ok(Some(mut entry))
-                if should_extend_session(
-                    &entry,
-                    &window_infos.app_name,
-                    is_idle,
-                    is_audio_playing,
-                ) && is_time_continuous(entry.end_time, now, SESSION_GAP_TOLERANCE) =>
-            {
-                entry.end_time = next_session_end(now, entry.end_time);
-                if let Err(e) = db.lock().unwrap().update_latest_entry(&entry) {
-                    error!("Error updating latest entry: {}", e);
-                }
-                info!("Updated latest entry: {}", entry);
-                entry
-            }
-            Ok(previous) => {
-                // New session: first sample ever, state change, or a gap too
-                // large to be one continuous activity (sleep, hibernate,
-                // shutdown, crash, long lock) — the gap counts for nothing.
-                // `next_session_start` guarantees the new row starts strictly
-                // after the previous one's end: no overlap, and no ties on
-                // `start_time` (which `update_latest_entry` keys on) even
-                // when the clock steps backwards.
-                let start_time = next_session_start(now, previous.map(|entry| entry.end_time));
-                let entry = ActivityEntry {
-                    start_time,
-                    end_time: start_time,
-                    title: window_infos.title,
-                    process_path: window_infos.process_path,
-                    app_name: window_infos.app_name,
-                    is_idle,
-                    is_audio_playing,
-                };
-                if let Err(e) = db.lock().unwrap().insert_activity_entry(&entry) {
-                    error!("Error inserting activity entry: {}", e);
-                    continue;
-                }
-                info!("Inserted new entry: {}", entry);
-                entry
-            }
-            Err(e) => {
-                error!("Error getting latest entry: {}", e);
-                continue;
-            }
-        };
-
-        send_status(&app, entry);
+        if let Some(entry) = entry {
+            send_status(&app, entry);
+        }
     }
 }
 
@@ -211,11 +299,13 @@ fn is_user_idle() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_time_continuous, next_session_end, next_session_start, should_extend_session,
-        SESSION_GAP_TOLERANCE,
+        collect_tick, is_time_continuous, next_session_end, next_session_start,
+        should_extend_session, ActivityStore, Sample, SESSION_GAP_TOLERANCE,
     };
+    use crate::database::Database;
     use crate::shared::structs::ActivityEntry;
     use chrono::{TimeDelta, TimeZone, Utc};
+    use std::cell::Cell;
     use std::path::PathBuf;
 
     fn sample(app: &str, is_idle: bool, is_audio_playing: bool) -> ActivityEntry {
@@ -418,5 +508,205 @@ mod tests {
             next_session_end(current_end - TimeDelta::minutes(1), current_end),
             current_end
         );
+    }
+
+    fn sample_env(app: &str) -> Sample {
+        Sample {
+            app_name: app.to_string(),
+            title: format!("{app} title"),
+            process_path: PathBuf::from(format!("C:\\{app}\\{app}.exe")),
+            is_idle: false,
+            is_audio_playing: false,
+        }
+    }
+
+    /// A store whose operations fail on demand, so tests can inject failures
+    /// and prove a bad tick degrades to `None` instead of killing the loop.
+    #[derive(Default)]
+    struct FakeStore {
+        latest: Option<ActivityEntry>,
+        fail_get: bool,
+        fail_insert: bool,
+        fail_update: bool,
+        /// Simulates the row-to-extend vanishing between read and update
+        /// (only possible with a second DB writer): the update succeeds but
+        /// matches zero rows.
+        extend_matches_no_rows: bool,
+        inserts: Cell<usize>,
+        updates: Cell<usize>,
+    }
+
+    fn injected_failure() -> duckdb::Error {
+        duckdb::Error::InvalidColumnName("injected failure".to_string())
+    }
+
+    impl ActivityStore for FakeStore {
+        fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>> {
+            if self.fail_get {
+                return Err(injected_failure());
+            }
+            Ok(self.latest.clone())
+        }
+
+        fn store_entry(&self, _entry: &ActivityEntry) -> duckdb::Result<()> {
+            self.inserts.set(self.inserts.get() + 1);
+            if self.fail_insert {
+                return Err(injected_failure());
+            }
+            Ok(())
+        }
+
+        fn extend_latest_entry(&self, _entry: &ActivityEntry) -> duckdb::Result<usize> {
+            self.updates.set(self.updates.get() + 1);
+            if self.fail_update {
+                return Err(injected_failure());
+            }
+            if self.extend_matches_no_rows {
+                return Ok(0);
+            }
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn failing_insert_does_not_kill_the_loop() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // Five consecutive ticks against an always-failing insert: each one
+        // degrades to `None` (logged inside `collect_tick`) instead of
+        // panicking or aborting, so the loop keeps going.
+        let mut failing = FakeStore {
+            fail_insert: true,
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            assert!(collect_tick(&failing, &sample_env("Code"), || now).is_none());
+        }
+        assert_eq!(
+            failing.inserts.get(),
+            5,
+            "every tick must retry the insert; none may be skipped"
+        );
+
+        // Recovery on the *same* store: flipping the failure off means the
+        // very next tick persists — nothing about the failing phase carries
+        // over, so a transient DB error costs ticks, not the collector.
+        failing.fail_insert = false;
+        assert!(collect_tick(&failing, &sample_env("Code"), || now).is_some());
+        assert_eq!(failing.inserts.get(), 6);
+    }
+
+    #[test]
+    fn failing_read_and_update_degrade_to_none() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // A failing read skips the tick without touching the write path.
+        let store = FakeStore {
+            fail_get: true,
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || now).is_none());
+        assert_eq!(store.inserts.get(), 0);
+        assert_eq!(store.updates.get(), 0);
+
+        // A successful read followed by a failing update: nothing is
+        // reported as persisted, and a failed update must not fall back to
+        // an insert (that would double-count the session).
+        let later = now + TimeDelta::seconds(5);
+        let store = FakeStore {
+            fail_update: true,
+            latest: Some(sample("Code", false, false)),
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || later).is_none());
+        assert_eq!(store.updates.get(), 1);
+        assert_eq!(
+            store.inserts.get(),
+            0,
+            "a failed update must not be retried as an insert"
+        );
+    }
+
+    #[test]
+    fn extend_matching_no_rows_is_not_reported_as_persisted() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // The row-to-extend vanished between the read and the update (only
+        // possible with a second DB writer). The update itself "succeeds"
+        // but matches zero rows: nothing was persisted, so nothing may be
+        // emitted — and it must not fall back to an insert either.
+        let store = FakeStore {
+            latest: Some(sample("Code", false, false)),
+            extend_matches_no_rows: true,
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || now).is_none());
+        assert_eq!(store.updates.get(), 1);
+        assert_eq!(
+            store.inserts.get(),
+            0,
+            "a zero-row update must not be retried as an insert"
+        );
+    }
+
+    #[test]
+    fn same_store_recovers_after_a_failed_update_and_extends_not_reinserts() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // One tick on a store whose update fails, then the same store with
+        // the failure cleared: the loop keeps going (a failed tick returns
+        // `None`, never propagates) and the next tick extends the session
+        // in place instead of re-inserting — a transient DB error costs
+        // ticks, not data integrity.
+        let mut store = FakeStore {
+            latest: Some(sample("Code", false, false)),
+            fail_update: true,
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || now).is_none());
+        assert_eq!(store.updates.get(), 1);
+
+        store.fail_update = false;
+        let later = now + TimeDelta::seconds(5);
+        let entry = collect_tick(&store, &sample_env("Code"), || later).unwrap();
+        assert_eq!(entry.end_time, later);
+        assert_eq!(store.updates.get(), 2);
+        assert_eq!(
+            store.inserts.get(),
+            0,
+            "a recovered extend must not fall back to an insert"
+        );
+    }
+
+    #[test]
+    fn real_database_round_trips_through_the_tick() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("tick.duckdb")).unwrap();
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // First tick inserts a new session.
+        let first = collect_tick(&db, &sample_env("Code"), || t).unwrap();
+        assert_eq!(first.start_time, t);
+        assert_eq!(
+            db.get_latest_entry().unwrap().unwrap().app_name,
+            "Code",
+            "the trait impl must actually persist"
+        );
+
+        // Same state 5 s later extends that session in place.
+        let later = t + TimeDelta::seconds(5);
+        let second = collect_tick(&db, &sample_env("Code"), || later).unwrap();
+        assert_eq!(second.end_time, later);
+        let latest = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(latest.end_time, later);
+        assert_eq!(latest.start_time, t, "extending must not start a new row");
+
+        // A different app starts a new row after the previous end.
+        let third = collect_tick(&db, &sample_env("Firefox"), || {
+            later + TimeDelta::seconds(5)
+        })
+        .unwrap();
+        assert_eq!(third.start_time, later + TimeDelta::seconds(5));
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Firefox");
     }
 }
