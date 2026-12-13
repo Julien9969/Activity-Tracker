@@ -1281,4 +1281,78 @@ mod tests {
         let entry = collect_tick(&db, &sample_env("Code"), || later).unwrap();
         assert_eq!(entry.end_time, later);
     }
+
+    /// Roadmap item 20: the collector against a real database — manual
+    /// rows are invisible to both of its operations. A manual row that
+    /// starts in the future must not pin the next session's start (the
+    /// insert branch), and a manual row newest by start must never be the
+    /// one extended (the extend branch): recorded rows move, typed time
+    /// never does.
+    #[test]
+    fn real_database_never_touches_manual_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("manual.duckdb")).unwrap();
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // The only row is a manual one far in the future.
+        db.insert_manual_entry(
+            t + TimeDelta::hours(5),
+            t + TimeDelta::hours(6),
+            "Planned work",
+            "Code",
+        )
+        .unwrap();
+
+        // Insert branch: the manual row must not push the recorded start
+        // into the future — an unguarded `next_session_start` would anchor
+        // on its end time.
+        let first = collect_tick(&db, &sample_env("Code"), || t).unwrap();
+        assert_eq!(first.start_time, t, "a manual row must not push the start");
+        assert_eq!(first.end_time, t);
+
+        let entries = db.all_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].title, "Planned work");
+        assert_eq!(entries[1].end_time, t + TimeDelta::hours(6));
+        assert_eq!(
+            db.get_latest_entry().unwrap().unwrap().start_time,
+            t,
+            "the read skips the manual row"
+        );
+
+        // Extend branch: a manual row newest by start must never be the
+        // one extended. The tick lands 5 s after the recorded row's end —
+        // within the 15 s gap tolerance — so the collector extends the
+        // recorded row and leaves both manual rows untouched.
+        db.insert_manual_entry(
+            t + TimeDelta::minutes(20),
+            t + TimeDelta::minutes(40),
+            "Manual, newest by start",
+            "Firefox",
+        )
+        .unwrap();
+        let extended =
+            collect_tick(&db, &sample_env("Code"), || t + TimeDelta::seconds(5)).unwrap();
+        assert_eq!(extended.end_time, t + TimeDelta::seconds(5));
+
+        let entries = db.all_entries().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].end_time,
+            t + TimeDelta::seconds(5),
+            "the recorded row extends"
+        );
+        assert_eq!(entries[1].title, "Manual, newest by start");
+        assert_eq!(
+            entries[1].end_time,
+            t + TimeDelta::minutes(40),
+            "the newest-by-start manual row must not move"
+        );
+        assert_eq!(entries[2].title, "Planned work");
+        assert_eq!(
+            entries[2].end_time,
+            t + TimeDelta::hours(6),
+            "the far-future manual row must not move either"
+        );
+    }
 }
