@@ -17,7 +17,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: session-splitting logic is unit-tested against synthetic timestamps crossing local midnight and a DST transition (fall-back and spring-forward).
 - [x] 5. Single-instance app; collector recovers from errors and logs them locally
   - Accept: a failing insert does not kill the collector loop (test with an injected failure); logs are written to a local file; single-instance behaviour is verified via `MANUAL_CHECKS.md` (launch twice).
-- [ ] 6. Persisted settings, wired to the settings page
+- [x] 6. Persisted settings, wired to the settings page
   - Accept: settings round-trip through commands into a testable storage path; settings page controls read and write them (unit + E2E tests); no fake/localStorage-only values remain in the wired paths.
 - [ ] 7. Configurable idle threshold (replaces the hardcoded 10 seconds; default 5 minutes)
   - Accept: idle classification is a pure, unit-tested function of (idle seconds, configured threshold); default is 300 s; the collector uses the configured value, not a literal.

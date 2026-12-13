@@ -5,7 +5,7 @@ use tracing::info;
 
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
-use crate::shared::structs::{GroupedEntry, IconEntry};
+use crate::shared::structs::{GroupedEntry, IconEntry, Settings};
 
 #[tauri::command]
 pub async fn get_grouped_data(
@@ -43,4 +43,26 @@ pub async fn get_icons(
     let icons = get_icons_path(&grouped, &db);
 
     Ok(icons)
+}
+
+/// Returns the persisted application settings. A database that never saved
+/// settings gets the defaults; a corrupt stored document is an error, never
+/// a silent reset.
+#[tauri::command]
+pub async fn get_settings(db: State<'_, DbState>) -> Result<Settings, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_settings()
+        .map_err(|e| format!("Error fetching settings: {e}"))
+}
+
+/// Saves the settings and returns the persisted document, so callers can
+/// round-trip exactly what the backend stored.
+#[tauri::command]
+pub async fn set_settings(db: State<'_, DbState>, settings: Settings) -> Result<Settings, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+    db.set_settings(&settings)
+        .map_err(|e| format!("Error saving settings: {e}"))?;
+    db.get_settings()
+        .map_err(|e| format!("Error fetching settings: {e}"))
 }

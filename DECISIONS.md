@@ -150,6 +150,49 @@ without asking, with the reason.
   (`with_default`, so no global init conflicts) and reads the file back from
   disk.
 
+## Settings (roadmap item 6)
+
+- **One JSON document under `app_settings.key = 'app'`, added by migration v2**
+  — all settings live in a single `value TEXT` row serialised with serde, so
+  reading and writing is one round trip and new fields need no schema work:
+  `#[serde(default)]` on the struct means a document saved by an older version
+  falls back to field defaults. A corrupt document is an **error**, never a
+  silent reset to defaults (tested): the user must see a failure instead of
+  having their preferences quietly replaced. `set_settings` repairs the
+  document by overwriting it.
+- **`get_settings`/`set_settings` return `Box<dyn Error>`** — `duckdb::Error`
+  has no generic variant for serde/UTF-8 errors, and the same file already
+  uses `Box<dyn std::error::Error>` for `get_grouped_entry`; following that
+  precedent keeps `?` auto-boxing working without inventing a wrapper enum.
+- **The collector re-reads settings on every tick** — `ActivityStore::settings()`
+  is called at the top of `collect_tick` (before any DB read or write), so a
+  toggle takes effect within one tick (≤ 5 s) with no restart. A settings read
+  failure degrades to a skipped, logged tick like any other DB failure; the
+  real-database gate is tested end to end (default → off → on).
+- **The settings page auto-persists; Save/Discard is gone** — every control
+  writes through `set_settings` on change, and a failed write rolls the UI back
+  to the last known-good document. `settingsLoaded` is set **only after a
+  successful fetch**, so a transient load failure leaves placeholder defaults
+  in the UI without writing them over the real document (E2E-tested: the mock
+  throws on `get_settings`, a toggle must produce no `set_settings` call).
+  Writes are serialized on a single promise chain: a slider drag emits many
+  changes, and concurrent unsynchronized saves could land on the backend out
+  of order (an older value persisting last, silently diverging from the UI).
+  Chaining keeps write order equal to intent order, so the backend always ends
+  with the newest value and the UI converges to it.
+- **Fake settings removed, not faked forward** — `localStorageOnly` (the app
+  is always local, per the hard rules), `dataEncryption` (out of scope without
+  a tested migration path) and `hardwareAcceleration` (no implementation
+  exists) were deleted from the page rather than kept as inert toggles; item
+  47 audits the remainder. `Add App` stays inert until item 10 wires
+  exclusions management.
+- **E2E asserts on recorded calls, with a primeable backend** — the bootstrap
+  in `tests/e2e/helpers.ts` records every `invoke` into `window.__E2E_CALLS__`
+  *before* the scenario lookup, and `updateScenario` can change a canned
+  response mid-session. Tests trigger a UI action and assert the exact
+  `set_settings` arguments the page sent, then prime `set_settings` to return
+  the persisted document so the UI reflects what a real backend would store.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
