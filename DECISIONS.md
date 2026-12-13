@@ -799,6 +799,53 @@ without asking, with the reason.
   agreement test pins ASCII; real patterns are app/window names. Comment in
   `backfill_categorization` documents it.
 
+## Productivity levels (roadmap item 18)
+
+- **Migration v5: `categories.productivity_level TEXT` (nullable) +
+  backfill** — `ALTER TABLE ADD COLUMN` cannot carry a portable
+  `NOT NULL DEFAULT` on this DuckDB build, so the column is added nullable
+  and every existing row is set to `'neutral'` — the UPDATE fills NULLs
+  only, so a retried migration never resets a level the user already chose
+  (pinned by the bookkeeping-loss retry test). `list_categories` additionally
+  maps a NULL to `"neutral"` as a second belt: a NULL is only observable in
+  a hand-written row, since `Database::open` refuses to open a database
+  whose migrations failed. The bookkeeping row lands last, so a retry is
+  safe.
+- **The three levels are the constants `PRODUCTIVITY_LEVELS =
+  ["productive", "neutral", "distracting"]`** in `shared/structs.rs` — the
+  single source of truth for the storage layer, the IPC commands and any
+  future UI. The field is `String` (not a Rust enum) to keep the JSON shape
+  a plain string; `#[serde(default = "default_productivity_level")]` maps a
+  missing field to `"neutral"` as defensive graceful-degradation for JSON
+  documents that predate the field — nothing deserializes `Category` from
+  stored JSON today (IPC producers and consumers ship together, and export
+  handles `ActivityEntry` only), but the attribute costs nothing and keeps
+  future fixtures and payloads lenient.
+- **Validation is case-sensitive and happens before any write** —
+  `validate_productivity_level` rejects anything outside the three constants
+  (so `"Productive"` fails) with the friendly
+  `Invalid productivity level "…"` error. This follows the item-16/17
+  discipline: a DuckDB constraint failure would poison the connection, so
+  integrity is enforced by pre-checks, never by the engine. `create_category`
+  and `update_category` both validate first (level before any lookup or
+  write, matching the create path's discipline).
+- **Defaults stay `"neutral"`** — the six seeded categories carry no
+  productivity judgement until the user makes one. Seeding a guess (e.g.
+  "Social Media" → distracting) would invent data the user never expressed.
+- **IPC signature change is safe** — `create_category`/`update_category`
+  gained a `productivity_level` argument; no frontend consumer calls the
+  category commands yet (grep of `src/`), so nothing breaks.
+- **Tests** — create/update round-trip the level through `list_categories`;
+  invalid levels are rejected on both paths with the friendly message and
+  the connection stays usable (a delete still works after two failed
+  writes); a hand-built v4-era database (categories without the column,
+  rules present, bookkeeping 1–4) opens as v5 with the stored value —
+  checked in the row, not just via the read fallback — being `'neutral'`,
+  and levels immediately writable; the v1-upgrade test additionally asserts
+  every re-seeded default reads `"neutral"`; the bookkeeping-loss retry test
+  sets a level to `"productive"` before rolling the bookkeeping back and
+  asserts it survives the retried v5.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

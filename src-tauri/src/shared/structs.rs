@@ -29,17 +29,31 @@ pub struct GroupedEntry {
     pub total_ms: i64,
 }
 
-/// A user-visible category with a display colour (roadmap item 16).
-/// Categories are seeded with sensible defaults on a fresh database and
-/// managed through CRUD commands; `color` is a `#rrggbb` string the UI can
-/// use directly. Linking entries to categories arrives with roadmap items
-/// 17 and 19 — this type is the storage/IPC shape they build on.
+/// A user-visible category with a display colour (roadmap item 16) and a
+/// productivity level (roadmap item 18). Categories are seeded with sensible
+/// defaults on a fresh database and managed through CRUD commands; `color`
+/// is a `#rrggbb` string the UI can use directly. Activity rows link to a
+/// category through `activityRecords.category_id` (roadmap item 17).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Category {
     pub id: i64,
     pub name: String,
     pub color: String,
+    /// One of [`PRODUCTIVITY_LEVELS`] (roadmap item 18); a document that
+    /// predates the field falls back to `"neutral"`.
+    #[serde(default = "default_productivity_level")]
+    pub productivity_level: String,
+}
+
+/// The only allowed `Category::productivity_level` values (roadmap item
+/// 18): plain lowercase strings, validated before any write.
+pub const PRODUCTIVITY_LEVELS: [&str; 3] = ["productive", "neutral", "distracting"];
+
+/// `"neutral"` — the honest default for a category whose productivity
+/// nobody has judged yet (also what migration v5 backfills).
+fn default_productivity_level() -> String {
+    "neutral".to_string()
 }
 
 /// One automatic-categorization rule (roadmap item 17). The three pattern
