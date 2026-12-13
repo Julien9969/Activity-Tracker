@@ -37,6 +37,16 @@ Privacy-first desktop activity tracking for Windows: a SvelteKit UI over a Tauri
 
 Behaviour that cannot be automated (real window tracking, audio-session detection, sleep/lock, tray, autostart, visual appearance) is documented with concrete test steps in [MANUAL_CHECKS.md](MANUAL_CHECKS.md) and is never claimed as verified without it.
 
+## Features (M2 — control and privacy)
+
+- **Pause, resume and snooze** — the tray pauses recording instantly; snooze resumes after a chosen duration (unit-tested pause/snooze logic; tray interaction in MANUAL_CHECKS.md).
+- **Exclusions that never record** — excluded apps and window-title patterns are filtered before anything reaches the database (tested with a temp DB; manageable from the settings page, E2E).
+- **App names without titles** — an optional setting stores the app name only; with it off, no window title is ever written (tested).
+- **Deletion with explicit confirmation** — delete by date range, by app, or everything; every destructive command removes exactly the matching rows (tested per mode) and the UI requires an explicit confirmation (E2E).
+- **Automatic retention** — a configurable retention period purges rows older than the cutoff on startup and keeps newer ones (temp-DB test); the setting is persisted.
+- **Export to CSV and JSON** — export the current dataset through the native save dialog; exported content matches the database rows for a fixed dataset (test).
+- **Backup, restore and JSON import** — backup copies the database file to a location you choose; restore replaces the live database after probing the backup (a missing or corrupt backup is refused, never silently creating an empty one); importing a JSON export recreates rows one-to-one (all tested with temp paths).
+
 ## Development
 
 ```bash
