@@ -21,7 +21,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: settings round-trip through commands into a testable storage path; settings page controls read and write them (unit + E2E tests); no fake/localStorage-only values remain in the wired paths.
 - [x] 7. Configurable idle threshold (replaces the hardcoded 10 seconds; default 5 minutes)
   - Accept: idle classification is a pure, unit-tested function of (idle seconds, configured threshold); default is 300 s; the collector uses the configured value, not a literal.
-- [ ] 8. Audio or fullscreen playback can count as active (videos, calls), configurable
+- [x] 8. Audio or fullscreen playback can count as active (videos, calls), configurable
   - Accept: the active/idle classification combines audio and fullscreen signals per settings in a unit-tested function; real audio-session detection and fullscreen detection are listed in `MANUAL_CHECKS.md`.
 
 ## M2. Control and privacy

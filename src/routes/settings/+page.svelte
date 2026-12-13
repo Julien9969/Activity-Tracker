@@ -27,6 +27,7 @@
   let activeWindowTracking = $state(true);
   let idleTimeoutMinutes = $state([5]);
   let excludedApps = $state<string[]>([]);
+  let mediaCountsAsActive = $state(false);
 
   let autostartEnabled = $state(false);
 
@@ -40,6 +41,7 @@
     activeWindowTracking = settings.activeWindowTracking;
     idleTimeoutMinutes = [Math.round(settings.idleTimeoutSeconds / 60)];
     excludedApps = [...settings.excludedApps];
+    mediaCountsAsActive = settings.fullscreenAndAudioCountAsActive;
   }
 
   function currentSettings(): Settings {
@@ -47,6 +49,7 @@
       activeWindowTracking,
       idleTimeoutSeconds: idleTimeoutMinutes[0] * 60,
       excludedApps: [...excludedApps],
+      fullscreenAndAudioCountAsActive: mediaCountsAsActive,
     };
   }
 
@@ -171,6 +174,23 @@
               <Switch
                 bind:checked={activeWindowTracking}
                 aria-label="Active Window Tracking"
+              />
+            </div>
+
+            <!-- Setting Item -->
+            <div class="flex items-start justify-between gap-4">
+              <p class="flex-1">
+                <span class="font-semibold block"
+                  >Audio and Fullscreen Count as Active</span
+                >
+                <span class="text-muted-foreground block"
+                  >Videos, music and calls keep your time active even without
+                  mouse or keyboard input.</span
+                >
+              </p>
+              <Switch
+                bind:checked={mediaCountsAsActive}
+                aria-label="Audio and Fullscreen Count as Active"
               />
             </div>
 

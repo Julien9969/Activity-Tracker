@@ -228,6 +228,59 @@ without asking, with the reason.
     testable would require injecting the OS idle getter, a design change
     beyond this item; the pure classification itself is fully unit-tested.
 
+## Media counts as active (roadmap item 8)
+
+- **One opt-in setting, default off** — `fullscreen_and_audio_count_as_active`
+  (default `false`) keeps existing behaviour unchanged until the user opts in:
+  with it off, only time-based activity decides. The flag lives in the single
+  JSON settings document with `#[serde(default)]`, so it needs no migration
+  (the struct-level rule from item 6 applies).
+- **The decision is a pure function** — `counts_as_active(is_idle_by_time,
+  is_audio_playing, is_fullscreen, media_counts_as_active)`: a tick is active
+  if it is not idle by time, or (the setting on **and** audio is playing or
+  the window is fullscreen). The decision table is unit-tested across every
+  outcome-determining combination (12 assertions; the 4 unasserted ones are
+  all not-idle-by-time variants, active regardless of the media signals), and
+  a FakeStore test proves the combined value is what reaches the persisted
+  entry (`is_idle = false` for audio-only and fullscreen-only samples when
+  enabled; `true` for both when disabled).
+- **Fullscreen = exact monitor rectangle** — a window counts as fullscreen
+  only when `GetWindowRect(hwnd)` equals its monitor's `rcMonitor`
+  (exact match; exclusive fullscreen and true borderless fullscreen qualify,
+  maximized does not). `MonitorFromWindow(..., MONITOR_DEFAULTTONEAREST)` +
+  `GetMonitorInfoW` locate the monitor; both calls fail safe to "not
+  fullscreen".
+- **The handle comes from the already-sampled `window_id`** —
+  `active-win-pos-rs` gives the foreground window id as the Debug format of
+  the HWND (`HWND(0x00007FF6E3A0B2C0)`); `parse_window_hwnd` parses it back
+  and `is_active_window_fullscreen` queries that handle directly. A second
+  `GetForegroundWindow` call would race window switches (the window sampled
+  could differ from the one checked); parsing the existing id avoids the race.
+  Unparseable or failed queries degrade to `false` with a debug log — never a
+  tick kill. The parser pins the format the crate actually emits
+  (`format!("{:?}", hwnd)` over windows 0.48's raw-pointer `Debug`: lowercase,
+  unpadded) and also accepts uppercase/zero-padded variants as hardening.
+- **Known limitation: UWP fullscreen video** — for UWP apps
+  `active-win-pos-rs` keeps the `ApplicationFrameHost.exe` handle in
+  `window_id` while swapping in the real app's name/path, so the probe
+  measures the frame host's rectangle and a fullscreen UWP video usually
+  does not qualify. The audio signal still rescues such playback (audio
+  detection follows the real app path), and the miss degrades safely.
+- **Accepted trade-off: the fullscreen probe runs every tick** — even with
+  the setting off, `sample_environment` computes `is_fullscreen` (the value
+  is simply discarded). That is ~3 syscalls per 5 s — negligible — and
+  gating it on the setting inside `sample_environment` would push a settings
+  read into the currently pure sampling seam. Not worth the churn.
+- **No schema change** — the combined signal is written to the existing
+  `is_idle` column; nothing about the stored format changed. The two new
+  `windows-0.58` crate features (`Win32_Graphics_Gdi`,
+  `Win32_UI_WindowsAndMessaging`) are features of an existing dependency, not
+  a new dependency.
+- **Wiring pinned by review and MANUAL_CHECKS, like item 7** — the OS
+  fullscreen probe sits outside the pure seam (`is_active_window_fullscreen`),
+  so real fullscreen detection is a manual check, not a unit test. The
+  settings → flag → decision wiring mirrors item 7's accepted trade-off.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

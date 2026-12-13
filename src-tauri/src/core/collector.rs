@@ -10,6 +10,7 @@ use tracing::{debug, error, info, trace};
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 
 use super::audio::get_audio_playing_apps;
+use super::fullscreen::is_active_window_fullscreen;
 
 /// Whether a freshly sampled state continues the latest session: the same app
 /// in the same idle/audio state. When any of the three changes the collector
@@ -131,16 +132,22 @@ pub(crate) struct Sample {
     pub process_path: PathBuf,
     pub is_idle: bool,
     pub is_audio_playing: bool,
+    pub is_fullscreen: bool,
 }
 
-/// Read the current environment (active window, idle state, audio) using the
-/// configured idle threshold (roadmap item 7 — no literal lives here).
-/// Returns `None` — after logging the reason — when idle state or window info
-/// is unavailable, so the loop simply skips this tick; an audio-session query
-/// failure degrades to "no audio playing" instead of skipping the tick.
+/// Read the current environment (active window, idle state, audio,
+/// fullscreen) using the configured idle threshold (roadmap item 7 — no
+/// literal lives here). Returns `None` — after logging the reason — when
+/// idle state or window info is unavailable, so the loop simply skips this
+/// tick; an audio-session query or a fullscreen-detection failure degrades
+/// to "no signal" instead of skipping the tick.
 fn sample_environment(idle_threshold_secs: u64) -> Option<Sample> {
     let is_idle = is_user_idle(idle_threshold_secs)?;
     let window_infos = get_active_window_infos()?;
+    // Fullscreen detection reuses the very window this sample just read —
+    // no second foreground-window call, so there is no window-switch race
+    // between the two observations.
+    let is_fullscreen = is_active_window_fullscreen(&window_infos.window_id);
     let audio_playing_apps = get_audio_playing_apps();
 
     let is_audio_playing = audio_playing_apps.contains(
@@ -163,6 +170,7 @@ fn sample_environment(idle_threshold_secs: u64) -> Option<Sample> {
         process_path: window_infos.process_path,
         is_idle,
         is_audio_playing,
+        is_fullscreen,
     })
 }
 
@@ -185,17 +193,28 @@ pub(crate) fn collect_tick(
 ) -> Option<ActivityEntry> {
     // Settings gate first: with tracking off the tick is a no-op, and a
     // settings failure degrades exactly like any other DB failure.
-    match store.settings() {
-        Ok(settings) if settings.active_window_tracking => {}
-        Ok(_) => {
-            debug!("Active window tracking is disabled; skipping tick");
-            return None;
-        }
+    let settings = match store.settings() {
+        Ok(settings) => settings,
         Err(e) => {
             error!("Error reading settings: {}", e);
             return None;
         }
+    };
+    if !settings.active_window_tracking {
+        debug!("Active window tracking is disabled; skipping tick");
+        return None;
     }
+
+    // Combine the time-based idle signal with the audio/fullscreen signals
+    // per the persisted settings (roadmap item 8). The combined value is
+    // what extends or splits sessions and what gets written to the row, so
+    // the persisted `is_idle` already reflects the media rule.
+    let is_idle = !counts_as_active(
+        sample.is_idle,
+        sample.is_audio_playing,
+        sample.is_fullscreen,
+        settings.fullscreen_and_audio_count_as_active,
+    );
 
     let latest = match store.latest_entry() {
         Ok(latest) => latest,
@@ -213,7 +232,7 @@ pub(crate) fn collect_tick(
             if should_extend_session(
                 &entry,
                 &sample.app_name,
-                sample.is_idle,
+                is_idle,
                 sample.is_audio_playing,
             ) && is_time_continuous(entry.end_time, now, SESSION_GAP_TOLERANCE) =>
         {
@@ -251,7 +270,7 @@ pub(crate) fn collect_tick(
                 title: sample.title.clone(),
                 process_path: sample.process_path.clone(),
                 app_name: sample.app_name.clone(),
-                is_idle: sample.is_idle,
+                is_idle,
                 is_audio_playing: sample.is_audio_playing,
             };
             if let Err(e) = store.store_entry(&entry) {
@@ -329,6 +348,20 @@ fn classify_idle(idle_secs: u64, threshold_secs: u64) -> bool {
     idle_secs >= threshold_secs
 }
 
+/// Pure activity classification (roadmap item 8): combines the time-based
+/// idle signal with the audio and fullscreen signals, per the persisted
+/// settings. A tick that is not idle by time is always active; a tick that
+/// is idle by time is active only when the setting is on and audio is
+/// playing or the window is fullscreen (videos, calls).
+fn counts_as_active(
+    is_idle_by_time: bool,
+    is_audio_playing: bool,
+    is_fullscreen: bool,
+    media_counts_as_active: bool,
+) -> bool {
+    !is_idle_by_time || (media_counts_as_active && (is_audio_playing || is_fullscreen))
+}
+
 fn is_user_idle(threshold_secs: u64) -> Option<bool> {
     match get_idle_time() {
         Ok(idle_time) => {
@@ -350,8 +383,8 @@ fn is_user_idle(threshold_secs: u64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_idle, collect_tick, is_time_continuous, next_session_end, next_session_start,
-        should_extend_session, ActivityStore, Sample, SESSION_GAP_TOLERANCE,
+        classify_idle, collect_tick, counts_as_active, is_time_continuous, next_session_end,
+        next_session_start, should_extend_session, ActivityStore, Sample, SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
     use crate::shared::structs::{ActivityEntry, Settings};
@@ -370,6 +403,60 @@ mod tests {
             is_idle,
             is_audio_playing,
         }
+    }
+
+    #[test]
+    fn media_signals_rescue_idle_ticks_only_when_enabled() {
+        // Not idle by time: active regardless of signals or setting.
+        assert!(counts_as_active(false, false, false, false));
+        assert!(counts_as_active(false, true, false, true));
+        assert!(counts_as_active(false, false, true, false));
+        assert!(counts_as_active(false, true, true, true));
+
+        // Idle by time, setting off: never active — the pre-item-8
+        // behaviour, unchanged for users who never opt in.
+        assert!(!counts_as_active(true, false, false, false));
+        assert!(!counts_as_active(true, true, false, false));
+        assert!(!counts_as_active(true, false, true, false));
+        assert!(!counts_as_active(true, true, true, false));
+
+        // Idle by time, setting on: audio or fullscreen rescues the tick;
+        // neither signal alone leaves it idle.
+        assert!(!counts_as_active(true, false, false, true));
+        assert!(counts_as_active(true, true, false, true));
+        assert!(counts_as_active(true, false, true, true));
+        assert!(counts_as_active(true, true, true, true));
+    }
+
+    #[test]
+    fn the_combined_idle_flag_reaches_the_persisted_entry() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // Idle by time but playing audio, setting on: the persisted row
+        // says active (`is_idle = false`).
+        let mut audio_sample = sample_env("Video");
+        audio_sample.is_idle = true;
+        audio_sample.is_audio_playing = true;
+        let on = FakeStore {
+            settings: Settings {
+                fullscreen_and_audio_count_as_active: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let entry = collect_tick(&on, &audio_sample, || now).unwrap();
+        assert!(!entry.is_idle);
+
+        // The same tick with the setting off (default store) stays idle.
+        let entry = collect_tick(&FakeStore::default(), &audio_sample, || now).unwrap();
+        assert!(entry.is_idle);
+
+        // Fullscreen alone rescues the tick too, when the setting is on.
+        let mut fullscreen_sample = sample_env("Video");
+        fullscreen_sample.is_idle = true;
+        fullscreen_sample.is_fullscreen = true;
+        let entry = collect_tick(&on, &fullscreen_sample, || now).unwrap();
+        assert!(!entry.is_idle);
     }
 
     #[test]
@@ -597,6 +684,7 @@ mod tests {
             process_path: PathBuf::from(format!("C:\\{app}\\{app}.exe")),
             is_idle: false,
             is_audio_playing: false,
+            is_fullscreen: false,
         }
     }
 

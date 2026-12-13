@@ -13,6 +13,7 @@ describe("fetchSettings", () => {
       activeWindowTracking: false,
       idleTimeoutSeconds: 900,
       excludedApps: ["Spotify.exe"],
+      fullscreenAndAudioCountAsActive: true,
     };
     const calls: Array<{ cmd: string; args: unknown }> = [];
     mockIPC((cmd, args) => {
@@ -42,6 +43,7 @@ describe("saveSettings", () => {
       activeWindowTracking: true,
       idleTimeoutSeconds: 600,
       excludedApps: ["Spotify.exe", "Calculator.exe"],
+      fullscreenAndAudioCountAsActive: true,
     };
     // What the backend returns (e.g. after normalizing) may differ from input.
     const persisted: Settings = { ...settings, idleTimeoutSeconds: 600 };

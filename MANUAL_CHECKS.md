@@ -34,6 +34,27 @@ restarting the app.
 → Expected: playing audio is detected on this machine's default render device;
 stopping audio clears it within one collector tick.
 
+### Audio and fullscreen count as active (roadmap item 8)
+The settings page has an "Audio and Fullscreen Count as Active" switch
+(default **off**). Turn it **on** first — with it off this test does nothing.
+1. Open a fullscreen video (browser fullscreen or a media player's fullscreen
+   mode), then leave the machine untouched past the idle threshold.
+2. Check recorded data afterwards.
+→ Expected: the entry's `is_idle` stays `false` while the fullscreen window
+exists; the time counts as active, not idle.
+3. Alt-tab to a normal (non-fullscreen) window with no audio and wait past the
+   threshold.
+→ Expected: the entry goes idle again (the rescue stops with the signal).
+4. Repeat with audio only (music playing, windowed browser) — audio alone also
+   rescues the tick while the setting is on.
+5. Turn the setting **off** and repeat step 1.
+→ Expected: fullscreen video no longer keeps time active; idle resumes as
+before item 8. (A maximized, non-fullscreen window never counts — exact
+monitor-rect match only.)
+Note: fullscreen **UWP** apps (e.g. the Store video app) may not be detected
+via the fullscreen path — the sampled handle belongs to ApplicationFrameHost
+— but the audio signal still rescues playback while the setting is on.
+
 ### Persisted settings take effect live (roadmap item 6)
 1. `npm run tauri dev`; confirm recording works (rows accumulate).
 2. On the settings page, turn "Active Window Tracking" **off**, then switch

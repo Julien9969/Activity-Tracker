@@ -10,6 +10,7 @@ const PERSISTED = {
   activeWindowTracking: true,
   idleTimeoutSeconds: 600,
   excludedApps: ["Spotify.exe"],
+  fullscreenAndAudioCountAsActive: false,
 };
 
 type IpcCall = { cmd: string; args: unknown };
@@ -82,6 +83,7 @@ test("toggling active window tracking writes the change through set_settings", a
     activeWindowTracking: false,
     idleTimeoutSeconds: 600,
     excludedApps: ["Spotify.exe"],
+    fullscreenAndAudioCountAsActive: false,
   });
 
   // The persisted response keeps the UI in the off position.
@@ -89,6 +91,45 @@ test("toggling active window tracking writes the change through set_settings", a
     "aria-checked",
     "false"
   );
+});
+
+test("toggling audio and fullscreen as active writes the change through set_settings", async ({
+  page,
+}) => {
+  await openSettings(page);
+  const toggle = page.getByRole("switch", {
+    name: "Audio and Fullscreen Count as Active",
+  });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+
+  // The mocked backend persists the toggle and returns the updated document,
+  // like the real `set_settings` does.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, fullscreenAndAudioCountAsActive: true },
+  });
+
+  await toggle.click();
+
+  // The toggle must produce a set_settings call with the media flag on.
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some((s) => s.fullscreenAndAudioCountAsActive === true);
+    })
+    .toBe(true);
+
+  // The rest of the document travels unchanged alongside the toggle.
+  const saves = await settingsSaves(page);
+  expect(saves.at(-1)).toEqual({
+    activeWindowTracking: true,
+    idleTimeoutSeconds: 600,
+    excludedApps: ["Spotify.exe"],
+    fullscreenAndAudioCountAsActive: true,
+  });
+
+  // The persisted response keeps the UI in the on position.
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
 });
 
 test("removing an excluded app persists the reduced list", async ({ page }) => {

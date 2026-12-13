@@ -9,6 +9,11 @@ export type Settings = {
   activeWindowTracking: boolean;
   idleTimeoutSeconds: number;
   excludedApps: string[];
+  /**
+   * When on, audio playback or a fullscreen window makes an otherwise-idle
+   * tick count as active (videos, calls) — roadmap item 8.
+   */
+  fullscreenAndAudioCountAsActive: boolean;
 };
 
 /** Matches `Settings::default()` in Rust — the document a fresh database returns. */
@@ -16,6 +21,7 @@ export const DEFAULT_SETTINGS: Settings = {
   activeWindowTracking: true,
   idleTimeoutSeconds: 300,
   excludedApps: [],
+  fullscreenAndAudioCountAsActive: false,
 };
 
 /** Reads the persisted settings (defaults on a database that never saved). */
