@@ -7,12 +7,15 @@ mod tracing_init;
 use crate::commands::autostart::{get_autostart_status, set_autostart};
 use crate::commands::{get_grouped_data, get_icons, get_settings, set_settings};
 use crate::core::collector::run_collector;
+use crate::core::pause::PauseState;
 use crate::database as db;
 use crate::shared::paths;
 use crate::tracing_init::init_tracing;
+use chrono::Utc;
 use std::error::Error;
+use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, WindowEvent,
 };
@@ -58,6 +61,11 @@ pub fn run() {
             app.manage(std::sync::Mutex::new(database));
             info!("Database ready at {}", db_path.display());
 
+            // Roadmap item 9: pause/snooze state shared by the tray menu
+            // and the collector loop. In-memory on purpose — restarting
+            // the app resumes recording.
+            app.manage(PauseState::default());
+
             if launched_from_autostart() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.minimize();
@@ -100,26 +108,95 @@ fn launched_from_autostart() -> bool {
 
 fn build_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn Error + 'static>> {
     let show_item = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
+    // Roadmap item 9: pause/resume mirror the shared PauseState. Their
+    // enabled states are synced after every menu action and every tray
+    // event, so a snooze that expired in the meantime is reflected the
+    // next time the user touches the tray.
+    let pause_item = MenuItem::with_id(app, "pause", "Pause recording", true, None::<&str>)?;
+    let resume_item = MenuItem::with_id(app, "resume", "Resume recording", false, None::<&str>)?;
+
+    // Snooze = pause for a preset duration; the ids carry the minutes so
+    // one handler arm covers every preset.
+    let snooze_15 = MenuItem::with_id(app, "snooze_15", "15 minutes", true, None::<&str>)?;
+    let snooze_30 = MenuItem::with_id(app, "snooze_30", "30 minutes", true, None::<&str>)?;
+    let snooze_60 = MenuItem::with_id(app, "snooze_60", "1 hour", true, None::<&str>)?;
+    let snooze_120 = MenuItem::with_id(app, "snooze_120", "2 hours", true, None::<&str>)?;
+    let snooze_menu = Submenu::new(app, "Snooze", true)?;
+    snooze_menu.append_items(&[&snooze_15, &snooze_30, &snooze_60, &snooze_120])?;
+
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &pause_item,
+            &resume_item,
+            &snooze_menu,
+            &quit_item,
+        ],
+    )?;
+
+    // The event closures need their own handles: tauri 2's menu wrappers
+    // are Clone + Send + Sync (verified against the crate source), so
+    // cloning the items into the closures is safe.
+    let menu_pause_item = pause_item.clone();
+    let menu_resume_item = resume_item.clone();
+    let click_pause_item = pause_item;
+    let click_resume_item = resume_item;
 
     TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
         .menu(&menu)
         .tooltip("Activity Tracker")
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+        .on_menu_event(move |app, event| {
+            let pause_state = app.state::<PauseState>();
+            match event.id.as_ref() {
+                "show" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
                 }
+                "pause" => {
+                    pause_state.pause();
+                    info!("Recording paused from the tray");
+                }
+                "resume" => {
+                    pause_state.resume();
+                    info!("Recording resumed from the tray");
+                }
+                id if id.starts_with("snooze_") => {
+                    if let Ok(minutes) = id.trim_start_matches("snooze_").parse::<u64>() {
+                        if minutes > 0 {
+                            pause_state.snooze(
+                                Duration::from_secs(minutes * 60),
+                                Utc::now().timestamp_millis(),
+                            );
+                            info!("Recording snoozed for {minutes} minutes");
+                        }
+                    }
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
             }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
+            sync_pause_items(
+                pause_state.is_paused(Utc::now().timestamp_millis()),
+                &menu_pause_item,
+                &menu_resume_item,
+            );
         })
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(move |tray, event| {
+            // Sync the enabled states on every tray event: a snooze may
+            // have expired since the last interaction.
+            let pause_state = tray.app_handle().state::<PauseState>();
+            sync_pause_items(
+                pause_state.is_paused(Utc::now().timestamp_millis()),
+                &click_pause_item,
+                &click_resume_item,
+            );
+
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -135,4 +212,15 @@ fn build_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn Error + 'static
         })
         .build(app)?;
     Ok(())
+}
+
+/// Mirrors the current pause state into the tray's pause/resume enabled
+/// states (roadmap item 9).
+fn sync_pause_items<R: tauri::Runtime>(
+    paused: bool,
+    pause_item: &MenuItem<R>,
+    resume_item: &MenuItem<R>,
+) {
+    let _ = pause_item.set_enabled(!paused);
+    let _ = resume_item.set_enabled(paused);
 }
