@@ -28,6 +28,7 @@
   let idleTimeoutMinutes = $state([5]);
   let excludedApps = $state<string[]>([]);
   let excludedTitlePatterns = $state<string[]>([]);
+  let recordWindowTitles = $state(true);
   let mediaCountsAsActive = $state(false);
 
   // Inline "add" flows for the exclusion lists (roadmap item 10): clicking
@@ -52,6 +53,7 @@
     idleTimeoutMinutes = [Math.round(settings.idleTimeoutSeconds / 60)];
     excludedApps = [...settings.excludedApps];
     excludedTitlePatterns = [...settings.excludedTitlePatterns];
+    recordWindowTitles = settings.recordWindowTitles;
     mediaCountsAsActive = settings.fullscreenAndAudioCountAsActive;
   }
 
@@ -61,6 +63,7 @@
       idleTimeoutSeconds: idleTimeoutMinutes[0] * 60,
       excludedApps: [...excludedApps],
       excludedTitlePatterns: [...excludedTitlePatterns],
+      recordWindowTitles,
       fullscreenAndAudioCountAsActive: mediaCountsAsActive,
     };
   }
@@ -242,6 +245,22 @@
               <Switch
                 bind:checked={mediaCountsAsActive}
                 aria-label="Audio and Fullscreen Count as Active"
+              />
+            </div>
+
+            <!-- Setting Item -->
+            <div class="flex items-start justify-between gap-4">
+              <p class="flex-1">
+                <span class="font-semibold block">Record Window Titles</span>
+                <span class="text-muted-foreground block"
+                  >Store the window title with each session. Turn off to record
+                  only the app name, without any window title. Sessions already
+                  in progress keep their title until they end.</span
+                >
+              </p>
+              <Switch
+                bind:checked={recordWindowTitles}
+                aria-label="Record Window Titles"
               />
             </div>
 

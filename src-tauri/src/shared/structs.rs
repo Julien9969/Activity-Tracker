@@ -50,6 +50,10 @@ pub struct Settings {
     /// sample whose title *contains* one of these (case-insensitive
     /// substring) is never recorded. Blank patterns are ignored.
     pub excluded_title_patterns: Vec<String>,
+    /// Whether new session rows store the window title (roadmap item 11).
+    /// Off, only the app name is recorded — the title column stays empty.
+    /// On by default so existing behaviour is unchanged.
+    pub record_window_titles: bool,
     /// When on, audio playback or a fullscreen window makes a tick that is
     /// idle by time still count as active (videos, calls) — roadmap item 8.
     /// Off by default, so existing behaviour is unchanged until the user
@@ -64,6 +68,7 @@ impl Default for Settings {
             idle_timeout_seconds: 300,
             excluded_apps: Vec::new(),
             excluded_title_patterns: Vec::new(),
+            record_window_titles: true,
             fullscreen_and_audio_count_as_active: false,
         }
     }
@@ -82,5 +87,25 @@ impl fmt::Display for ActivityEntry {
             self.is_idle,
             self.is_audio_playing
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The no-migration guarantee (items 6, 8, 10, 11): a document saved by
+    /// an older version — missing any newer field — falls back to the
+    /// defaults on deserialization instead of failing to load.
+    #[test]
+    fn an_older_document_missing_new_fields_falls_back_to_defaults() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"activeWindowTracking": false}"#).unwrap();
+        assert!(!settings.active_window_tracking);
+        assert_eq!(settings.idle_timeout_seconds, 300);
+        assert!(settings.excluded_apps.is_empty());
+        assert!(settings.excluded_title_patterns.is_empty());
+        assert!(settings.record_window_titles);
+        assert!(!settings.fullscreen_and_audio_count_as_active);
     }
 }
