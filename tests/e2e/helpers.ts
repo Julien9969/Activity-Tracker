@@ -1,0 +1,97 @@
+import type { Page, Route } from "@playwright/test";
+
+export type Scenario = Record<string, unknown>;
+
+/**
+ * Builds the bootstrap injected into every document response:
+ *
+ * 1. an inline classic script stores the scenario (plain JSON) on `window`;
+ * 2. an inline module script imports `mockIPC`/`mockWindows` straight from
+ *    `node_modules/@tauri-apps/api/mocks.js` and installs the mocks with
+ *    `shouldMockEvents`, so `invoke`, `listen` and `emit` all work offline.
+ *
+ * Module scripts execute in document order, and this block sits at the top of
+ * `<head>`, so the mocks are always in place before the SvelteKit entry module
+ * runs — no races, no queuing shims. The path stays inside Vite's serving
+ * allow list (SvelteKit only permits `src`, `.svelte-kit` and `node_modules`).
+ */
+function bootstrapScript(scenario: Scenario): string {
+  // Escape `<` so the JSON can never terminate the inline script early.
+  const json = JSON.stringify(scenario).replace(/</g, "\\u003c");
+  return (
+    "<script>window.__E2E_SCENARIO__ = " +
+    json +
+    ";</script>" +
+    '<script type="module">' +
+    'import { mockIPC, mockWindows } from "/node_modules/@tauri-apps/api/mocks.js";' +
+    'mockWindows("main");' +
+    "mockIPC((cmd) => {" +
+    "  const scenario = window.__E2E_SCENARIO__ ?? {};" +
+    "  if (!(cmd in scenario)) {" +
+    '    throw new Error(`[e2e] No mock defined for command "${cmd}" (defined: ${Object.keys(scenario).join(", ") || "none"})`);' +
+    "  }" +
+    "  return scenario[cmd];" +
+    "}, { shouldMockEvents: true });" +
+    "window.__E2E__ = {" +
+    '  emit: (event, payload) => window.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event, payload }),' +
+    "};" +
+    "</script>"
+  );
+}
+
+/**
+ * Makes every document response serve the app with the Tauri IPC mocks
+ * installed before application code runs, driven by `scenario`
+ * (command name → canned response).
+ */
+export async function mockTauriIPC(page: Page, scenario: Scenario): Promise<void> {
+  await page.route("**/*", async (route: Route) => {
+    const request = route.request();
+    if (request.resourceType() !== "document") {
+      await route.fallback();
+      return;
+    }
+
+    const response = await route.fetch();
+    const html = await response.text();
+    const bootstrap = bootstrapScript(scenario);
+
+    const body = html.replace("<head>", `<head>${bootstrap}`);
+    if (body === html) {
+      // Fail loudly instead of serving an unmocked page that would fail
+      // later with cryptic invoke errors.
+      throw new Error(
+        "[e2e] Bootstrap injection failed: document HTML contains no '<head>' tag"
+      );
+    }
+
+    const headers: Record<string, string> = { ...response.headers() };
+    delete headers["content-length"];
+    headers["content-type"] = "text/html; charset=utf-8";
+
+    await route.fulfill({
+      status: response.status(),
+      headers,
+      body,
+    });
+  });
+}
+
+/**
+ * Emits a Tauri event into the page. Dispatched through the mocked event
+ * plugin, so components listening via `listen()` receive it.
+ */
+export async function emitEvent(page: Page, event: string, payload: unknown): Promise<void> {
+  await page.evaluate(
+    async ({ event, payload }) => {
+      const w = window as unknown as {
+        __E2E__?: { emit(event: string, payload: unknown): Promise<void> };
+      };
+      if (!w.__E2E__) {
+        throw new Error("E2E mock bootstrap did not run — was mockTauriIPC called?");
+      }
+      await w.__E2E__.emit(event, payload);
+    },
+    { event, payload }
+  );
+}

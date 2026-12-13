@@ -1,0 +1,106 @@
+# Manual checks
+
+Everything in this file **cannot be verified automatically** by `npm run verify`.
+It must be checked by a human running the real app on a real desktop. Until a
+check below is performed and noted, the corresponding behaviour must never be
+claimed as working.
+
+Format: what to check → steps → expected result.
+
+## Tracking core (Windows)
+
+### Real window tracking
+1. `npm run tauri dev`, open a few different apps and switch between them.
+2. Wait ~10 s, open the Timeline/dashboard (once wired to real data).
+→ Expected: the active window (app + title) is recorded; switching apps starts a
+new session; no rows appear for windows you never opened.
+
+### Idle detection
+1. Leave the machine untouched (no mouse/keyboard) for longer than the idle
+   threshold (default 5 minutes once item 7 ships).
+2. Check recorded data afterwards.
+→ Expected: time is marked idle; idle time without audio is excluded from active
+aggregations.
+
+### Audio playback detection
+1. Play audio/video in a browser or media player while idle-ish.
+2. Check the recorded entry's `is_audio_playing` flag.
+→ Expected: playing audio is detected on this machine's default render device;
+stopping audio clears it within one collector tick.
+
+### Sleep / hibernate / lock / shutdown (no phantom time)
+1. Note the current time, then suspend the machine (sleep) for ~10 minutes and
+   resume.
+2. Lock the screen (Win+L) for a few minutes, unlock.
+3. Shut the app down mid-session and relaunch it.
+→ Expected: no activity rows span the suspend/lock period; totals do not include
+phantom time; a crash/kill does not corrupt the database (it reopens cleanly).
+
+## App shell
+
+### Tray icon
+1. Start the app; verify the tray icon appears.
+2. Left-click the tray icon; use the menu (Show/Quit, plus Pause/Snooze once
+   item 9 ships).
+→ Expected: click shows the window; Quit exits the process; close button hides
+to tray instead of quitting.
+
+### Autostart
+1. Enable "Launch at startup" in settings, then **reboot or sign out/in**.
+2. Check Task Manager → Startup apps.
+→ Expected: the app is registered exactly when the toggle says so. **Never test
+this by toggling the real registration repeatedly in automation** — automate only
+the command layer, verify the real registration here.
+
+### Single instance (roadmap item 5)
+1. Launch the app, then launch it a second time.
+→ Expected: the second launch focuses the existing window (or exits) instead of
+starting a second collector; only one process writes to the database.
+
+### First-run onboarding (item 38)
+1. Delete the app's settings storage, launch.
+→ Expected: onboarding appears once, explains what is recorded and where;
+dismissing it does not show it again.
+
+### Notifications (items 34, 35, 37)
+1. Trigger the respective condition (goal reached, break due, daily summary).
+→ Expected: a native Windows notification appears; quiet hours suppress it.
+
+### Global shortcut (item 41)
+1. Press the configured pause/resume hotkey while the app is in the background.
+→ Expected: tracking pauses/resumes and the tray state updates.
+
+### Installer (item 46)
+1. Build the installer (`npm run tauri build`), run it on a clean machine/VM.
+→ Expected: install, first run, autostart registration and uninstall all behave.
+
+## Frontend / visuals
+
+### Themes (item 39)
+1. Switch light/dark/system on the settings page, reboot the OS theme in system
+   mode.
+→ Expected: charts, tooltips and text stay readable in every theme.
+
+### Visual polish / accessibility (items 42, 43)
+1. Tab through every page; check focus rings, labels on icon-only buttons,
+   contrast of muted text.
+2. Force empty data, slow backend and failing backend (see E2E scenarios) and
+   eyeball each page.
+→ Expected: every page has sane empty/loading/error states; nothing is
+keyboard-unreachable.
+
+### Performance feel (item 44)
+1. With a large database (import a year of synthetic data), watch Task Manager
+   while the app idles.
+→ Expected: negligible CPU while idle; memory stable; UI stays responsive.
+
+## Icon extraction
+
+### PowerShell icon extraction (Windows)
+1. Open apps whose icons are extracted (dashboard/timeline once wired).
+→ Expected: real app icons appear next to app names; missing icons fall back
+gracefully (no crash, no blank broken image loops).
+
+### Non-Windows extraction (item 45)
+1. On Linux/macOS builds, verify icons are stored/copied by the fallback path.
+→ Expected: no crashes; icons appear where the platform supports it.

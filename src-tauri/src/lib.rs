@@ -4,10 +4,11 @@ mod database;
 mod shared;
 mod tracing_init;
 
-use crate::commands::commands::{get_grouped_data, get_icons};
 use crate::commands::autostart::{get_autostart_status, set_autostart};
+use crate::commands::{get_grouped_data, get_icons};
 use crate::core::collector::run_collector;
-use crate::database::database as db;
+use crate::database as db;
+use crate::shared::paths;
 use crate::tracing_init::init_tracing;
 use std::error::Error;
 use tauri::{
@@ -20,7 +21,7 @@ use tracing::info;
 
 #[tauri::command]
 fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+    format!("Hello, {name}! You've been greeted from Rust!")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -34,10 +35,17 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            greet, get_grouped_data, set_autostart, get_autostart_status, get_icons
+            greet,
+            get_grouped_data,
+            set_autostart,
+            get_autostart_status,
+            get_icons
         ])
         .setup(|app| {
-            db::init_database(&app.handle())?;
+            let db_path = paths::database_path(Some(app.handle()));
+            let database = db::Database::open(&db_path)?;
+            app.manage(std::sync::Mutex::new(database));
+            info!("Database ready at {}", db_path.display());
 
             if launched_from_autostart() {
                 if let Some(window) = app.get_webview_window("main") {
