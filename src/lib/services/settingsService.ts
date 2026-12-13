@@ -10,6 +10,11 @@ export type Settings = {
   idleTimeoutSeconds: number;
   excludedApps: string[];
   /**
+   * Window-title patterns (case-insensitive substrings) whose windows are
+   * never recorded — roadmap item 10.
+   */
+  excludedTitlePatterns: string[];
+  /**
    * When on, audio playback or a fullscreen window makes an otherwise-idle
    * tick count as active (videos, calls) — roadmap item 8.
    */
@@ -21,6 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
   activeWindowTracking: true,
   idleTimeoutSeconds: 300,
   excludedApps: [],
+  excludedTitlePatterns: [],
   fullscreenAndAudioCountAsActive: false,
 };
 

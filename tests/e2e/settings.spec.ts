@@ -10,6 +10,7 @@ const PERSISTED = {
   activeWindowTracking: true,
   idleTimeoutSeconds: 600,
   excludedApps: ["Spotify.exe"],
+  excludedTitlePatterns: [],
   fullscreenAndAudioCountAsActive: false,
 };
 
@@ -83,6 +84,7 @@ test("toggling active window tracking writes the change through set_settings", a
     activeWindowTracking: false,
     idleTimeoutSeconds: 600,
     excludedApps: ["Spotify.exe"],
+    excludedTitlePatterns: [],
     fullscreenAndAudioCountAsActive: false,
   });
 
@@ -125,6 +127,7 @@ test("toggling audio and fullscreen as active writes the change through set_sett
     activeWindowTracking: true,
     idleTimeoutSeconds: 600,
     excludedApps: ["Spotify.exe"],
+    excludedTitlePatterns: [],
     fullscreenAndAudioCountAsActive: true,
   });
 
@@ -155,6 +158,100 @@ test("removing an excluded app persists the reduced list", async ({ page }) => {
 
   // The badge disappears from the UI as well.
   await expect(page.getByText("Spotify.exe", { exact: true })).toHaveCount(0);
+});
+
+test("adding an excluded app persists the extended list", async ({ page }) => {
+  await openSettings(page);
+
+  // The mocked backend persists the extended list and returns it, like the
+  // real `set_settings` does.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, excludedApps: ["Spotify.exe", "Chrome.exe"] },
+  });
+
+  await page.getByRole("button", { name: "Add App" }).click();
+  const input = page.getByLabel("New excluded app");
+  await expect(input).toBeVisible();
+  await input.fill("Chrome.exe");
+  await input.press("Enter");
+
+  // The new app must travel through set_settings alongside the document.
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some(
+        (s) =>
+          Array.isArray(s.excludedApps) &&
+          s.excludedApps.length === 2 &&
+          s.excludedApps.includes("Chrome.exe")
+      );
+    })
+    .toBe(true);
+
+  // The badge shows up, and re-adding the same app in a different case is
+  // a no-op: no further set_settings call may ever fire (a broken dedupe
+  // would produce a 3-entry save, however late it lands).
+  await expect(page.getByText("Chrome.exe", { exact: true })).toBeVisible();
+  const savesBefore = (await settingsSaves(page)).length;
+  await page.getByRole("button", { name: "Add App" }).click();
+  const inputAgain = page.getByLabel("New excluded app");
+  await inputAgain.fill("spotify.exe");
+  await inputAgain.press("Enter");
+  await page.waitForTimeout(300);
+  const savesAfter = await settingsSaves(page);
+  expect(savesAfter).toHaveLength(savesBefore);
+  expect(savesAfter.at(-1)?.excludedApps).toEqual(["Spotify.exe", "Chrome.exe"]);
+  await expect(page.getByText("Chrome.exe", { exact: true })).toHaveCount(1);
+  await expect(page.getByText("Spotify.exe", { exact: true })).toHaveCount(1);
+});
+
+test("adding an excluded title pattern persists the extended list", async ({
+  page,
+}) => {
+  await openSettings(page);
+
+  await updateScenario(page, {
+    set_settings: {
+      ...PERSISTED,
+      excludedTitlePatterns: ["Confidential"],
+    },
+  });
+
+  await page.getByRole("button", { name: "Add Pattern" }).click();
+  const input = page.getByLabel("New excluded title pattern");
+  await expect(input).toBeVisible();
+  await input.fill("Confidential");
+  await input.press("Enter");
+
+  // The pattern must travel through set_settings alongside the document.
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some(
+        (s) =>
+          Array.isArray(s.excludedTitlePatterns) &&
+          s.excludedTitlePatterns.includes("Confidential")
+      );
+    })
+    .toBe(true);
+
+  // The badge shows up and can be removed again.
+  await expect(page.getByText("Confidential", { exact: true })).toBeVisible();
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, excludedTitlePatterns: [] },
+  });
+  await page.getByRole("button", { name: "Remove Confidential" }).click();
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some(
+        (s) =>
+          Array.isArray(s.excludedTitlePatterns) &&
+          s.excludedTitlePatterns.length === 0
+      );
+    })
+    .toBe(true);
+  await expect(page.getByText("Confidential", { exact: true })).toHaveCount(0);
 });
 
 test("a failed settings load never writes placeholder defaults over the real document", async ({

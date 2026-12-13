@@ -27,7 +27,17 @@
   let activeWindowTracking = $state(true);
   let idleTimeoutMinutes = $state([5]);
   let excludedApps = $state<string[]>([]);
+  let excludedTitlePatterns = $state<string[]>([]);
   let mediaCountsAsActive = $state(false);
+
+  // Inline "add" flows for the exclusion lists (roadmap item 10): clicking
+  // the add button reveals a text input; Enter (or the confirm button)
+  // trims, ignores blanks and duplicates, and persists through the same
+  // auto-save chain as every other setting. Escape cancels.
+  let addingApp = $state(false);
+  let newAppName = $state("");
+  let addingPattern = $state(false);
+  let newPatternName = $state("");
 
   let autostartEnabled = $state(false);
 
@@ -41,6 +51,7 @@
     activeWindowTracking = settings.activeWindowTracking;
     idleTimeoutMinutes = [Math.round(settings.idleTimeoutSeconds / 60)];
     excludedApps = [...settings.excludedApps];
+    excludedTitlePatterns = [...settings.excludedTitlePatterns];
     mediaCountsAsActive = settings.fullscreenAndAudioCountAsActive;
   }
 
@@ -49,6 +60,7 @@
       activeWindowTracking,
       idleTimeoutSeconds: idleTimeoutMinutes[0] * 60,
       excludedApps: [...excludedApps],
+      excludedTitlePatterns: [...excludedTitlePatterns],
       fullscreenAndAudioCountAsActive: mediaCountsAsActive,
     };
   }
@@ -136,6 +148,45 @@
 
   function removeApp(app: string) {
     excludedApps = excludedApps.filter((a) => a !== app);
+  }
+
+  function removePattern(pattern: string) {
+    excludedTitlePatterns = excludedTitlePatterns.filter((p) => p !== pattern);
+  }
+
+  // Adds `value` to `list` unless it is blank or already present
+  // (case-insensitive); returns the updated list.
+  function addUnique(list: string[], value: string): string[] {
+    const trimmed = value.trim();
+    if (
+      !trimmed ||
+      list.some((entry) => entry.toLowerCase() === trimmed.toLowerCase())
+    ) {
+      return list;
+    }
+    return [...list, trimmed];
+  }
+
+  function confirmAddApp() {
+    excludedApps = addUnique(excludedApps, newAppName);
+    addingApp = false;
+    newAppName = "";
+  }
+
+  function cancelAddApp() {
+    addingApp = false;
+    newAppName = "";
+  }
+
+  function confirmAddPattern() {
+    excludedTitlePatterns = addUnique(excludedTitlePatterns, newPatternName);
+    addingPattern = false;
+    newPatternName = "";
+  }
+
+  function cancelAddPattern() {
+    addingPattern = false;
+    newPatternName = "";
   }
 </script>
 
@@ -243,10 +294,87 @@
                     </Button>
                   </Badge>
                 {/each}
-                <Button variant="outline" size="sm">
-                  <Plus class="h-4 w-4" />
-                  Add App
-                </Button>
+                {#if addingApp}
+                  <Input
+                    class="h-8 w-40"
+                    aria-label="New excluded app"
+                    placeholder="e.g. Spotify.exe"
+                    bind:value={newAppName}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") confirmAddApp();
+                      if (e.key === "Escape") cancelAddApp();
+                    }}
+                  />
+                  <Button variant="outline" size="sm" onclick={confirmAddApp}>
+                    Add
+                  </Button>
+                {:else}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onclick={() => {
+                      addingApp = true;
+                      newAppName = "";
+                    }}
+                  >
+                    <Plus class="h-4 w-4" />
+                    Add App
+                  </Button>
+                {/if}
+              </div>
+            </div>
+
+            <!-- Setting Item -->
+            <div class="space-y-2">
+              <p>
+                <span class="font-semibold block">Excluded Window Titles</span>
+                <span class="text-muted-foreground block"
+                  >Windows whose title contains one of these phrases will not
+                  be tracked. Matching ignores case.</span
+                >
+              </p>
+              <div class="flex flex-wrap gap-2 rounded-md border p-3">
+                {#each excludedTitlePatterns as pattern}
+                  <Badge variant="outline" class="gap-1">
+                    {pattern}
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`Remove ${pattern}`}
+                      onclick={() => removePattern(pattern)}
+                      class="h-4 w-4 text-muted-foreground hover:text-destructive"
+                    >
+                      <X class="h-3.5 w-3.5" />
+                    </Button>
+                  </Badge>
+                {/each}
+                {#if addingPattern}
+                  <Input
+                    class="h-8 w-40"
+                    aria-label="New excluded title pattern"
+                    placeholder="e.g. Confidential"
+                    bind:value={newPatternName}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") confirmAddPattern();
+                      if (e.key === "Escape") cancelAddPattern();
+                    }}
+                  />
+                  <Button variant="outline" size="sm" onclick={confirmAddPattern}>
+                    Add
+                  </Button>
+                {:else}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onclick={() => {
+                      addingPattern = true;
+                      newPatternName = "";
+                    }}
+                  >
+                    <Plus class="h-4 w-4" />
+                    Add Pattern
+                  </Button>
+                {/if}
               </div>
             </div>
           </Card.Content>
