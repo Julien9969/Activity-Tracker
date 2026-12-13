@@ -15,7 +15,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: gap/overlap detection between samples is a tested pure function (no time counted across implausible gaps); lock/sleep/shutdown behaviour is verified via `MANUAL_CHECKS.md` and never claimed otherwise.
 - [x] 4. Correct splitting across midnight, time zones and DST changes
   - Accept: session-splitting logic is unit-tested against synthetic timestamps crossing local midnight and a DST transition (fall-back and spring-forward).
-- [ ] 5. Single-instance app; collector recovers from errors and logs them locally
+- [x] 5. Single-instance app; collector recovers from errors and logs them locally
   - Accept: a failing insert does not kill the collector loop (test with an injected failure); logs are written to a local file; single-instance behaviour is verified via `MANUAL_CHECKS.md` (launch twice).
 - [ ] 6. Persisted settings, wired to the settings page
   - Accept: settings round-trip through commands into a testable storage path; settings page controls read and write them (unit + E2E tests); no fake/localStorage-only values remain in the wired paths.
