@@ -1,6 +1,7 @@
 pub mod timeline;
 
-use crate::shared::structs::{ActivityEntry, Category, GroupedEntry, Settings};
+use crate::core::categorize;
+use crate::shared::structs::{ActivityEntry, CategorizationRule, Category, GroupedEntry, Settings};
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         apply: migrate_v3,
+    },
+    Migration {
+        version: 4,
+        apply: migrate_v4,
     },
 ];
 
@@ -149,6 +154,55 @@ fn migrate_v3(conn: &Connection) -> Result<()> {
     }
     conn.execute("INSERT INTO schema_meta(version) VALUES (3)", params![])?;
     Ok(())
+}
+
+/// v4 adds automatic categorization rules and the link from activity rows
+/// to categories (roadmap item 17). The column is added conditionally so
+/// the migration is idempotent on databases that already have it.
+///
+/// Deliberately **no foreign keys**: a failed constraint-violating statement
+/// poisons a DuckDB connection — every later statement hangs forever or
+/// fails with `resource deadlock would occur` (proven during roadmap item
+/// 16 and fixed there with pre-checks). Referential integrity is therefore
+/// enforced in code instead: `create/update_categorization_rule` check that
+/// the target category exists, and `delete_category` clears the referencing
+/// rows.
+fn migrate_v4(conn: &Connection) -> Result<()> {
+    let column_exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns
+         WHERE table_name = 'activityRecords' AND column_name = 'category_id'",
+        params![],
+        |row| row.get(0),
+    )?;
+    if !column_exists {
+        conn.execute(
+            "ALTER TABLE activityRecords ADD COLUMN category_id INTEGER",
+            params![],
+        )?;
+    }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS categorization_rules (
+            id INTEGER PRIMARY KEY,
+            priority INTEGER NOT NULL,
+            app_pattern TEXT NOT NULL,
+            process_pattern TEXT NOT NULL,
+            title_pattern TEXT NOT NULL,
+            category_id INTEGER NOT NULL
+        )",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (4)", params![])?;
+    Ok(())
+}
+
+/// Escapes LIKE metacharacters for `ESCAPE '!'` matching: the escape
+/// character itself first, then `%` and `_`, so a user pattern is matched
+/// literally instead of acting as a wildcard.
+fn escape_like_pattern(pattern: &str) -> String {
+    pattern
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
 }
 
 /// Key under which the single settings JSON document is stored.
@@ -537,13 +591,27 @@ impl Database {
         Ok(())
     }
 
-    /// Deletes a category. Fails with [`duckdb::Error::QueryReturnedNoRows`]
-    /// when `id` does not exist. Entries are not touched — linking them to
-    /// categories is roadmap items 17/19.
+    /// Deletes a category, clears the reference from every activity row
+    /// that pointed at it (`category_id = NULL`; the rows themselves
+    /// survive — deleting a category must never delete recorded time)
+    /// **and deletes every categorization rule that routed to it**: a rule
+    /// whose category is gone has nothing left to route to, and keeping it
+    /// would let the next backfill or insert silently re-assign the
+    /// dangling id (which a later `MAX(id)+1` create could even reuse for a
+    /// different category). Fails with [`duckdb::Error::QueryReturnedNoRows`]
+    /// when `id` does not exist.
     pub fn delete_category(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.require_category(id)?;
+        self.conn.execute(
+            "DELETE FROM categorization_rules WHERE category_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM categories WHERE id = ?1", params![id])?;
+        self.conn.execute(
+            "UPDATE activityRecords SET category_id = NULL WHERE category_id = ?1",
+            params![id],
+        )?;
         info!("Deleted category {id}");
         Ok(())
     }
@@ -558,6 +626,246 @@ impl Database {
             |_| Ok(()),
         )?;
         Ok(())
+    }
+
+    /// All categorization rules in matching order: lowest priority first,
+    /// ties broken by lower id (roadmap item 17) — the order
+    /// [`crate::core::categorize`] relies on, and the arm order the
+    /// backfill's CASE mirrors.
+    pub fn list_categorization_rules(&self) -> Result<Vec<CategorizationRule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, priority, app_pattern, process_pattern, title_pattern, category_id
+             FROM categorization_rules ORDER BY priority, id",
+        )?;
+        let mut rules = Vec::new();
+        for row in stmt.query_map([], |row| {
+            Ok(CategorizationRule {
+                id: row.get(0)?,
+                priority: row.get(1)?,
+                app_pattern: row.get(2)?,
+                process_pattern: row.get(3)?,
+                title_pattern: row.get(4)?,
+                category_id: row.get(5)?,
+            })
+        })? {
+            rules.push(row?);
+        }
+        Ok(rules)
+    }
+
+    /// Validates a rule's shape and its target category, returning a
+    /// friendly boxed error when either is wrong.
+    ///
+    /// A rule with every pattern blank would match everything and is
+    /// rejected: an accidental catch-all would silently re-categorize the
+    /// whole history on the next backfill. The category check is a COUNT
+    /// pre-check, never a foreign key, for the connection-poisoning reason
+    /// documented on [`migrate_v4`].
+    fn validate_rule(
+        &self,
+        app_pattern: &str,
+        process_pattern: &str,
+        title_pattern: &str,
+        category_id: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if app_pattern.trim().is_empty()
+            && process_pattern.trim().is_empty()
+            && title_pattern.trim().is_empty()
+        {
+            return Err(
+                "A rule needs at least one non-empty pattern (app, process path or title)".into(),
+            );
+        }
+        let exists: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM categories WHERE id = ?1",
+            params![category_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(format!("Category {category_id} does not exist").into());
+        }
+        Ok(())
+    }
+
+    /// Creates a rule and returns it. Same id strategy as
+    /// [`Self::create_category`]: `MAX(id) + 1` under the single database
+    /// mutex. Validation runs first, so no invalid rule is ever stored.
+    pub fn create_categorization_rule(
+        &self,
+        priority: i32,
+        app_pattern: &str,
+        process_pattern: &str,
+        title_pattern: &str,
+        category_id: i64,
+    ) -> std::result::Result<CategorizationRule, Box<dyn std::error::Error>> {
+        self.validate_rule(app_pattern, process_pattern, title_pattern, category_id)?;
+        let next_id: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM categorization_rules",
+            [],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO categorization_rules
+             (id, priority, app_pattern, process_pattern, title_pattern, category_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                next_id,
+                priority,
+                app_pattern,
+                process_pattern,
+                title_pattern,
+                category_id
+            ],
+        )?;
+        info!("Created categorization rule {next_id} (priority {priority})");
+        Ok(CategorizationRule {
+            id: next_id,
+            priority,
+            app_pattern: app_pattern.to_string(),
+            process_pattern: process_pattern.to_string(),
+            title_pattern: title_pattern.to_string(),
+            category_id,
+        })
+    }
+
+    /// Updates a rule in place. Fails with
+    /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist
+    /// (which the commands map to "Rule {id} does not exist") or when
+    /// validation fails.
+    pub fn update_categorization_rule(
+        &self,
+        id: i64,
+        priority: i32,
+        app_pattern: &str,
+        process_pattern: &str,
+        title_pattern: &str,
+        category_id: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_rule(id)?;
+        self.validate_rule(app_pattern, process_pattern, title_pattern, category_id)?;
+        self.conn.execute(
+            "UPDATE categorization_rules
+             SET priority = ?2, app_pattern = ?3, process_pattern = ?4,
+                 title_pattern = ?5, category_id = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                priority,
+                app_pattern,
+                process_pattern,
+                title_pattern,
+                category_id
+            ],
+        )?;
+        info!("Updated categorization rule {id}");
+        Ok(())
+    }
+
+    /// Deletes a rule. Fails with [`duckdb::Error::QueryReturnedNoRows`]
+    /// when `id` does not exist. Entries keep whatever category the rule
+    /// gave them — a rule is a matching recipe, not a live link.
+    pub fn delete_categorization_rule(
+        &self,
+        id: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_rule(id)?;
+        self.conn.execute(
+            "DELETE FROM categorization_rules WHERE id = ?1",
+            params![id],
+        )?;
+        info!("Deleted categorization rule {id}");
+        Ok(())
+    }
+
+    /// Fails unless a rule with `id` exists — same pattern as
+    /// [`Self::require_category`].
+    fn require_rule(&self, id: i64) -> Result<()> {
+        self.conn.query_row(
+            "SELECT 1 FROM categorization_rules WHERE id = ?1",
+            params![id],
+            |_| Ok(()),
+        )?;
+        Ok(())
+    }
+
+    /// Roadmap item 17: applies the stored rules to every existing row and
+    /// returns how many rows changed category.
+    ///
+    /// Implemented as one set-based statement whose CASE arms mirror
+    /// [`crate::core::categorize`] — first arm wins, arms in `(priority,
+    /// id)` order (the order [`Self::list_categorization_rules`] returns) —
+    /// so the backfill and the insert path cannot drift apart. Each field
+    /// test is `lower(<column>) LIKE ? ESCAPE '!'` with the pattern trimmed,
+    /// lowercased and wrapped in `%…%`, LIKE metacharacters escaped so user
+    /// patterns are matched **literally** (exactly what `pattern_matches`
+    /// does with `contains`). User data only ever reaches the database as
+    /// bound parameters; only fixed column names and the rule count are
+    /// interpolated into the statement text.
+    ///
+    /// Idempotent: unmatched rows keep their current category (the CASE's
+    /// ELSE arm), and a second run changes nothing. The count is taken with
+    /// a preceding SELECT over the same expression, because DuckDB's
+    /// UPDATE row count cannot distinguish changed from untouched rows.
+    pub fn backfill_categorization(&self) -> Result<usize> {
+        let rules = self.list_categorization_rules()?;
+        if rules.is_empty() {
+            return Ok(0);
+        }
+        let mut arms = Vec::new();
+        let mut values: Vec<duckdb::types::Value> = Vec::new();
+        for rule in &rules {
+            let mut conjuncts: Vec<String> = Vec::new();
+            for (column, pattern) in [
+                ("app_name", &rule.app_pattern),
+                ("process_path", &rule.process_pattern),
+                ("title", &rule.title_pattern),
+            ] {
+                let trimmed = pattern.trim();
+                if trimmed.is_empty() {
+                    // Blank = unconstrained, same as `pattern_matches`.
+                    continue;
+                }
+                // Lowercased in Rust here and in DuckDB via `lower(column)`;
+                // the two engines can disagree on a handful of exotic
+                // characters (e.g. 'İ'), an accepted nit — the agreement test
+                // pins ASCII behaviour and real patterns are app/window names.
+                values.push(duckdb::types::Value::Text(format!(
+                    "%{}%",
+                    escape_like_pattern(&trimmed.to_lowercase())
+                )));
+                conjuncts.push(format!("lower({column}) LIKE ? ESCAPE '!'"));
+            }
+            let condition = if conjuncts.is_empty() {
+                // All blank: unreachable through the API (validation
+                // rejects it) but handled so a hand-written row behaves
+                // like the permissive matcher.
+                "TRUE".to_string()
+            } else {
+                conjuncts.join(" AND ")
+            };
+            values.push(duckdb::types::Value::BigInt(rule.category_id));
+            arms.push(format!("WHEN ({condition}) THEN ?"));
+        }
+        let case_expr = format!("CASE {} ELSE category_id END", arms.join(" "));
+        let refs: Vec<&dyn duckdb::types::ToSql> = values
+            .iter()
+            .map(|value| value as &dyn duckdb::types::ToSql)
+            .collect();
+        let changed: i64 = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM activityRecords WHERE {case_expr} IS DISTINCT FROM category_id"
+            ),
+            refs.as_slice(),
+            |row| row.get(0),
+        )?;
+        if changed > 0 {
+            self.conn.execute(
+                &format!("UPDATE activityRecords SET category_id = {case_expr}"),
+                refs.as_slice(),
+            )?;
+        }
+        info!("Backfill applied rules to {changed} existing rows");
+        Ok(changed as usize)
     }
 
     /// Schema version recorded in the database: 0 for a legacy database that
@@ -586,19 +894,30 @@ impl Database {
         Self::read_schema_version(&self.conn)
     }
 
+    /// Inserts one activity row, categorized immediately (roadmap item 17):
+    /// the stored rules are matched against the entry's app name, process
+    /// path and title with [`crate::core::categorize::select_category`],
+    /// and the winning rule's category is stored (NULL when nothing
+    /// matches). This is the single insert chokepoint, so the collector and
+    /// the JSON import categorize identically.
     pub fn insert_activity_entry(&self, entry: &ActivityEntry) -> Result<()> {
+        let process_path = entry.process_path.to_str().unwrap_or_default();
+        let rules = self.list_categorization_rules()?;
+        let category_id =
+            categorize::select_category(&rules, &entry.app_name, process_path, &entry.title);
         self.conn.execute(
             "INSERT INTO activityRecords
-            (start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing)
-            VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing, category_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 entry.start_time,
                 entry.end_time,
                 entry.title,
-                entry.process_path.to_str().unwrap_or_default(),
+                process_path,
                 entry.app_name,
                 entry.is_idle,
                 entry.is_audio_playing,
+                category_id,
             ],
         )?;
         Ok(())
@@ -1924,7 +2243,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
     }
 
     #[test]
@@ -1966,9 +2285,10 @@ mod tests {
 
         // Opening with the current code migrates the file in place: v1 adds
         // the bookkeeping, v2 adds the settings table, v3 adds the categories
-        // table (with the default categories seeded).
+        // table (with the default categories seeded), v4 adds the
+        // categorization rules and the `category_id` link column.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -1985,10 +2305,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 3, nothing is duplicated.
+        // Re-opening is stable: version stays 4, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -1998,15 +2318,27 @@ mod tests {
         // without duplication: the version guard must not re-run migrate_v3.
         assert_eq!(db.list_categories().unwrap().len(), 6);
 
+        // The v4 column exists and the pre-existing row has no category:
+        // the migration must not invent one.
+        let legacy_category: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT category_id FROM activityRecords WHERE app_name = 'OldApp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_category, None);
+
         // The version guard must also not re-run the migrations: exactly one
-        // bookkeeping row per applied version (v1 + v2 + v3). (MAX() would
-        // hide duplicates, so count explicitly; the PRIMARY KEY on
+        // bookkeeping row per applied version (v1 + v2 + v3 + v4). (MAX()
+        // would hide duplicates, so count explicitly; the PRIMARY KEY on
         // schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 3, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 4, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -2027,10 +2359,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
 
-        // The retried migration created everything that was missing, and v2
-        // and v3 then applied on top of it.
+        // The retried migration created everything that was missing, and v2,
+        // v3 and v4 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -2047,19 +2379,20 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 3);
+        assert_eq!(meta_rows, 4);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2 and v3 schemas exist, but schema_meta still says
-        // version 1. The next open must retry both safely — CREATE TABLE IF
+        // the full v2, v3 and v4 schemas exist, but schema_meta still says
+        // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
-        // the INSERTs land once — and keep all data. (If only version 2's
-        // row were removed, MAX(version) would still be 3 and nothing would
-        // retry, so both rows go.)
+        // the v4 column check skips the existing column, the INSERTs land
+        // once — and keep all data. (If only version 2's row were removed,
+        // MAX(version) would still be 4 and nothing would retry, so every
+        // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
         {
@@ -2079,7 +2412,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -2091,7 +2424,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 3);
+        assert_eq!(meta_rows, 4);
     }
 
     #[test]
@@ -2168,7 +2501,8 @@ mod tests {
     /// The "upgrade an old database" test required for schema changes: a v1
     /// database (as written by the previous release) opens at the current
     /// schema with every pre-existing row intact, and the features added by
-    /// the later migrations (settings, categories) usable.
+    /// the later migrations (settings, categories, categorization rules)
+    /// usable.
     #[test]
     fn v1_database_is_upgraded_without_data_loss() {
         let dir = TempDir::new().unwrap();
@@ -2221,8 +2555,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            3,
-            "v2 and v3 must apply on top of v1"
+            4,
+            "v2, v3 and v4 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -2230,16 +2564,29 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly the three bookkeeping rows, no
+        // v1 did not re-run: exactly the four bookkeeping rows, no
         // duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 3);
+        assert_eq!(meta_rows, 4);
 
         // The v3 defaults were seeded by the upgrade.
         assert_eq!(db.list_categories().unwrap().len(), 6);
+
+        // The v4 feature works on the upgraded database: the rules table is
+        // usable and the pre-existing row simply has no category yet.
+        assert!(db.list_categorization_rules().unwrap().is_empty());
+        let legacy_category: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT category_id FROM activityRecords WHERE app_name = 'OldApp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_category, None);
 
         // The v2 feature works on the upgraded database: defaults first,
         // then a persisted round-trip.
@@ -2483,11 +2830,428 @@ mod tests {
             db.delete_category(1).unwrap(); // the "Work" default
         }
 
-        // Re-open: the recorded version is already 3, so migrate_v3 must not
-        // run again and re-seed the default the user deleted.
+        // Re-open: the recorded version is already above v3, so migrate_v3
+        // must not run again and re-seed the default the user deleted.
         let db = Database::open(&path).unwrap();
         let categories = db.list_categories().unwrap();
         assert_eq!(categories.len(), 5);
         assert!(categories.iter().all(|c| c.name != "Work"));
+    }
+
+    /// Roadmap item 17, migration acceptance: a v3-era database (activity
+    /// rows, categories, bookkeeping 1–3) is upgraded to v4 without any
+    /// data loss, and the new feature is usable right away.
+    #[test]
+    fn v3_database_is_upgraded_with_rules_and_link_column() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v3.duckdb");
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                    'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE icons_entries (process_path TEXT PRIMARY KEY, icon_path TEXT)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            // One of the defaults migrate_v3 would have seeded at the time.
+            conn.execute(
+                "INSERT INTO categories VALUES (3, 'Learning', '#f59e0b')",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            for version in 1..=3 {
+                conn.execute(
+                    &format!("INSERT INTO schema_meta VALUES ({version})"),
+                    params![],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 4);
+
+        // The pre-existing row survived and simply has no category.
+        let latest = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(latest.app_name, "OldApp");
+        let category: Option<i64> = db
+            .conn
+            .query_row("SELECT category_id FROM activityRecords", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(category, None);
+
+        // The v4 feature is usable on the upgraded database.
+        assert!(db.list_categorization_rules().unwrap().is_empty());
+        let rule = db
+            .create_categorization_rule(1, "", "oldapp", "", 3)
+            .unwrap();
+        assert_eq!(rule.id, 1);
+        assert_eq!(db.backfill_categorization().unwrap(), 1);
+        let category: Option<i64> = db
+            .conn
+            .query_row("SELECT category_id FROM activityRecords", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(category, Some(3));
+    }
+
+    /// Roadmap item 17, insert-path acceptance: entries are categorized the
+    /// moment they are stored — the collector's and the JSON import's
+    /// single chokepoint.
+    #[test]
+    fn new_entries_are_categorized_on_insert() {
+        let (_dir, db) = test_db();
+        db.create_categorization_rule(1, "code", "", "", 1).unwrap();
+
+        // The entry() helper builds app "Code", title "Code title" and
+        // process "C:\Program Files\Code\Code.exe" — the app rule matches.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        // Nothing matches this one.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:05:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let categories: Vec<Option<i64>> = db
+            .conn
+            .prepare("SELECT category_id FROM activityRecords ORDER BY start_time")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(categories, vec![Some(1), None]);
+    }
+
+    /// Roadmap item 17, backfill acceptance: rules apply to rows that
+    /// already exist, the result agrees with the pure matcher, a second run
+    /// changes nothing, and unmatched rows keep their current category.
+    #[test]
+    fn backfill_applies_rules_to_existing_rows() {
+        let (_dir, db) = test_db();
+
+        // Three entries inserted while no rules exist — all uncategorized.
+        for (app, hour) in [("Code", 10), ("Spotify", 11), ("Firefox", 12)] {
+            db.insert_activity_entry(&entry(
+                app,
+                &format!("2026-01-01T{hour:02}:00:00Z"),
+                &format!("2026-01-01T{hour:02}:05:00Z"),
+                false,
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            db.backfill_categorization().unwrap(),
+            0,
+            "no rules: nothing changes"
+        );
+
+        // Rules: for "Code" the title rule wins by priority; the app rule
+        // catches "Spotify"; nothing matches "Firefox".
+        db.create_categorization_rule(2, "code", "", "", 1).unwrap(); // id 1
+        db.create_categorization_rule(1, "", "", "code", 2).unwrap(); // id 2
+        db.create_categorization_rule(1, "", "spotify", "", 4)
+            .unwrap(); // id 3
+        db.create_categorization_rule(9, "nothing here", "", "", 3)
+            .unwrap(); // id 4
+                       // Same priority as id 2 and also matching "Code": the tie must go to
+                       // the lower id in the SQL mirror too, not just in `select_category`.
+        db.create_categorization_rule(1, "code", "", "", 5).unwrap(); // id 5
+
+        assert_eq!(db.backfill_categorization().unwrap(), 2);
+
+        // Agreement with the pure matcher on the very same fixture: the
+        // set-based CASE and `select_category` cannot drift apart.
+        let rules = db.list_categorization_rules().unwrap();
+        let rows: Vec<(String, String, String, Option<i64>)> = db
+            .conn
+            .prepare(
+                "SELECT app_name, process_path, title, category_id
+                 FROM activityRecords ORDER BY start_time",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (app, process, title, category_id) in &rows {
+            assert_eq!(
+                category_id,
+                &crate::core::categorize::select_category(&rules, app, process, title),
+                "backfill and the pure matcher disagree on {app}"
+            );
+        }
+        // Sanity: the expected winner for "Code" is rule 2 — priority 1
+        // beats id 1's priority 2, and id 2 beats id 5 on the tie-break.
+        let code = rows.iter().find(|(app, ..)| app == "Code").unwrap();
+        assert_eq!(code.3, Some(2));
+
+        // Idempotent: a second run changes nothing.
+        assert_eq!(db.backfill_categorization().unwrap(), 0);
+
+        // Unmatched rows keep whatever category they already had.
+        db.conn
+            .execute(
+                "UPDATE activityRecords SET category_id = 6 WHERE app_name = 'Firefox'",
+                params![],
+            )
+            .unwrap();
+        assert_eq!(db.backfill_categorization().unwrap(), 0);
+        let firefox: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT category_id FROM activityRecords WHERE app_name = 'Firefox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(firefox, Some(6));
+    }
+
+    /// LIKE metacharacters in a pattern are matched **literally**, SQL
+    /// quotes are harmless bound parameters, and the statement text stays
+    /// intact (only fixed column names are interpolated).
+    #[test]
+    fn backfill_matches_like_metacharacters_literally() {
+        let (_dir, db) = test_db();
+        db.create_categorization_rule(1, "", "", "50%_off! 'quoted'", 3)
+            .unwrap();
+
+        // Matches: the title contains the pattern's characters verbatim
+        // (case-insensitively).
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                    'SALE 50%_OFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL
+                )",
+                params![],
+            )
+            .unwrap();
+        // Does not match: without the literal '%' and '_' the substring is
+        // not there — an unescaped pattern would have wild-matched this.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 11:00:00', '2026-01-01 11:05:00',
+                    'SALE 50XOFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL
+                )",
+                params![],
+            )
+            .unwrap();
+
+        assert_eq!(db.backfill_categorization().unwrap(), 1);
+        let categories: Vec<Option<i64>> = db
+            .conn
+            .prepare("SELECT category_id FROM activityRecords ORDER BY start_time")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(categories, vec![Some(3), None]);
+
+        // The injection-shaped pattern was stored and matched as literal
+        // text; the table itself is untouched.
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        let rules = db.list_categorization_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].title_pattern, "50%_off! 'quoted'");
+    }
+
+    /// Deleting a category never deletes recorded time: the entries survive
+    /// and simply lose the link, the rules routing to it go with it, and
+    /// neither a new insert nor a re-backfill can resurrect the dangling id.
+    #[test]
+    fn deleting_a_category_clears_entries_and_their_rules() {
+        let (_dir, db) = test_db();
+        let category = db.create_category("Research", "#ff00aa").unwrap(); // id 7
+        db.create_categorization_rule(1, "code", "", "", category.id)
+            .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:05:00Z",
+            false,
+        ))
+        .unwrap();
+
+        db.delete_category(category.id).unwrap();
+
+        assert!(
+            db.list_categorization_rules().unwrap().is_empty(),
+            "rules routing to a deleted category must go with it"
+        );
+        let categories: Vec<Option<i64>> = db
+            .conn
+            .prepare("SELECT category_id FROM activityRecords ORDER BY start_time")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(categories, vec![None, None]);
+        assert_eq!(db.all_entries().unwrap().len(), 2, "entries must survive");
+
+        // A re-backfill and a new "Code" insert must not re-assign the
+        // dangling id 7 — the rule is gone, so nothing matches any more.
+        assert_eq!(db.backfill_categorization().unwrap(), 0);
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T12:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let categories: Vec<Option<i64>> = db
+            .conn
+            .prepare("SELECT category_id FROM activityRecords ORDER BY start_time")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(categories, vec![None, None, None]);
+    }
+
+    /// Rule CRUD, ordering and validation: sequential ids, (priority, id)
+    /// list order, friendly errors for blank rules and unknown categories,
+    /// QueryReturnedNoRows for missing ids — and a connection that stays
+    /// usable after every rejected write.
+    #[test]
+    fn rule_crud_validation_and_errors() {
+        let (_dir, db) = test_db();
+
+        // Create: sequential ids, fields round-trip.
+        let first = db.create_categorization_rule(5, "code", "", "", 1).unwrap();
+        assert_eq!(first.id, 1);
+        assert_eq!(first.priority, 5);
+        let second = db
+            .create_categorization_rule(1, "", "firefox", "", 2)
+            .unwrap();
+        assert_eq!(second.id, 2);
+        // The list is ordered by (priority, id): rule 2 (priority 1) first.
+        let listed = db.list_categorization_rules().unwrap();
+        assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1]);
+
+        // Update: the changes are visible to readers.
+        db.update_categorization_rule(1, 3, "visual studio code", "", "", 4)
+            .unwrap();
+        let updated = db
+            .list_categorization_rules()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == 1)
+            .unwrap();
+        assert_eq!(updated.priority, 3);
+        assert_eq!(updated.app_pattern, "visual studio code");
+        assert_eq!(updated.category_id, 4);
+
+        // Validation: all-blank patterns and unknown categories are
+        // rejected with friendly errors.
+        let blank = db
+            .create_categorization_rule(1, "  ", "", "\t", 1)
+            .unwrap_err();
+        assert!(
+            blank.to_string().contains("at least one non-empty pattern"),
+            "unexpected error: {blank}"
+        );
+        let missing = db
+            .create_categorization_rule(1, "code", "", "", 999)
+            .unwrap_err();
+        assert!(
+            missing.to_string().contains("Category 999 does not exist"),
+            "unexpected error: {missing}"
+        );
+        let blank_update = db
+            .update_categorization_rule(1, 1, "", "", "", 1)
+            .unwrap_err();
+        assert!(
+            blank_update
+                .to_string()
+                .contains("at least one non-empty pattern"),
+            "unexpected error: {blank_update}"
+        );
+        // The rejected writes changed nothing…
+        assert_eq!(db.list_categorization_rules().unwrap().len(), 2);
+
+        // Missing id: update and delete fail with QueryReturnedNoRows —
+        // which the command layer maps to "Rule {id} does not exist".
+        let is_no_rows = |e: Box<dyn std::error::Error>| {
+            e.downcast_ref::<duckdb::Error>()
+                .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
+        };
+        assert!(is_no_rows(
+            db.update_categorization_rule(9999, 1, "a", "", "", 1)
+                .unwrap_err()
+        ));
+        assert!(is_no_rows(db.delete_categorization_rule(9999).unwrap_err()));
+
+        // Delete: only the targeted rule goes — and every statement above
+        // proves the connection survived the rejected writes unpoisoned.
+        db.delete_categorization_rule(2).unwrap();
+        let listed = db.list_categorization_rules().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, 1);
     }
 }

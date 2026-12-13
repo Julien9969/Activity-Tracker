@@ -699,6 +699,106 @@ without asking, with the reason.
   storage/IPC layer, and the places that genuinely need validation — the
   rules engine (17) and the UI (19) — are where a friendly error belongs.
 
+## Categorization rules (roadmap item 17)
+
+- **Migration v4: `categorization_rules` table + `category_id` link column** —
+  the rules table is `id INTEGER PRIMARY KEY`, `priority INTEGER NOT NULL`,
+  three `*_pattern TEXT NOT NULL` columns, `category_id INTEGER NOT NULL`;
+  `activityRecords` gains a nullable `category_id INTEGER` (guarded by an
+  `information_schema.columns` check, the same pattern v4 uses for
+  `ALTER TABLE ADD COLUMN` since DuckDB has no `IF NOT EXISTS` for it).
+  Bookkeeping row is written last (item-11 discipline).
+- **No foreign keys — integrity is enforced in code** — item 16's poisoning
+  discovery (a failed constraint statement poisons the whole DuckDB
+  connection; later statements hang or fail with `resource deadlock`) makes
+  an FK violation a connection-level hazard, not a recoverable error. The
+  schema carries no FKs; instead `create`/`update` rule pre-check the category
+  exists (`SELECT COUNT(*)`, friendly error), and `delete_category` (1)
+  deletes every rule routing to the category, (2) clears
+  `activityRecords.category_id` to `NULL` so deleting a category never
+  deletes recorded time. Deleting the referencing rules too is deliberate: a
+  rule whose category is gone has nothing to route to, and keeping it would
+  let the next backfill or insert silently re-assign the dangling id — which
+  a later `MAX(id)+1` create could even reuse for a *different* category
+  (review finding, pinned by test: after the delete, a re-backfill changes 0
+  rows and a new matching entry stays `NULL`).
+- **Matching semantics (pure `src/core/categorize.rs`, 7 unit tests)** —
+  each pattern is a **case-insensitive substring** (trim, lowercase,
+  contains); an empty/blank pattern field matches anything and is skipped as
+  a conjunct, so a rule can be "app X only" or "title Y only". A rule
+  matches when all three pattern fields match (`rule_matches` is an AND);
+  `select_category` returns the **lowest priority number** that matches,
+  ties broken by lower id (stable, order-independent via `min_by_key` on
+  `(priority, id)`); no match → `None` → entry gets `category_id = NULL`.
+  Negative and `i32::MIN/MAX` priorities are handled (pinned by test).
+- **The backfill is set-based SQL, not a per-row loop — with a pinning
+  agreement test** — `backfill_categorization` builds one
+  `UPDATE activityRecords SET category_id = CASE … WHEN … THEN … END`
+  statement whose arms mirror `select_category` exactly (same ordering,
+  same blank-field skipping, `ELSE category_id` keeps unmatched values).
+  The pure matcher stays the single definition of "what a rule means" for
+  the insert path; the SQL mirror exists so thousands of rows classify in
+  one statement. `backfill_applies_rules_to_existing_rows` compares
+  **every** row against `categorize::select_category` after the backfill,
+  so a divergence between the two implementations fails the suite.
+  User data is always bound as parameters (LIKE patterns and category ids);
+  only fixed column names and the arm count are interpolated.
+- **LIKE metacharacters are escaped, quotes and all** — patterns go through
+  `escape_like_pattern` (`!`→`!!`, `%`→`!%`, `_`→`!_`) with
+  `ESCAPE '!'`, so a title pattern `50%_off!` matches those characters
+  **literally** instead of acting as wildcards. Pinned by a test with
+  metacharacters and single quotes in both the pattern and the row.
+- **The changed-row count is computed with `IS DISTINCT FROM` before the
+  UPDATE** — DuckDB's `UPDATE` row count cannot distinguish changed from
+  touched rows, so the backfill first counts rows where the CASE result
+  `IS DISTINCT FROM category_id`, skips the UPDATE entirely when the count
+  is 0 (no-op backfills touch nothing), and reports the count as the number
+  of rows actually re-categorized. Idempotency is pinned: a second run
+  returns 0.
+- **Categorization happens at insert, in one chokepoint** —
+  `insert_activity_entry` loads the rules and runs `select_category` before
+  the INSERT, so both the collector and the JSON import path (item 15)
+  categorize new rows with no duplication. No rule matches → `NULL`.
+- **Rules are seeded empty** — no default rules are created in v4 (unlike
+  item 16's default categories): guessing which apps belong to which
+  category is not derivable, and a wrong default would silently re-categorize
+  a user's history on their first backfill.
+- **Validation lives in `validate_rule`** — all three patterns blank
+  (trimmed) is rejected ("A rule needs at least one non-empty pattern"): an
+  all-blank rule matches every entry and would hijack the backfill.
+  Unknown category is rejected with "Category {id} does not exist". Missing
+  rule ids on update/delete map to "Rule {id} does not exist" via the same
+  `QueryReturnedNoRows` downcast as categories (`rule_error`, mirroring
+  `category_error`).
+- **`category_id` is not yet in IPC reads** — `ActivityEntry` keeps its
+  current shape; the column is storage-only for this item. The rules CRUD
+  ships as five registered commands (`get_categorization_rules`,
+  `create_categorization_rule`, `update_categorization_rule`,
+  `delete_categorization_rule`, `backfill_categorization`) with no UI; the
+  roadmap wires the UI later.
+- **Tests** — 7 matcher unit tests + 6 database tests: hand-built v3-era
+  database upgrades to v4 with data intact and a rule + backfill working
+  after; new entries categorized on insert (Code → category, Firefox →
+  NULL); backfill with mixed priorities/ids — including two same-priority
+  rules matching one row, which pins the lower-id tie-break in the SQL
+  mirror (review finding: the earlier fixture's same-priority rules never
+  matched the same row) — manual-category preservation for unmatched rows,
+  agreement with the pure matcher, idempotent second run; LIKE-escaping;
+  category deletion clearing entries *and* their rules; rule CRUD
+  validation and no-connection-poisoning after rejections (a delete still
+  works after failed creates/updates).
+- **Accepted nit: the insert path re-reads the rules per row** —
+  `insert_activity_entry` loads the rule list for every INSERT, so a
+  full-history JSON import is N+1 reads. Harmless at the collector's 5 s
+  cadence; batching the import path would need a second insert function for
+  no acceptance criterion.
+- **Accepted nit: case-folding engines can differ on exotic characters** —
+  the insert path lowercases in Rust (`str::to_lowercase`), the backfill in
+  DuckDB (`lower()`); for characters like 'İ' the two mappings disagree, so
+  such a pattern could classify differently on insert vs backfill. The
+  agreement test pins ASCII; real patterns are app/window names. Comment in
+  `backfill_categorization` documents it.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

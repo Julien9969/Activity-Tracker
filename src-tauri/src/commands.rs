@@ -6,7 +6,7 @@ use tracing::info;
 use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
-use crate::shared::structs::{Category, GroupedEntry, IconEntry, Settings};
+use crate::shared::structs::{CategorizationRule, Category, GroupedEntry, IconEntry, Settings};
 
 #[tauri::command]
 pub async fn get_grouped_data(
@@ -223,8 +223,9 @@ pub async fn update_category(
         .map_err(|e| category_error(id, "updating", e))
 }
 
-/// Roadmap item 16: deletes a category. Activity entries are not removed or
-/// modified.
+/// Roadmap item 16: deletes a category. Activity entries are not removed;
+/// rows that referenced it simply lose the link (`category_id = NULL`), and
+/// categorization rules routing to it are deleted with it (item 17).
 #[tauri::command]
 pub async fn delete_category(db: State<'_, DbState>, id: i64) -> Result<(), String> {
     db.lock()
@@ -244,5 +245,102 @@ fn category_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> Strin
         format!("Category {id} does not exist")
     } else {
         format!("Error {action} category: {e}")
+    }
+}
+
+/// Roadmap item 17: all categorization rules in matching order (lowest
+/// priority first, ties by id).
+#[tauri::command]
+pub async fn get_categorization_rules(
+    db: State<'_, DbState>,
+) -> Result<Vec<CategorizationRule>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_categorization_rules()
+        .map_err(|e| format!("Error loading categorization rules: {e}"))
+}
+
+/// Roadmap item 17: creates a categorization rule. Fails when every pattern
+/// is blank or when the target category does not exist.
+#[tauri::command]
+pub async fn create_categorization_rule(
+    db: State<'_, DbState>,
+    priority: i32,
+    app_pattern: String,
+    process_pattern: String,
+    title_pattern: String,
+    category_id: i64,
+) -> Result<CategorizationRule, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .create_categorization_rule(
+            priority,
+            &app_pattern,
+            &process_pattern,
+            &title_pattern,
+            category_id,
+        )
+        .map_err(|e| format!("Error creating rule: {e}"))
+}
+
+/// Roadmap item 17: updates a categorization rule in place.
+#[tauri::command]
+pub async fn update_categorization_rule(
+    db: State<'_, DbState>,
+    id: i64,
+    priority: i32,
+    app_pattern: String,
+    process_pattern: String,
+    title_pattern: String,
+    category_id: i64,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .update_categorization_rule(
+            id,
+            priority,
+            &app_pattern,
+            &process_pattern,
+            &title_pattern,
+            category_id,
+        )
+        .map_err(|e| rule_error(id, "updating", e))
+}
+
+/// Roadmap item 17: deletes a categorization rule. Entries keep the
+/// category the rule already gave them.
+#[tauri::command]
+pub async fn delete_categorization_rule(db: State<'_, DbState>, id: i64) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .delete_categorization_rule(id)
+        .map_err(|e| rule_error(id, "deleting", e))
+}
+
+/// Roadmap item 17: applies the rules to every existing activity row.
+/// Returns the number of rows whose category changed. Idempotent.
+#[tauri::command]
+pub async fn backfill_categorization(db: State<'_, DbState>) -> Result<usize, String> {
+    let changed = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .backfill_categorization()
+        .map_err(|e| format!("Error backfilling categories: {e}"))?;
+    info!("Backfill changed {changed} rows");
+    Ok(changed)
+}
+
+/// Maps a rule CRUD error to a readable message — same shape as
+/// [`category_error`]: a missing id must not surface as a bare "Query
+/// returned no rows"; invalid rules are already friendly errors produced by
+/// the database layer's validation.
+fn rule_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
+    let is_no_rows = e
+        .downcast_ref::<duckdb::Error>()
+        .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows));
+    if is_no_rows {
+        format!("Rule {id} does not exist")
+    } else {
+        format!("Error {action} rule: {e}")
     }
 }
