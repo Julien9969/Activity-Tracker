@@ -10,6 +10,21 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager};
 
 use super::audio::get_audio_playing_apps;
 
+/// Whether a freshly sampled state continues the latest session: the same app
+/// in the same idle/audio state. When any of the three changes the collector
+/// closes the current session and starts a new row, so consecutive samples of
+/// the same state collapse into a single session row.
+pub(crate) fn should_extend_session(
+    latest: &ActivityEntry,
+    app_name: &str,
+    is_idle: bool,
+    is_audio_playing: bool,
+) -> bool {
+    latest.app_name == app_name
+        && latest.is_idle == is_idle
+        && latest.is_audio_playing == is_audio_playing
+}
+
 pub fn send_status(app: &AppHandle, status_update: ActivityEntry) {
     app.emit_filter("status-update", status_update, |target| match target {
         EventTarget::WebviewWindow { label } => label == "main",
@@ -51,9 +66,12 @@ pub async fn run_collector(app: AppHandle) {
         let latest = db.lock().unwrap().get_latest_entry();
         let entry = match latest {
             Ok(Some(mut entry))
-                if entry.app_name == window_infos.app_name
-                    && entry.is_idle == is_idle
-                    && entry.is_audio_playing == is_audio_playing =>
+                if should_extend_session(
+                    &entry,
+                    &window_infos.app_name,
+                    is_idle,
+                    is_audio_playing,
+                ) =>
             {
                 entry.end_time = Utc::now();
                 if let Err(e) = db.lock().unwrap().update_latest_entry(&entry) {
@@ -112,5 +130,84 @@ fn is_user_idle() -> Option<bool> {
             error!("Error getting idle time: {}", e);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_extend_session;
+    use crate::shared::structs::ActivityEntry;
+    use chrono::{TimeZone, Utc};
+    use std::path::PathBuf;
+
+    fn sample(app: &str, is_idle: bool, is_audio_playing: bool) -> ActivityEntry {
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+        ActivityEntry {
+            start_time: t,
+            end_time: t,
+            title: format!("{app} title"),
+            process_path: PathBuf::from(format!("C:\\{app}\\{app}.exe")),
+            app_name: app.to_string(),
+            is_idle,
+            is_audio_playing,
+        }
+    }
+
+    #[test]
+    fn same_app_and_state_extends_session() {
+        assert!(should_extend_session(
+            &sample("Code", false, false),
+            "Code",
+            false,
+            false
+        ));
+        assert!(should_extend_session(
+            &sample("Spotify", true, true),
+            "Spotify",
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn different_app_starts_new_session() {
+        assert!(!should_extend_session(
+            &sample("Code", false, false),
+            "Firefox",
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn idle_flip_starts_new_session() {
+        assert!(!should_extend_session(
+            &sample("Code", false, false),
+            "Code",
+            true,
+            false
+        ));
+        assert!(!should_extend_session(
+            &sample("Code", true, false),
+            "Code",
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn audio_flip_starts_new_session() {
+        assert!(!should_extend_session(
+            &sample("Spotify", false, true),
+            "Spotify",
+            false,
+            false
+        ));
+        assert!(!should_extend_session(
+            &sample("Spotify", false, false),
+            "Spotify",
+            false,
+            true
+        ));
     }
 }

@@ -649,4 +649,115 @@ mod tests {
             Some(second.to_path_buf())
         );
     }
+
+    #[test]
+    fn consecutive_same_state_samples_collapse_into_one_session_row() {
+        use crate::core::collector::should_extend_session;
+
+        let (_dir, db) = test_db();
+
+        // Simulate the collector loop over synthetic 5-second samples: the
+        // first sample inserts a session row, later samples with the same
+        // app/state extend it in place.
+        let start = ts("2026-01-01T10:00:00Z");
+        let mut latest = entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:00:00Z",
+            false,
+        );
+        db.insert_activity_entry(&latest).unwrap();
+
+        for i in 1..=11 {
+            let end = start + chrono::TimeDelta::seconds(5 * i);
+            let sample = entry("Code", "2026-01-01T10:00:00Z", &end.to_rfc3339(), false);
+            assert!(should_extend_session(&latest, "Code", false, false));
+            assert_eq!(db.update_latest_entry(&sample).unwrap(), 1);
+            latest = sample;
+        }
+
+        // Still exactly one row, spanning the 55 seconds covered by the
+        // 12 samples (insert at t=0 plus 11 updates at t=5..55).
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "same-state samples must collapse into one session");
+        let row = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(row.start_time, start);
+        assert_eq!(row.end_time, start + chrono::TimeDelta::seconds(55));
+
+        // A state change closes the session: the collector inserts a new row
+        // and the merged one stays intact.
+        assert!(!should_extend_session(&latest, "Firefox", true, false));
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T10:00:55Z",
+            "2026-01-01T10:00:55Z",
+            true,
+        ))
+        .unwrap();
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn year_scale_aggregation_stays_fast() {
+        let (_dir, db) = test_db();
+
+        // A year of 5-second samples across 50 apps: 150k rows, inserted in a
+        // single bulk statement (row-by-row inserts would measure the wrong
+        // thing — this test is about aggregation speed).
+        let insert_start = std::time::Instant::now();
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords
+                    (start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing)
+                SELECT
+                    TIMESTAMP '2025-01-01 00:00:00' + INTERVAL '1 second' * (i * 210),
+                    TIMESTAMP '2025-01-01 00:00:00' + INTERVAL '1 second' * (i * 210) + INTERVAL '5 seconds',
+                    'Sample ' || i,
+                    'C:/apps/app' || (i % 50)::VARCHAR || '.exe',
+                    'App' || (i % 50)::VARCHAR,
+                    (i % 4 = 0),
+                    (i % 4 = 2)
+                FROM generate_series(1, 150000) AS t(i)",
+                params![],
+            )
+            .expect("bulk insert");
+        let insert_elapsed = insert_start.elapsed();
+
+        // Whole-year aggregation grouped by app.
+        let agg_start = std::time::Instant::now();
+        let entries = db.get_grouped_entry("app_name", 0, i64::MAX).unwrap();
+        let agg_elapsed = agg_start.elapsed();
+
+        // Correctness: rows with i % 4 == 0 are idle without audio, so they are
+        // excluded (37,500 of 150,000); the other 112,500 rows each span
+        // exactly 5,000 ms.
+        let total_ms: i64 = entries.iter().map(|e| e.total_ms).sum();
+        assert_eq!(total_ms, 112_500 * 5_000);
+        assert_eq!(entries.len(), 50, "every app must appear in the result");
+        for window in entries.windows(2) {
+            assert!(
+                window[0].total_ms >= window[1].total_ms,
+                "result must be sorted by total_ms DESC"
+            );
+        }
+
+        // Time budget: a full-year scan of 150k rows should be far below a
+        // second on any dev machine; 5s is a generous ceiling that still
+        // catches accidental O(n²) regressions.
+        assert!(
+            agg_elapsed < std::time::Duration::from_secs(5),
+            "year-scale aggregation took {agg_elapsed:?}"
+        );
+        assert!(
+            insert_elapsed < std::time::Duration::from_secs(60),
+            "bulk insert of 150k rows took {insert_elapsed:?}"
+        );
+    }
 }
