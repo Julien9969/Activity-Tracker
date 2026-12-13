@@ -11,6 +11,7 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
     "opener:default",
+    "dialog:allow-save",
     "autostart:allow-enable",
     "autostart:allow-disable",
     "autostart:allow-is-enabled"

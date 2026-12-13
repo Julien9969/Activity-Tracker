@@ -6,8 +6,8 @@ mod tracing_init;
 
 use crate::commands::autostart::{get_autostart_status, set_autostart};
 use crate::commands::{
-    delete_all_entries, delete_entries_between, delete_entries_for_app, get_grouped_data,
-    get_icons, get_settings, set_settings,
+    delete_all_entries, delete_entries_between, delete_entries_for_app, export_activity_csv,
+    export_activity_json, get_grouped_data, get_icons, get_settings, set_settings,
 };
 use crate::core::collector::run_collector;
 use crate::core::pause::PauseState;
@@ -40,6 +40,9 @@ pub fn run() {
             Some(vec!["--autostart"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        // Roadmap item 14: the native save dialog that chooses the export
+        // file path. Only `dialog:allow-save` is granted (capabilities).
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // A second launch was attempted: focus the running instance
             // instead, so exactly one process ever runs a collector and
@@ -59,7 +62,9 @@ pub fn run() {
             set_settings,
             delete_all_entries,
             delete_entries_between,
-            delete_entries_for_app
+            delete_entries_for_app,
+            export_activity_csv,
+            export_activity_json
         ])
         .setup(|app| {
             let db_path = paths::database_path(Some(app.handle()));
