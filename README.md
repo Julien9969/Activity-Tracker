@@ -47,6 +47,16 @@ Behaviour that cannot be automated (real window tracking, audio-session detectio
 - **Export to CSV and JSON** — export the current dataset through the native save dialog; exported content matches the database rows for a fixed dataset (test).
 - **Backup, restore and JSON import** — backup copies the database file to a location you choose; restore replaces the live database after probing the backup (a missing or corrupt backup is refused, never silently creating an empty one); importing a JSON export recreates rows one-to-one (all tested with temp paths).
 
+## Features (M3 — Organization)
+
+- **Categories with sensible defaults** — entries carry a colour-coded category; a sensible default set is seeded on first run and categories are manageable from the settings page.
+- **Automatic categorization rules** — rules match on app name, process path and window-title pattern (case-insensitive substrings, all non-blank patterns must match); the lowest priority wins deterministically, and a backfill applies the rules to past rows too.
+- **Productivity level per category** — productive, neutral or distracting, the foundation for focus analysis.
+- **Projects and tags** — many-to-many links with full-set replace semantics (temp-DB tested).
+- **Manual time entries and editing** — add missing time or fix a recorded session; edits are validated (range, existing id, no start-time collision with the collector's row key) and the collector never touches manual rows.
+- **Away-time label prompt** — when an observed idle segment ends, a non-blocking banner offers to label the away time; runs containing audio-playing time are never offered (that time is already counted), and prompts queue so no segment is silently dropped.
+- **Website-domain parser** — a pure, unit-tested parser extracts website domains from browser window titles and recognises browser app names; collector wiring is deferred (parser only, per the roadmap).
+
 ## Development
 
 ```bash
