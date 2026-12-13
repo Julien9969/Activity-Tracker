@@ -133,12 +133,13 @@ pub(crate) struct Sample {
     pub is_audio_playing: bool,
 }
 
-/// Read the current environment (active window, idle state, audio). Returns
-/// `None` — after logging the reason — when idle state or window info is
-/// unavailable, so the loop simply skips this tick; an audio-session query
+/// Read the current environment (active window, idle state, audio) using the
+/// configured idle threshold (roadmap item 7 — no literal lives here).
+/// Returns `None` — after logging the reason — when idle state or window info
+/// is unavailable, so the loop simply skips this tick; an audio-session query
 /// failure degrades to "no audio playing" instead of skipping the tick.
-fn sample_environment() -> Option<Sample> {
-    let is_idle = is_user_idle()?;
+fn sample_environment(idle_threshold_secs: u64) -> Option<Sample> {
+    let is_idle = is_user_idle(idle_threshold_secs)?;
     let window_infos = get_active_window_infos()?;
     let audio_playing_apps = get_audio_playing_apps();
 
@@ -270,7 +271,22 @@ pub async fn run_collector(app: AppHandle) {
     loop {
         ticker.tick().await;
 
-        let Some(sample) = sample_environment() else {
+        // Read the configured idle threshold before sampling, so the
+        // classifier uses the persisted value and never a literal (roadmap
+        // item 7). A settings failure degrades like any other DB failure:
+        // skip the tick, keep the loop alive.
+        let idle_threshold_secs = {
+            let store = db.lock().unwrap_or_else(|e| e.into_inner());
+            match store.settings() {
+                Ok(settings) => settings.idle_timeout_seconds,
+                Err(e) => {
+                    error!("Error reading settings: {}", e);
+                    continue;
+                }
+            }
+        };
+
+        let Some(sample) = sample_environment(idle_threshold_secs) else {
             continue;
         };
 
@@ -305,11 +321,24 @@ fn get_active_window_infos() -> Option<ActiveWindow> {
     }
 }
 
-fn is_user_idle() -> Option<bool> {
+/// Pure idle classification (roadmap item 7): the user is idle once the
+/// system has seen no input for at least the configured threshold — the
+/// boundary is inclusive. Pure and unit-tested, with no system timer behind
+/// it.
+fn classify_idle(idle_secs: u64, threshold_secs: u64) -> bool {
+    idle_secs >= threshold_secs
+}
+
+fn is_user_idle(threshold_secs: u64) -> Option<bool> {
     match get_idle_time() {
         Ok(idle_time) => {
-            trace!("Idle time: {} ms", idle_time.as_millis());
-            Some(idle_time.as_secs() > 10) // TODO make this threshold configurable
+            let idle_secs = idle_time.as_secs();
+            trace!(
+                "Idle time: {} ms (idle threshold: {} s)",
+                idle_time.as_millis(),
+                threshold_secs
+            );
+            Some(classify_idle(idle_secs, threshold_secs))
         }
         Err(e) => {
             error!("Error getting idle time: {}", e);
@@ -321,7 +350,7 @@ fn is_user_idle() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_tick, is_time_continuous, next_session_end, next_session_start,
+        classify_idle, collect_tick, is_time_continuous, next_session_end, next_session_start,
         should_extend_session, ActivityStore, Sample, SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
@@ -341,6 +370,35 @@ mod tests {
             is_idle,
             is_audio_playing,
         }
+    }
+
+    #[test]
+    fn idle_classification_uses_the_configured_threshold() {
+        // Default threshold is 300 s (5 minutes) — the only default the
+        // collector falls back to; the collector itself never carries a
+        // literal (roadmap item 7).
+        let default = Settings::default().idle_timeout_seconds;
+        assert_eq!(default, 300);
+
+        // Just below the default threshold: still active.
+        assert!(!classify_idle(299, default));
+        // Exactly at the threshold: idle (boundary is inclusive).
+        assert!(classify_idle(300, default));
+        assert!(classify_idle(301, default));
+        assert!(classify_idle(3600, default));
+        assert!(!classify_idle(0, default));
+    }
+
+    #[test]
+    fn idle_classification_follows_a_custom_threshold() {
+        // 1 minute
+        assert!(!classify_idle(59, 60));
+        assert!(classify_idle(60, 60));
+
+        // 15 minutes
+        assert!(!classify_idle(899, 900));
+        assert!(classify_idle(900, 900));
+        assert!(classify_idle(5400, 900));
     }
 
     #[test]

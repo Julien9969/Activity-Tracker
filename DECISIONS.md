@@ -193,6 +193,41 @@ without asking, with the reason.
   `set_settings` arguments the page sent, then prime `set_settings` to return
   the persisted document so the UI reflects what a real backend would store.
 
+## Idle threshold (roadmap item 7)
+
+- **Idle classification is a pure function of (idle seconds, threshold)** —
+  `classify_idle(idle_secs, threshold_secs) -> bool`, unit-tested with no
+  system timer behind it; `is_user_idle(threshold_secs)` only wraps
+  `get_idle_time()` and delegates. The old hardcoded `> 10` seconds (and its
+  TODO) are gone: `run_collector` reads `settings.idle_timeout_seconds` from
+  the store each tick and passes it through `sample_environment`, so the
+  configured value — default 300 s — is never shadowed by a literal.
+- **The boundary is inclusive** (`idle_secs >= threshold_secs`): with the
+  default 300 s the user is idle once no input has been seen for *at least*
+  5 minutes, matching "stop tracking after a period of no input". Unit tests
+  cover 299/300/301 at the default and 59/60, 899/900 at custom thresholds,
+  plus `Settings::default().idle_timeout_seconds == 300`.
+- **System API sampling stays outside the seam** — `get_idle_time()` remains
+  in `is_user_idle` (the same split as window tracking: the pure decision is
+  testable, the untestable OS call is a thin wrapper).
+- **A settings failure skips the tick, like any other DB failure** — the
+  threshold read in `run_collector` degrades to a logged `continue`; the loop
+  never dies on a settings error. The threshold is re-read per tick (like the
+  tracking gate in `collect_tick`), so a slider change applies live within
+  one tick.
+- **Accepted review trade-offs** (from the fresh-context review of this item,
+  no code change):
+  - Settings are read **twice per tick** — once in `run_collector` for the
+    threshold, once in `collect_tick` for the tracking gate. Consolidating
+    would change the established, tested `ActivityStore` seam; the duplicate
+    read is harmless (the two reads can at most observe different documents
+    mid-toggle, which merely delays the new value by one tick).
+  - The settings → threshold → `classify_idle` **wiring is pinned by review
+    and the MANUAL_CHECKS live-change step, not by a unit test** — a hardcoded
+    literal in `run_collector` would keep the suite green. Making the wrapper
+    testable would require injecting the OS idle getter, a design change
+    beyond this item; the pure classification itself is fully unit-tested.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
