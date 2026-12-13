@@ -15,6 +15,11 @@ export type Settings = {
    */
   excludedTitlePatterns: string[];
   /**
+   * Whether new session rows store the window title — roadmap item 11.
+   * Off, only the app name is recorded; the title column stays empty.
+   */
+  recordWindowTitles: boolean;
+  /**
    * When on, audio playback or a fullscreen window makes an otherwise-idle
    * tick count as active (videos, calls) — roadmap item 8.
    */
@@ -27,6 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   idleTimeoutSeconds: 300,
   excludedApps: [],
   excludedTitlePatterns: [],
+  recordWindowTitles: true,
   fullscreenAndAudioCountAsActive: false,
 };
 

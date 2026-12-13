@@ -11,6 +11,7 @@ const PERSISTED = {
   idleTimeoutSeconds: 600,
   excludedApps: ["Spotify.exe"],
   excludedTitlePatterns: [],
+  recordWindowTitles: true,
   fullscreenAndAudioCountAsActive: false,
 };
 
@@ -85,6 +86,7 @@ test("toggling active window tracking writes the change through set_settings", a
     idleTimeoutSeconds: 600,
     excludedApps: ["Spotify.exe"],
     excludedTitlePatterns: [],
+    recordWindowTitles: true,
     fullscreenAndAudioCountAsActive: false,
   });
 
@@ -128,11 +130,72 @@ test("toggling audio and fullscreen as active writes the change through set_sett
     idleTimeoutSeconds: 600,
     excludedApps: ["Spotify.exe"],
     excludedTitlePatterns: [],
+    recordWindowTitles: true,
     fullscreenAndAudioCountAsActive: true,
   });
 
   // The persisted response keeps the UI in the on position.
   await expect(toggle).toHaveAttribute("aria-checked", "true");
+});
+
+test("turning off window-title recording writes the change through set_settings", async ({
+  page,
+}) => {
+  await openSettings(page);
+  const toggle = page.getByRole("switch", { name: "Record Window Titles" });
+  await expect(toggle).toBeVisible();
+  // The toggle starts on: titles are recorded by default.
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+
+  // The mocked backend persists the toggle and returns the updated document,
+  // like the real `set_settings` does.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, recordWindowTitles: false },
+  });
+
+  await toggle.click();
+
+  // The toggle must produce a set_settings call with the flag off.
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some((s) => s.recordWindowTitles === false);
+    })
+    .toBe(true);
+
+  // The rest of the document travels unchanged alongside the toggle.
+  const saves = await settingsSaves(page);
+  expect(saves.at(-1)).toEqual({
+    activeWindowTracking: true,
+    idleTimeoutSeconds: 600,
+    excludedApps: ["Spotify.exe"],
+    excludedTitlePatterns: [],
+    recordWindowTitles: false,
+    fullscreenAndAudioCountAsActive: false,
+  });
+
+  // The persisted response keeps the UI in the off position.
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+});
+
+test("a persisted off document renders the window-title switch off", async ({ page }) => {
+  // The backend already has titles off. The switch must render the persisted
+  // value — not the placeholder default — and the page must not write the
+  // placeholder `true` back over the user's off state just by loading.
+  await mockTauriIPC(page, {
+    get_settings: { ...PERSISTED, recordWindowTitles: false },
+    get_autostart_status: false,
+  });
+  await page.goto("/settings");
+
+  const toggle = page.getByRole("switch", { name: "Record Window Titles" });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+
+  // Give the auto-save effect a chance to fire: nothing may be saved while
+  // the UI merely mirrors the loaded document.
+  await page.waitForTimeout(500);
+  const saves = (await ipcCalls(page)).filter((c) => c.cmd === "set_settings");
+  expect(saves).toHaveLength(0);
 });
 
 test("removing an excluded app persists the reduced list", async ({ page }) => {

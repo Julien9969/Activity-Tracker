@@ -274,10 +274,20 @@ pub(crate) fn collect_tick(
             // `start_time` (which `update_latest_entry` keys on) even when
             // the clock steps backwards.
             let start_time = next_session_start(now, previous.map(|entry| entry.end_time));
+            // Roadmap item 11: with `record_window_titles` off only the app
+            // name is recorded — the new row's title stays empty. Existing
+            // rows are never rewritten (the extend path does not touch the
+            // title), so the setting only affects sessions started after it
+            // was turned off.
+            let title = if settings.record_window_titles {
+                sample.title.clone()
+            } else {
+                String::new()
+            };
             let entry = ActivityEntry {
                 start_time,
                 end_time: start_time,
-                title: sample.title.clone(),
+                title,
                 process_path: sample.process_path.clone(),
                 app_name: sample.app_name.clone(),
                 is_idle,
@@ -1104,6 +1114,32 @@ mod tests {
         assert_eq!(store.inserts.get(), 0);
     }
 
+    /// Roadmap item 11: with recording window titles off, a new session
+    /// row keeps its app name but no title; with it on (the default) the
+    /// title is stored as before.
+    #[test]
+    fn record_window_titles_off_blanks_the_new_row_title() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // Off: the inserted row has an empty title but the app is recorded.
+        let store = FakeStore {
+            settings: Settings {
+                record_window_titles: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let entry = collect_tick(&store, &sample_env("Code"), || now).unwrap();
+        assert_eq!(entry.title, "");
+        assert_eq!(entry.app_name, "Code");
+        assert_eq!(store.inserts.get(), 1);
+
+        // On (default): the title is stored as before.
+        let store = FakeStore::default();
+        let entry = collect_tick(&store, &sample_env("Code"), || now).unwrap();
+        assert_eq!(entry.title, "Code title");
+    }
+
     /// The exclusion gate against a real (migrated) database: excluded
     /// apps and title patterns are never inserted — not even as an
     /// extension of an open session — while non-excluded samples record
@@ -1134,6 +1170,45 @@ mod tests {
         // A non-excluded sample records right afterwards.
         assert!(collect_tick(&db, &sample_env("Code"), || t + TimeDelta::seconds(10)).is_some());
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Code");
+    }
+
+    /// Roadmap item 11 against a real (migrated) database: with the option
+    /// off, the stored rows' title column is empty (even while the open
+    /// session is extended), and turning it back on records titles again.
+    #[test]
+    fn real_database_leaves_the_title_column_empty_when_disabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("titles.duckdb")).unwrap();
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+        db.set_settings(&Settings {
+            record_window_titles: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Off: a row is inserted with the app name and an empty title.
+        collect_tick(&db, &sample_env("Code"), || t).unwrap();
+        let row = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(row.title, "");
+        assert_eq!(row.app_name, "Code");
+
+        // Off within the gap tolerance: the same row is extended, and the
+        // title stays empty (extending never touches the stored title).
+        collect_tick(&db, &sample_env("Code"), || t + TimeDelta::seconds(5)).unwrap();
+        let row = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(row.title, "");
+        // The start time pins the extend: a re-insert would also leave the
+        // title empty, but would start a fresh row at t + 5 s.
+        assert_eq!(row.start_time, t, "extending must not start a new row");
+        assert_eq!(row.end_time, t + TimeDelta::seconds(5));
+
+        // Back on: the next session records titles again (the list is
+        // re-read every tick, so it takes effect live).
+        db.set_settings(&Settings::default()).unwrap();
+        collect_tick(&db, &sample_env("Firefox"), || t + TimeDelta::seconds(10)).unwrap();
+        let row = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(row.app_name, "Firefox");
+        assert_eq!(row.title, "Firefox title");
     }
 
     #[test]

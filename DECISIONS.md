@@ -359,6 +359,42 @@ without asking, with the reason.
   logging; it predates this item and was not changed here. The exclusion
   log line itself is static text and leaks nothing.
 
+## Window-title recording (roadmap item 11)
+
+- **Field name and default** — `record_window_titles`, `true` by default:
+  the option records the app name *without* the window title when turned
+  off, so the positive-sense flag keeps the existing behaviour untouched and
+  makes "off" the privacy opt-in. `Settings` is `#[serde(default)]`, so old
+  documents fall back to `true` with no migration (same pattern as items 6,
+  8 and 10).
+- **Blanking happens at insert, once** — `collect_tick` builds the new
+  session's `ActivityEntry` with an empty `title` when the flag is off. The
+  extend path never touches the stored title, so a session started before
+  the toggle keeps its title; only sessions *started after* it loses the
+  title. Rewriting historical rows would be a destructive migration with no
+  acceptance criterion behind it, so it is not done. The emitted entry
+  carries the same (blank) title as the persisted row — what the UI sees is
+  what is stored. While a session that predates the toggle is extended, the
+  `info!` update log and the `status-update` emit echo the *stored* row —
+  title included — until that session ends, consistent with "historical
+  rows are never rewritten"; the raw window dump stays at `trace` level
+  (see the exclusions notes).
+- **Tests** — a FakeStore test pins the decision (off → empty title, app
+  name kept; on → title stored), and the acceptance test against a real
+  (migrated) database asserts the stored `title` column is literally empty
+  — including while the open session is extended (pinned by `start_time`,
+  so a re-insert regression cannot pass) — and that turning the flag back
+  on records titles again (settings are re-read every tick, so it takes
+  effect live). A `structs.rs` unit test deserializes a document missing
+  every newer field and pins the `serde(default)` fallback, making the
+  no-migration guarantee explicit per field.
+- **Frontend** — a "Record Window Titles" switch in the tracking card,
+  wired through the existing auto-save chain. E2E coverage: flipping the
+  toggle asserts the exact saved document and the persisted off state; a
+  second test loads a document that is *already off* and asserts the switch
+  renders off and writes nothing — the mapping gap that a placeholder-valued
+  default would otherwise hide.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

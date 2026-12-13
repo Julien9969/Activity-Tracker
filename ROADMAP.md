@@ -30,7 +30,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: pause stops recording (test: collector respects the paused flag); snooze duration logic is unit-tested; tray interaction is in `MANUAL_CHECKS.md`.
 - [x] 10. Excluded apps and window-title patterns, never recorded
   - Accept: entries matching an exclusion are never inserted (test with a temp DB); pattern matching is unit-tested; exclusions are manageable from the settings page (E2E).
-- [ ] 11. Option to record app names without window titles
+- [x] 11. Option to record app names without window titles
   - Accept: with the option off, no window title is stored (test: title column empty); toggle is wired to settings.
 - [ ] 12. Delete data by date range, app or everything, with in-app confirmation
   - Accept: delete commands remove exactly the matching rows in a temp DB (tests for each mode); the UI requires an explicit confirmation (E2E).
