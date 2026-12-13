@@ -64,6 +64,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 6,
         apply: migrate_v6,
     },
+    Migration {
+        version: 7,
+        apply: migrate_v7,
+    },
 ];
 
 /// Sensible default categories seeded once on a fresh (or upgraded)
@@ -305,6 +309,34 @@ fn migrate_v6(conn: &Connection) -> Result<()> {
         conn.execute(create, params![])?;
     }
     conn.execute("INSERT INTO schema_meta(version) VALUES (6)", params![])?;
+    Ok(())
+}
+
+/// v7 adds the `manual` flag (roadmap item 20): activity rows created by
+/// hand are marked so the collector never treats them as the open session
+/// to extend. `DEFAULT FALSE` fills every existing row (all of them are
+/// collector-recorded); the `IS NULL` backfill is a safety net for rows
+/// that somehow ended up without the flag. Idempotent and crash-retry
+/// safe like v6: the column check guards the ALTER, the backfill only
+/// fills NULLs, and the bookkeeping row lands last.
+fn migrate_v7(conn: &Connection) -> Result<()> {
+    let column_exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns
+         WHERE table_name = 'activityRecords' AND column_name = 'manual'",
+        params![],
+        |row| row.get(0),
+    )?;
+    if !column_exists {
+        conn.execute(
+            "ALTER TABLE activityRecords ADD COLUMN manual BOOLEAN DEFAULT FALSE",
+            params![],
+        )?;
+    }
+    conn.execute(
+        "UPDATE activityRecords SET manual = FALSE WHERE manual IS NULL",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (7)", params![])?;
     Ok(())
 }
 
@@ -1516,13 +1548,16 @@ impl Database {
         Self::read_schema_version(&self.conn)
     }
 
-    /// Inserts one activity row, categorized immediately (roadmap item 17):
-    /// the stored rules are matched against the entry's app name, process
-    /// path and title with [`crate::core::categorize::select_category`],
-    /// and the winning rule's category is stored (NULL when nothing
-    /// matches). This is the single insert chokepoint, so the collector and
-    /// the JSON import categorize identically.
-    pub fn insert_activity_entry(&self, entry: &ActivityEntry) -> Result<()> {
+    /// The single write chokepoint for every activity row: assigns the next
+    /// free id, categorizes the entry immediately (roadmap item 17 — the
+    /// stored rules are matched against the entry's app name, process path
+    /// and title with [`crate::core::categorize::select_category`], and the
+    /// winning rule's category is stored, NULL when nothing matches), and
+    /// INSERTs with the explicit column list. The collector, the JSON
+    /// import and manual entry creation (roadmap item 20) all go through
+    /// here, so every path categorizes identically and differs only in the
+    /// `manual` flag it sets. Returns the new row's id.
+    fn write_entry(&self, entry: &ActivityEntry, manual: bool) -> Result<i64> {
         let process_path = entry.process_path.to_str().unwrap_or_default();
         let rules = self.list_categorization_rules()?;
         let category_id =
@@ -1545,8 +1580,8 @@ impl Database {
         )?;
         self.conn.execute(
             "INSERT INTO activityRecords
-            (id, start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing, category_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (id, start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing, category_id, manual)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 next_id,
                 entry.start_time,
@@ -1557,15 +1592,69 @@ impl Database {
                 entry.is_idle,
                 entry.is_audio_playing,
                 category_id,
+                manual,
             ],
         )?;
+        Ok(next_id)
+    }
+
+    /// Inserts one collector-recorded activity row. Roadmap item 17: the
+    /// row is categorized immediately, and this is the collector's insert
+    /// path, so the collector and the JSON import categorize identically.
+    pub fn insert_activity_entry(&self, entry: &ActivityEntry) -> Result<()> {
+        self.write_entry(entry, false)?;
         Ok(())
     }
 
+    /// Creates a manual entry (roadmap item 20) — time the user typed in
+    /// rather than time the collector observed. Returns the new row's id.
+    /// The row is flagged `manual`, so the collector's latest-entry read
+    /// and extend never treat it as the open session, and it is
+    /// categorized exactly like a recorded row. `process_path` stays
+    /// empty (a manual entry has no observed process) and the sensor
+    /// flags are false — they describe what was recorded, not typed.
+    /// An inverted range is a friendly error **before any write**;
+    /// `start_time == end_time` stays legal (the collector itself
+    /// inserts zero-length sessions).
+    pub fn insert_manual_entry(
+        &self,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        title: &str,
+        app_name: &str,
+    ) -> std::result::Result<i64, Box<dyn std::error::Error>> {
+        if end_time < start_time {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Manual entry end time must not be before its start time",
+            )
+            .into());
+        }
+        let entry = ActivityEntry {
+            start_time,
+            end_time,
+            title: title.to_string(),
+            process_path: PathBuf::new(),
+            app_name: app_name.to_string(),
+            is_idle: false,
+            is_audio_playing: false,
+        };
+        let id = self.write_entry(&entry, true)?;
+        info!("Inserted manual entry {id} for {app_name:?}");
+        Ok(id)
+    }
+
+    /// The newest **collector-recorded** entry: manual rows (roadmap
+    /// item 20) are skipped, so the collector never extends time the user
+    /// typed in, and a manual row that ends in the future can never pin
+    /// `next_session_start` and push recorded rows into the future.
+    /// `IS NOT TRUE` keeps a NULL flag (impossible after the v7 backfill,
+    /// but cheap to defend) on the collector side.
     pub fn get_latest_entry(&self) -> Result<Option<ActivityEntry>> {
         let latest_entry = self.conn.query_row(
             "SELECT start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing
-            FROM activityRecords ORDER BY start_time DESC LIMIT 1",
+            FROM activityRecords WHERE manual IS NOT TRUE
+            ORDER BY start_time DESC LIMIT 1",
             [],
             |row| {
                 Ok(ActivityEntry {
@@ -1618,13 +1707,20 @@ impl Database {
         Ok(entries)
     }
 
-    /// Extends the newest entry's `end_time` (and keeps its idle/audio flags in
-    /// sync). Returns the number of updated rows.
+    /// Extends the newest **collector-recorded** entry's `end_time` (and
+    /// keeps its idle/audio flags in sync). Returns the number of updated
+    /// rows. Manual rows are skipped in both the subquery and the outer
+    /// filter (roadmap item 20): the subquery picks the newest recorded
+    /// session, and the filter makes a manual row that ties or exceeds
+    /// that start time impossible to extend. With no recorded rows the
+    /// subquery returns NULL, which matches nothing — 0 rows, safe.
     pub fn update_latest_entry(&self, entry: &ActivityEntry) -> Result<usize> {
         let rows = self.conn.execute(
             "UPDATE activityRecords SET
             end_time = ?, is_idle = ?, is_audio_playing = ?
-            WHERE start_time = (SELECT MAX(start_time) FROM activityRecords)",
+            WHERE manual IS NOT TRUE
+              AND start_time = (SELECT MAX(start_time) FROM activityRecords
+                                WHERE manual IS NOT TRUE)",
             params![entry.end_time, entry.is_idle, entry.is_audio_playing],
         )?;
 
@@ -1633,6 +1729,58 @@ impl Database {
         } else {
             debug!("Updated latest entry successfully");
         }
+        Ok(rows)
+    }
+
+    /// Edits one recorded or manual entry (roadmap item 20): start, end,
+    /// title and app name. The `manual` flag, category, project/tag links
+    /// and the sensor flags are untouched — editing corrects what the
+    /// user saw, it never re-classifies the row's origin. Returns the
+    /// number of updated rows (1 for an existing id). A missing id fails
+    /// with `QueryReturnedNoRows`, which the command layer maps to
+    /// "Entry {id} does not exist"; an inverted range is a friendly error
+    /// **before any write**. `start_time == end_time` stays legal. A
+    /// start time already held by another live row is rejected too —
+    /// `start_time` is what the collector keys on without a tie-break.
+    pub fn update_entry(
+        &self,
+        id: i64,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        title: &str,
+        app_name: &str,
+    ) -> std::result::Result<usize, Box<dyn std::error::Error>> {
+        self.require_entry(id)?;
+        if end_time < start_time {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Entry end time must not be before its start time",
+            )
+            .into());
+        }
+        // Tie guard: `start_time` identifies the row to the collector's
+        // latest-entry read and extend (`MAX(start_time)` subquery, no
+        // tie-break), so no other live row may hold the same value — a
+        // tie would make the extend match two rows and clobber one.
+        let tied: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM activityRecords WHERE start_time = ?1 AND id != ?2",
+            params![start_time, id],
+            |row| row.get(0),
+        )?;
+        if tied > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Another entry already starts at that time; choose a different start time",
+            )
+            .into());
+        }
+        let rows = self.conn.execute(
+            "UPDATE activityRecords
+             SET start_time = ?, end_time = ?, title = ?, app_name = ?
+             WHERE id = ?5",
+            params![start_time, end_time, title, app_name, id],
+        )?;
+        info!("Updated activity entry {id}: {rows} row(s)");
         Ok(rows)
     }
 
@@ -2038,6 +2186,315 @@ mod tests {
 
         let latest = db.get_latest_entry().unwrap().unwrap();
         assert_eq!(latest.end_time, updated.end_time);
+    }
+
+    /// Roadmap item 20, storage acceptance: manual rows are flagged, the
+    /// collector-facing read (`get_latest_entry`) skips them, and the
+    /// collector-facing write (`update_latest_entry`) never touches one —
+    /// not even when the manual row is the newest row in the table. The
+    /// flag survives a re-open.
+    #[test]
+    fn manual_entries_are_flagged_and_skipped_by_the_collector_reads() {
+        let (dir, db) = test_db();
+
+        // A collector row, then a manual row that starts much later.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        let manual_id = db
+            .insert_manual_entry(
+                ts("2026-01-01T14:00:00Z"),
+                ts("2026-01-01T14:30:00Z"),
+                "Wrote the changelog",
+                "Code",
+            )
+            .unwrap();
+        let collector_id = db.all_entry_ids().unwrap()[0];
+
+        // The flags straight from SQL: the recorded row is not manual,
+        // the hand-made one is.
+        let manual_flag: bool = db
+            .conn
+            .query_row(
+                "SELECT manual FROM activityRecords WHERE id = ?1",
+                params![manual_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let collector_flag: bool = db
+            .conn
+            .query_row(
+                "SELECT manual FROM activityRecords WHERE id = ?1",
+                params![collector_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(manual_flag, "the manual row must be flagged");
+        assert!(!collector_flag, "a collector row must never be flagged");
+
+        // The read skips the manual row even though it starts last.
+        let latest = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(latest.app_name, "Code");
+        assert_eq!(latest.start_time, ts("2026-01-01T10:00:00Z"));
+
+        // The write never extends the manual row — not even when it is
+        // the newest row overall (unguarded, MAX(start_time) would pick
+        // the manual row and drag its end time to 15:00).
+        let updated = entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T15:00:00Z",
+            false,
+        );
+        let rows = db.update_latest_entry(&updated).unwrap();
+        assert_eq!(rows, 1, "the collector row must be the one extended");
+        let manual_end: String = db
+            .conn
+            .query_row(
+                "SELECT end_time FROM activityRecords WHERE id = ?1",
+                params![manual_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            manual_end, "2026-01-01 14:30:00",
+            "the manual row's end time must not move"
+        );
+
+        // The outer guard's unique edge: a manual row whose start_time
+        // exactly ties the newest recorded row. Unguarded,
+        // `start_time = MAX(start_time)` would match both rows and
+        // clobber the manual one; the guarded subquery still picks the
+        // recorded row, and the outer filter keeps the tie out.
+        let tied_id = db
+            .insert_manual_entry(
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T10:20:00Z"),
+                "Tied to the recorded row",
+                "Code",
+            )
+            .unwrap();
+        let tied_update = entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T16:00:00Z",
+            false,
+        );
+        let rows = db.update_latest_entry(&tied_update).unwrap();
+        assert_eq!(rows, 1, "only the recorded row may match the tied start");
+        let tied_end: String = db
+            .conn
+            .query_row(
+                "SELECT end_time FROM activityRecords WHERE id = ?1",
+                params![tied_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tied_end, "2026-01-01 10:20:00",
+            "the tied manual row must not move"
+        );
+
+        // With only a manual row left, the extend matches nothing (the
+        // guarded subquery returns NULL) instead of rewriting typed time.
+        db.delete_all_entries().unwrap();
+        db.insert_manual_entry(
+            ts("2026-01-01T14:00:00Z"),
+            ts("2026-01-01T14:30:00Z"),
+            "Only manual",
+            "Notes",
+        )
+        .unwrap();
+        let rows = db.update_latest_entry(&updated).unwrap();
+        assert_eq!(rows, 0, "a manual-only table must never be extended");
+        assert!(db.get_latest_entry().unwrap().is_none());
+
+        // The flag survives a re-open.
+        drop(db);
+        let db = Database::open(&dir.path().join("test.duckdb")).unwrap();
+        assert!(db.get_latest_entry().unwrap().is_none());
+        let manual_flag: bool = db
+            .conn
+            .query_row(
+                "SELECT manual FROM activityRecords WHERE app_name = 'Notes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(manual_flag, "the manual flag must survive a re-open");
+    }
+
+    /// Roadmap item 20, editing acceptance: an edit persists across a
+    /// re-open, and the row's links and manual flag survive it. A
+    /// zero-length range stays legal (the collector inserts those too).
+    #[test]
+    fn update_entry_persists_edits_and_keeps_links_and_flag() {
+        let (dir, db) = test_db();
+        let project = db.create_project("Changelog").unwrap();
+        let tag = db.create_tag("docs").unwrap();
+        let id = db
+            .insert_manual_entry(
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T10:20:00Z"),
+                "old title",
+                "Code",
+            )
+            .unwrap();
+        db.set_entry_projects(id, &[project.id]).unwrap();
+        db.set_entry_tags(id, &[tag.id]).unwrap();
+
+        let rows = db
+            .update_entry(
+                id,
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T11:00:00Z"),
+                "new title",
+                "Code",
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Zero-length stays legal.
+        let rows = db
+            .update_entry(
+                id,
+                ts("2026-01-02T09:00:00Z"),
+                ts("2026-01-02T09:00:00Z"),
+                "zero length",
+                "Code",
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // The edit survives a re-open, and the links and flag survived
+        // the edit untouched.
+        drop(db);
+        let db = Database::open(&dir.path().join("test.duckdb")).unwrap();
+        let all = db.all_entries().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].start_time, ts("2026-01-02T09:00:00Z"));
+        assert_eq!(all[0].end_time, ts("2026-01-02T09:00:00Z"));
+        assert_eq!(all[0].title, "zero length");
+        assert_eq!(db.list_entry_projects(id).unwrap(), vec![project]);
+        assert_eq!(db.list_entry_tags(id).unwrap(), vec![tag]);
+        let manual_flag: bool = db
+            .conn
+            .query_row(
+                "SELECT manual FROM activityRecords WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(manual_flag, "editing must not clear the manual flag");
+        let category: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT category_id FROM activityRecords WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(category, None, "no rule exists, so no category was set");
+    }
+
+    /// Roadmap item 20, validation: an inverted range is rejected with a
+    /// friendly error **before any write** — on both the insert and the
+    /// update path — a start time already held by another live row is
+    /// rejected too, and editing requires an existing id (a missing one
+    /// fails loudly, never as a silent no-op).
+    #[test]
+    fn entry_edits_validate_the_range_and_require_an_existing_id() {
+        let (_dir, db) = test_db();
+
+        // Inverted range on the manual insert: friendly error, nothing
+        // written — and the connection stays usable, which the insert
+        // right after it proves.
+        let inverted = db
+            .insert_manual_entry(
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T09:00:00Z"),
+                "inverted",
+                "Code",
+            )
+            .unwrap_err();
+        assert!(
+            inverted.to_string().contains("must not be before"),
+            "unexpected error: {inverted}"
+        );
+
+        let id = db
+            .insert_manual_entry(
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T10:20:00Z"),
+                "valid",
+                "Code",
+            )
+            .unwrap();
+
+        // Inverted range on the update: same discipline, and the row is
+        // untouched.
+        let inverted = db
+            .update_entry(
+                id,
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T09:00:00Z"),
+                "inverted",
+                "Code",
+            )
+            .unwrap_err();
+        assert!(
+            inverted.to_string().contains("must not be before"),
+            "unexpected error: {inverted}"
+        );
+        assert_eq!(db.all_entries().unwrap()[0].title, "valid");
+
+        // Tie guard: a start time already held by another live row is
+        // rejected before any write — the collector keys on start_time
+        // with no tie-break, so a tie would let an extend clobber two
+        // rows.
+        db.insert_manual_entry(
+            ts("2026-01-02T09:00:00Z"),
+            ts("2026-01-02T09:30:00Z"),
+            "other",
+            "Code",
+        )
+        .unwrap();
+        let tie = db
+            .update_entry(
+                id,
+                ts("2026-01-02T09:00:00Z"),
+                ts("2026-01-02T09:05:00Z"),
+                "tie",
+                "Code",
+            )
+            .unwrap_err();
+        assert!(
+            tie.to_string().contains("already starts"),
+            "unexpected error: {tie}"
+        );
+        assert_eq!(db.all_entries().unwrap().len(), 2, "nothing was written");
+
+        // Missing id: the error the command layer maps to
+        // "Entry {id} does not exist" — not silently no-op.
+        let is_no_rows = |e: Box<dyn std::error::Error>| {
+            e.downcast_ref::<duckdb::Error>()
+                .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
+        };
+        assert!(is_no_rows(
+            db.update_entry(
+                9999,
+                ts("2026-01-01T10:00:00Z"),
+                ts("2026-01-01T10:00:00Z"),
+                "ghost",
+                "Code",
+            )
+            .unwrap_err()
+        ));
+        assert_eq!(db.all_entries().unwrap().len(), 2, "nothing was written");
     }
 
     /// Roadmap item 14 acceptance: for a fixed dataset in a temp DB, the
@@ -2928,7 +3385,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
     }
 
     #[test]
@@ -2972,10 +3429,11 @@ mod tests {
         // the bookkeeping, v2 adds the settings table, v3 adds the categories
         // table (with the default categories seeded), v4 adds the
         // categorization rules and the `category_id` link column, v5 adds
-        // the categories' productivity level, and v6 adds the entry ids,
-        // projects, tags and their link tables.
+        // the categories' productivity level, v6 adds the entry ids,
+        // projects, tags and their link tables, and v7 adds the `manual`
+        // flag for hand-made entries.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -3018,10 +3476,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 6, nothing is duplicated.
+        // Re-opening is stable: version stays 7, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -3044,14 +3502,15 @@ mod tests {
         assert_eq!(legacy_category, None);
 
         // The version guard must also not re-run the migrations: exactly one
-        // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6).
+        // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6
+        // + v7).
         // (MAX() would hide duplicates, so count explicitly; the PRIMARY KEY
         // on schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 6, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 7, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -3072,10 +3531,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
 
         // The retried migration created everything that was missing, and v2,
-        // v3, v4, v5 and v6 then applied on top of it.
+        // v3, v4, v5, v6 and v7 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -3092,19 +3551,19 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 6);
+        assert_eq!(meta_rows, 7);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2–v6 schemas exist, but schema_meta still says
+        // the full v2–v7 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
-        // the v4–v6 column checks skip the existing columns, the INSERTs land
+        // the v4–v7 column checks skip the existing columns, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 6 and nothing would retry, so every
+        // MAX(version) would still be 7 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -3133,7 +3592,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -3156,7 +3615,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 6);
+        assert_eq!(meta_rows, 7);
     }
 
     #[test]
@@ -3287,8 +3746,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            6,
-            "v2, v3, v4, v5 and v6 must apply on top of v1"
+            7,
+            "v2 through v7 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -3296,13 +3755,13 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly the five bookkeeping rows, no
-        // duplicates.
+        // v1 did not re-run: exactly seven bookkeeping rows (v1
+        // through v7), no duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 6);
+        assert_eq!(meta_rows, 7);
 
         // The v3 defaults were seeded by the upgrade, and the v5 level
         // column reads back as the neutral default on every one of them.
@@ -3714,7 +4173,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
 
         // The pre-existing data survived, and the backfill levelled the
         // column: 'neutral' is stored in the row, not just assumed on read.
@@ -3765,8 +4224,9 @@ mod tests {
     }
 
     /// Roadmap item 17, migration acceptance: a v3-era database (activity
-    /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5 and v6
-    /// without any data loss, and the new features are usable right away.
+    /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5, v6
+    /// and v7 without any data loss, and the new features are usable right
+    /// away.
     #[test]
     fn v3_database_is_upgraded_with_rules_and_link_column() {
         let dir = TempDir::new().unwrap();
@@ -3829,7 +4289,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -3864,7 +4324,7 @@ mod tests {
 
     /// Roadmap item 19, migration acceptance: a v5-era database (entries
     /// with category_id, categorised categories, bookkeeping 1–5) is
-    /// upgraded to v6 without data loss, every legacy entry gets a unique
+    /// upgraded to v7 without data loss, every legacy entry gets a unique
     /// id, and projects and tags are usable right away.
     #[test]
     fn v5_database_is_upgraded_with_projects_and_tags() {
@@ -3900,7 +4360,7 @@ mod tests {
                     id INTEGER PRIMARY KEY,
                     name TEXT NOT NULL UNIQUE,
                     color TEXT NOT NULL,
-                    productivity_level TEXT NOT NULL
+                    productivity_level TEXT
                 )",
                 params![],
             )
@@ -3939,7 +4399,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
 
         // Both legacy rows survived with their data, and every one of them
         // got a unique id — no NULLs left behind.
@@ -3982,6 +4442,169 @@ mod tests {
             new_ids[2] > *ids.iter().max().unwrap(),
             "new ids must continue past the backfilled ones"
         );
+    }
+
+    /// Roadmap item 20, migration acceptance: a database frozen at v6 is
+    /// upgraded in place — every v6 table is preserved with its data, the
+    /// `manual` flag is added and defaults every pre-existing row to
+    /// FALSE, and the new features (manual rows, edits, links) work on
+    /// the upgraded database without a reopen. The fixture hand-builds
+    /// the complete v6-era schema: only v7 runs on a version-6 database,
+    /// so every table the later code touches must already exist.
+    #[test]
+    fn v6_database_is_upgraded_with_the_manual_flag() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v6.duckdb");
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN,
+                    category_id INTEGER,
+                    id INTEGER
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES
+                    ('2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                     'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false, NULL, 1),
+                    ('2026-01-02 10:00:00', '2026-01-02 10:05:00',
+                     'newer title', 'C:\\Program Files\\NewApp\\new.exe', 'NewApp', true, false, NULL, 2)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE icons_entries (process_path TEXT PRIMARY KEY, icon_path TEXT)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL,
+                    productivity_level TEXT
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categorization_rules (
+                    id INTEGER PRIMARY KEY,
+                    priority INTEGER NOT NULL,
+                    app_pattern TEXT NOT NULL,
+                    process_pattern TEXT NOT NULL,
+                    title_pattern TEXT NOT NULL,
+                    category_id INTEGER NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE projects (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE tags (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE
+                )",
+                params![],
+            )
+            .unwrap();
+            for create in [
+                "CREATE TABLE entry_projects (
+                    entry_id INTEGER NOT NULL, project_id INTEGER NOT NULL
+                )",
+                "CREATE TABLE entry_tags (
+                    entry_id INTEGER NOT NULL, tag_id INTEGER NOT NULL
+                )",
+                "CREATE TABLE category_projects (
+                    category_id INTEGER NOT NULL, project_id INTEGER NOT NULL
+                )",
+                "CREATE TABLE category_tags (
+                    category_id INTEGER NOT NULL, tag_id INTEGER NOT NULL
+                )",
+            ] {
+                conn.execute(create, params![]).unwrap();
+            }
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            for version in 1..=6 {
+                conn.execute(
+                    &format!("INSERT INTO schema_meta VALUES ({version})"),
+                    params![],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 7);
+
+        // Both legacy rows survived untouched, and none of them is
+        // flagged manual — they were all recorded by the collector.
+        let entries = db.all_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].app_name, "OldApp");
+        assert_eq!(entries[1].app_name, "NewApp");
+        let manual_rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM activityRecords WHERE manual IS TRUE",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual_rows, 0, "no pre-existing row may be flagged");
+
+        // The new features work on the upgraded database without a reopen.
+        let manual_id = db
+            .insert_manual_entry(
+                ts("2026-01-03T10:00:00Z"),
+                ts("2026-01-03T10:30:00Z"),
+                "typed in",
+                "Code",
+            )
+            .unwrap();
+        let tag = db.create_tag("manual").unwrap();
+        db.set_entry_tags(manual_id, &[tag.id]).unwrap();
+        assert_eq!(db.entries_for_tag(tag.id).unwrap().len(), 1);
+
+        // A recorded row is editable too, with its data preserved.
+        let rows = db
+            .update_entry(
+                2,
+                ts("2026-01-02T10:00:00Z"),
+                ts("2026-01-02T11:00:00Z"),
+                "corrected title",
+                "NewApp",
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// Roadmap item 19, CRUD acceptance: projects and tags are created
@@ -4601,7 +5224,7 @@ mod tests {
             .execute(
                 "INSERT INTO activityRecords VALUES (
                     '2026-01-01 10:00:00', '2026-01-01 10:05:00',
-                    'SALE 50%_OFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL, 1
+                    'SALE 50%_OFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL, 1, false
                 )",
                 params![],
             )
@@ -4612,7 +5235,7 @@ mod tests {
             .execute(
                 "INSERT INTO activityRecords VALUES (
                     '2026-01-01 11:00:00', '2026-01-01 11:05:00',
-                    'SALE 50XOFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL, 2
+                    'SALE 50XOFF! ''QUOTED'' TODAY', 'C:\\x\\a.exe', 'App', false, false, NULL, 2, false
                 )",
                 params![],
             )

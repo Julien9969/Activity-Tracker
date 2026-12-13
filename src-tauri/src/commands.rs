@@ -1,5 +1,6 @@
 pub mod autostart;
 
+use chrono::{DateTime, Utc};
 use tauri::State;
 use tracing::info;
 
@@ -112,6 +113,59 @@ pub async fn delete_entries_for_app(
     let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     db.delete_entries_for_app(&app_name)
         .map_err(|e| format!("Error deleting entries for app: {e}"))
+}
+
+/// Converts epoch milliseconds to a UTC timestamp, rejecting values
+/// outside chrono's supported range with a friendly error instead of a
+/// panic or a silently wrong time.
+fn millis_to_utc(ms: i64, name: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::from_timestamp_millis(ms)
+        .ok_or_else(|| format!("{name} is outside the supported timestamp range"))
+}
+
+/// Roadmap item 20: creates a manual entry — time the user typed in
+/// rather than time the collector observed. Times are epoch milliseconds
+/// (the same convention as the delete commands); the backend never does
+/// timezone or calendar derivation. Returns the new row's id. The row is
+/// flagged manual, so the collector never treats it as the open session
+/// to extend, and it is categorized exactly like a recorded row.
+#[tauri::command]
+pub async fn create_manual_entry(
+    db: State<'_, DbState>,
+    start_time_ms: i64,
+    end_time_ms: i64,
+    title: String,
+    app_name: String,
+) -> Result<i64, String> {
+    let start = millis_to_utc(start_time_ms, "start_time_ms")?;
+    let end = millis_to_utc(end_time_ms, "end_time_ms")?;
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .insert_manual_entry(start, end, &title, &app_name)
+        .map_err(|e| format!("Error creating manual entry: {e}"))
+}
+
+/// Roadmap item 20: edits one entry's times, title and app name. The
+/// manual flag, the category and the project/tag links are deliberately
+/// NOT touched here — an edit corrects what was recorded or typed, not
+/// how the row is classified or linked. Times are epoch milliseconds.
+/// Returns the number of updated rows; a missing id fails loudly with
+/// "Entry {id} does not exist", never as a silent no-op.
+#[tauri::command]
+pub async fn update_entry(
+    db: State<'_, DbState>,
+    id: i64,
+    start_time_ms: i64,
+    end_time_ms: i64,
+    title: String,
+    app_name: String,
+) -> Result<usize, String> {
+    let start = millis_to_utc(start_time_ms, "start_time_ms")?;
+    let end = millis_to_utc(end_time_ms, "end_time_ms")?;
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .update_entry(id, start, end, &title, &app_name)
+        .map_err(|e| entity_error("Entry", id, "updating", e))
 }
 
 /// Roadmap item 14: exports every recorded row as CSV to `path` (the file

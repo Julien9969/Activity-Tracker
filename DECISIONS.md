@@ -936,6 +936,69 @@ without asking, with the reason.
   test links a project and a tag, deletes the category, and raw-counts
   both link tables to zero while the entities survive.
 
+## Manual entries and editing (roadmap item 20)
+
+- **The `manual` flag lives in SQL only** — migration v7 adds
+  `manual BOOLEAN DEFAULT FALSE` to `activityRecords` (guarded by an
+  `information_schema` column check, plus an `UPDATE ... WHERE manual IS
+  NULL` safety net; `DEFAULT FALSE` fills every pre-existing row, since
+  all of them were collector-recorded). `ActivityEntry` stays frozen at
+  its 7 public fields — the flag is not part of the struct the collector
+  and the import path share, so row identity remains `all_entry_ids()`
+  and no frozen-shape code changes.
+- **The collector is protected with zero collector.rs changes** — both
+  collector-facing reads are guarded in SQL: `get_latest_entry` skips
+  manual rows (`WHERE manual IS NOT TRUE`), so a future manual row can
+  never pin `next_session_start` and push recorded rows into the future;
+  `update_latest_entry` guards the `MAX(start_time)` subquery *and* the
+  outer `WHERE`, so a manual row newest by start is never the one
+  extended. A NULL subquery result matches nothing → 0 rows updated.
+  `IS NOT TRUE` treats a NULL flag as a collector row (impossible after
+  the v7 backfill, but cheap defence).
+- **`update_entry` edits exactly four fields** — start, end, title and
+  app name. The manual flag, `category_id` and the project/tag links are
+  deliberately untouched: an edit corrects what was recorded or typed,
+  not how the row is classified or linked. Validation runs *before* any
+  write (an inverted range is a friendly `InvalidInput` error on both the
+  insert and the update path), a missing id fails loudly with
+  `QueryReturnedNoRows` → `"Entry {id} does not exist"` via the shared
+  `entity_error`, and a zero-length range stays legal (the collector
+  inserts those too).
+- **`update_entry` carries a tie guard** — `start_time` is what the
+  collector keys on without a tie-break (the `MAX(start_time)` extend
+  matches on equality), so the edit path runs a COUNT pre-check
+  (`WHERE start_time = ? AND id != ?`) and rejects a start time already
+  held by another live row with a friendly `InvalidInput` error
+  *before any write* — otherwise an edit could make the extend match
+  two rows and silently clobber one. The check is deliberately unscoped
+  (not `manual IS NOT TRUE`): simpler and stricter, and identical start
+  times confuse the UI anyway. The pre-existing JSON-import path
+  (`insert_entries`) does not check ties — a pre-existing hazard, out of
+  scope for item 20.
+- **`insert_manual_entry` records no observed process** — `process_path`
+  stays empty and the sensor flags false; they describe what was
+  recorded, not typed. The row is categorized exactly like a recorded
+  row (it goes through the same `write_entry` path).
+- **Commands take epoch milliseconds** (`start_time_ms`/`end_time_ms`)
+  converted by a small `millis_to_utc` helper — the same convention as
+  the delete commands; the backend never does timezone or calendar
+  derivation. No new dependency: `chrono` was already a crate dependency.
+- **Tests** — a hand-built complete v6-era database (only v7 runs on a
+  version-6 file, so every table the later code touches must already
+  exist) upgrades to v7 with `manual` defaulting to FALSE on every row
+  and the new features working without a reopen; the flag-skipping test
+  proves the read skips a later manual row, the write never moves one —
+  not even when it is newest by start, or when its start ties the
+  recorded row's exactly — and the flag survives a re-open;
+  the editing test proves an edit persists, stays legal at zero length,
+  and keeps links and flag; the validation test proves inverted ranges
+  are rejected before any write on both paths, a start time held by
+  another row is rejected (tie guard), and a missing id fails
+  loudly; and a collector test against a real database proves both tick
+  branches (insert anchoring and extend) leave manual rows untouched —
+  including the far-future manual row that an unguarded
+  `next_session_start` would anchor the recorded start to.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
