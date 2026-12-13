@@ -57,6 +57,29 @@ recorded here) when the corresponding roadmap items are built.
 - **Collector mutex scoping** — `get_latest_entry()` is bound to a local before
   the `match`, because temporaries in a match scrutinee live until the end of the
   match and would deadlock the non-reentrant `std::sync::Mutex`.
+- **Session gap tolerance of 15 s** (roadmap item 3, no phantom time) — the
+  collector samples every 5 s; a sample whose gap to the previous session's end
+  exceeds 15 s (sleep, hibernate, shutdown, crash, long lock, or ~3 dropped
+  ticks) starts a new session instead of extending, so time across the gap is
+  never counted. The tolerance is deliberately tight: splitting sessions at a
+  gap is cheap because aggregations sum durations regardless of boundaries,
+  while phantom time is not.
+- **New sessions start strictly after the previous end** (roadmap item 3) —
+  `update_latest_entry` matches by `MAX(start_time)` and the schema has no
+  uniqueness on `start_time`, so two rows sharing a `start_time` would let one
+  update overwrite several rows and make `get_latest_entry` arbitrary. The pure
+  `next_session_start` therefore normally returns `now`, but when the clock
+  steps backwards (NTP correction) and `now` is at or before the previous end,
+  it returns `previous_end + 1 ms`. Collector-written rows are thus strictly
+  ordered, never overlap, and can never tie. `next_session_end` is the mirror
+  clamp for extensions (`now.max(recorded_end)`), so `end_time` never regresses
+  below `start_time`. Trade-off, accepted: during a large backwards step, real
+  activity between the true step time and the previous end goes unrecorded
+  (an under-count, never phantom time), and starts shift by at most 1 ms.
+  All three decision functions (`is_time_continuous`, `next_session_start`,
+  `next_session_end`) are pure and unit-tested; real sleep/lock/shutdown
+  verification stays manual (see `MANUAL_CHECKS.md`) and is never claimed
+  otherwise.
 
 ## Frontend testing
 
