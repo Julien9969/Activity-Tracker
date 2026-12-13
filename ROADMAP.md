@@ -26,7 +26,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
 
 ## M2. Control and privacy
 
-- [ ] 9. Pause and resume from the tray, plus snooze for a chosen duration
+- [x] 9. Pause and resume from the tray, plus snooze for a chosen duration
   - Accept: pause stops recording (test: collector respects the paused flag); snooze duration logic is unit-tested; tray interaction is in `MANUAL_CHECKS.md`.
 - [ ] 10. Excluded apps and window-title patterns, never recorded
   - Accept: entries matching an exclusion are never inserted (test with a temp DB); pattern matching is unit-tested; exclusions are manageable from the settings page (E2E).

@@ -281,6 +281,46 @@ without asking, with the reason.
   so real fullscreen detection is a manual check, not a unit test. The
   settings → flag → decision wiring mirrors item 7's accepted trade-off.
 
+## Pause and snooze (roadmap item 9)
+
+- **Pause state is in memory only** — `PauseState` (an `AtomicBool` for the
+  manual pause plus an `AtomicI64` snooze deadline in epoch milliseconds) is
+  managed as Tauri state and is never persisted. A restart always resumes
+  recording. Rationale: a persisted pause that silently outlives a reboot
+  would contradict "pause is an explicit, temporary act", and persisting it
+  would need schema changes with no acceptance criterion asking for them.
+- **Clock injected into `is_paused(now_ms)`** — the same seam pattern as
+  items 7 and 8: the decision is a pure function of a supplied timestamp, so
+  the six tests exercise expiry boundaries with a fake clock and never sleep.
+  The real clock (`Utc::now().timestamp_millis()`) is read at the two call
+  sites only (collector tick, tray handler).
+- **Semantics, each pinned by a test**: snooze expiry is exclusive (paused at
+  `expiry - 1 ms`, running at exactly `expiry`); a manual pause outlasts an
+  expiring snooze; `resume()` clears both the manual flag and any active
+  snooze; a second `snooze()` replaces the first deadline rather than
+  extending it.
+- **Collector skips ticks entirely while paused** — no sampling, no DB writes,
+  no status emit; only a transition-edge `info!` log each time the state
+  changes. Pause gaps reuse the already-tested session-gap logic
+  (`SESSION_GAP_TOLERANCE`, 15 s): pauses shorter than the tolerance merge
+  into one session, longer ones split at the gap. **Accepted trade-off**: a
+  short pause (under ~15 s) is indistinguishable from a normal gap in the
+  timeline; no extra machinery is warranted for it.
+- **Tray menu wiring** — "Pause recording"/"Resume recording" are enabled
+  opposite to each other and re-synced after every menu event and every tray
+  click via cloned `MenuItem` handles. Tauri's `gen_wrappers!` macro-generated
+  menu types implement `Clone` (over `Arc`) with `unsafe impl Send/Sync`, so
+  capturing them in the event closures is sound (verified in the vendored
+  `tauri-2.10.2` sources). Snooze presets carry their length in the item id
+  (`snooze_15`/`snooze_30`/`snooze_60`/`snooze_120`), parsed as `u64` with a
+  `> 0` guard.
+- **"Collector respects the paused flag" is satisfied by the PauseState unit
+  suite plus wiring pinned by review and MANUAL_CHECKS** — `run_collector`
+  itself is untestable in-process (it owns the interval and the app handle),
+  the same accepted trade-off as items 7 and 8.
+- **No frontend command yet** — pause/snooze are tray-only for this item; a
+  UI toggle can reuse the same `PauseState` later without a schema change.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager};
 
 use super::audio::get_audio_playing_apps;
 use super::fullscreen::is_active_window_fullscreen;
+use super::pause::PauseState;
 
 /// Whether a freshly sampled state continues the latest session: the same app
 /// in the same idle/audio state. When any of the three changes the collector
@@ -285,10 +286,31 @@ pub(crate) fn collect_tick(
 
 pub async fn run_collector(app: AppHandle) {
     let db = app.state::<DbState>();
+    // Roadmap item 9: the same pause state the tray menu toggles.
+    let pause = app.state::<PauseState>();
     let mut ticker = interval(Duration::from_secs(5));
+    let mut was_paused = false;
 
     loop {
         ticker.tick().await;
+
+        // A manual pause or an active snooze stops recording entirely —
+        // no sampling, no DB writes, no status emit. The pause is shared
+        // with the tray; the gap it leaves behind is handled by the
+        // existing (tested) session-gap logic, so paused time never
+        // counts as activity. Transition edges are logged once each.
+        let is_paused = pause.is_paused(Utc::now().timestamp_millis());
+        if is_paused != was_paused {
+            was_paused = is_paused;
+            if is_paused {
+                info!("Recording paused; collector ticks are skipped");
+            } else {
+                info!("Recording resumed");
+            }
+        }
+        if is_paused {
+            continue;
+        }
 
         // Read the configured idle threshold before sampling, so the
         // classifier uses the persisted value and never a literal (roadmap

@@ -77,10 +77,33 @@ phantom time; a crash/kill does not corrupt the database (it reopens cleanly).
 
 ### Tray icon
 1. Start the app; verify the tray icon appears.
-2. Left-click the tray icon; use the menu (Show/Quit, plus Pause/Snooze once
-   item 9 ships).
+2. Left-click the tray icon; use the menu (Show/Pause/Resume/Snooze/Quit).
 → Expected: click shows the window; Quit exits the process; close button hides
 to tray instead of quitting.
+
+### Pause, resume and snooze from the tray
+1. Left-click the tray icon → **Pause recording**. Then wait a few minutes and
+   check the dashboard: no new activity rows should appear, and the current
+   session should stay open at the moment of the pause.
+2. Confirm the menu states are truthful: after pausing, "Pause recording" is
+   greyed out and "Resume recording" is enabled.
+3. Click **Resume recording**: new rows appear again shortly. The gap around the
+   pause is either merged (pauses under ~15 s) or split into two sessions
+   (longer pauses) — both are correct; a split is expected for a pause of a
+   minute or more.
+4. Pick **Snooze → 15 minutes** (or any preset). Recording stops immediately;
+   the menu shows "Pause recording" greyed out and "Resume recording" enabled
+   (the enabled states follow `is_paused`, which is true while snoozing).
+   Recording resumes on its own when the snooze expires — check after the
+   duration passes.
+5. While a snooze is active, click **Resume recording**: the snooze is
+   cancelled and recording resumes at once.
+6. Pause, then quit the app and start it again: recording must resume after the
+   restart — pause state is in memory only, never persisted.
+→ Expected: pause stops all recording within one tick (~5 s) — a sample
+already in flight when you click may still write one row extension; snooze
+expires on its own at exactly its duration; resume clears manual pause and any
+active snooze; restart resets the state.
 
 ### Autostart
 1. Enable "Launch at startup" in settings, then **reboot or sign out/in**.
