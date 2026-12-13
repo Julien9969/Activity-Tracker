@@ -42,6 +42,24 @@ pub struct Category {
     pub color: String,
 }
 
+/// One automatic-categorization rule (roadmap item 17). The three pattern
+/// fields are case-insensitive substring matches against the entry's app
+/// name, process path and window title; a blank pattern does not constrain
+/// that field. A rule matches when every non-blank pattern matches, and
+/// the **lowest** `priority` number wins (ties broken by lower `id`), so
+/// `priority` behaves like a rank: 1 is checked first. Rules are ordered
+/// by `(priority, id)` everywhere they are read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategorizationRule {
+    pub id: i64,
+    pub priority: i32,
+    pub app_pattern: String,
+    pub process_pattern: String,
+    pub title_pattern: String,
+    pub category_id: i64,
+}
+
 /// Application settings, persisted as a single JSON document in the
 /// `app_settings` table (roadmap item 6). `#[serde(default)]` on the struct
 /// means a document saved by an older version that lacks a field falls back

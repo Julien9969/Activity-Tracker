@@ -6,10 +6,11 @@ mod tracing_init;
 
 use crate::commands::autostart::{get_autostart_status, set_autostart};
 use crate::commands::{
-    backup_database, create_category, delete_all_entries, delete_category, delete_entries_between,
+    backfill_categorization, backup_database, create_categorization_rule, create_category,
+    delete_all_entries, delete_categorization_rule, delete_category, delete_entries_between,
     delete_entries_for_app, export_activity_csv, export_activity_json, get_categories,
-    get_grouped_data, get_icons, get_settings, import_activity_json, restore_database,
-    set_settings, update_category,
+    get_categorization_rules, get_grouped_data, get_icons, get_settings, import_activity_json,
+    restore_database, set_settings, update_categorization_rule, update_category,
 };
 use crate::core::collector::run_collector;
 use crate::core::pause::PauseState;
@@ -73,7 +74,12 @@ pub fn run() {
             get_categories,
             create_category,
             update_category,
-            delete_category
+            delete_category,
+            get_categorization_rules,
+            create_categorization_rule,
+            update_categorization_rule,
+            delete_categorization_rule,
+            backfill_categorization
         ])
         .setup(|app| {
             let db_path = paths::database_path(Some(app.handle()));
