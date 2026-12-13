@@ -1053,6 +1053,33 @@ without asking, with the reason.
 - **Visual appearance is a manual check** — the banner's look across themes
   is in `MANUAL_CHECKS.md` (item 21), never claimed automatically.
 
+## Website tracking parser (roadmap item 22)
+
+- **Parser only, per the acceptance criteria** — item 22 asks for "a
+  unit-tested parser extracts domains from browser window titles" and puts
+  browser extensions out of scope. `src-tauri/src/core/browser.rs` is a
+  pure module (no window enumeration, no database, no Tauri commands);
+  collector wiring is deferred, so the module declaration carries a scoped
+  `#[allow(dead_code)]` with the reason inline until a caller exists.
+- **Two composable functions** — `is_browser_app` matches whole tokens of
+  the app name (split on non-alphanumerics, case-insensitive), so
+  "Microsoft Edge" matches via "edge" while "Ledger" does not match via the
+  substring "edge". `extract_website_domain` scans a title for the first
+  domain-shaped token — a run of ASCII alphanumerics, dots and hyphens with
+  at least two labels, each label well-formed, and a TLD of at least two
+  ASCII letters — lowercased, with a single leading `www.` stripped. The
+  TLD rule rejects IP addresses ("192.168.1.1") and version numbers
+  ("2.5.1"). Future wiring composes the two: gate on the browser, then
+  parse the title.
+- **Heuristic, with the limitation documented** — browsers do not put the
+  URL in the title by default; the parser targets titles that mention their
+  site ("example.com — Example Domain"). A title mentioning "file.txt"
+  matches, as it would for any title parser — a unit test pins that as the
+  known false positive rather than hiding it. Non-ASCII titles are rejected
+  rather than guessed at (ASCII only), and the first domain-shaped token
+  wins when a title mentions several.
+- **No new dependencies** — pure string logic on the standard library.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

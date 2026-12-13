@@ -55,7 +55,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: manually created entries are flagged and never overwritten by the collector (test); editing an entry persists (test).
 - [x] 21. When returning from idle, offer to label the away time (never block the app)
   - Accept: the UI offers a label prompt on idle→active transition without blocking input (E2E with mocked events); skipping is always possible.
-- [ ] 22. Website tracking from browser window titles
+- [x] 22. Website tracking from browser window titles
   - Accept: a unit-tested parser extracts domains from browser window titles; only title parsing is implemented — a browser extension is out of scope unless it can be tested.
 
 ## M4. Views and reports
