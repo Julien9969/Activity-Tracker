@@ -103,10 +103,31 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
 /// Key under which the single settings JSON document is stored.
 const SETTINGS_KEY: &str = "app";
 
+/// Normalizes a path for same-file comparisons (roadmap item 15 review
+/// fix): `canonicalize` resolves symlinks and `.`/`..` components. A
+/// backup destination does not exist yet when it is checked, so
+/// canonicalizing it fails — canonicalize its parent directory instead
+/// and re-append the file name. If even that fails, the raw path is
+/// used, which keeps the comparison conservative (only identical
+/// spellings then match).
+fn resolve_for_comparison(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    if let (Ok(resolved_parent), Some(file)) = (std::fs::canonicalize(parent), path.file_name()) {
+        return resolved_parent.join(file);
+    }
+    path.to_path_buf()
+}
+
 /// Owns the DuckDB connection. All database access goes through this type so
 /// tests can open isolated temporary databases without touching globals.
 pub struct Database {
     conn: Connection,
+    /// The file this database was opened from — the source of truth for
+    /// backup/restore (roadmap item 15), which operate on the file itself.
+    path: PathBuf,
 }
 
 impl Database {
@@ -114,17 +135,11 @@ impl Database {
     /// schema up to date. Non-destructive: existing data is kept.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        let current = Self::read_schema_version(&conn)?;
-        for migration in MIGRATIONS {
-            if migration.version > current {
-                (migration.apply)(&conn)?;
-                info!(
-                    "Applied database migration to schema v{}",
-                    migration.version
-                );
-            }
-        }
-        let db = Self { conn };
+        Self::apply_migrations(&conn)?;
+        let db = Self {
+            conn,
+            path: path.to_path_buf(),
+        };
         let version = db.schema_version()?;
         if let Some(latest) = MIGRATIONS.last().map(|m| m.version) {
             if version > latest {
@@ -139,6 +154,248 @@ impl Database {
         }
         info!("Database ready at {} (schema v{})", path.display(), version);
         Ok(db)
+    }
+
+    /// Runs every migration whose version is above the database's recorded
+    /// one. Every statement is idempotent and the bookkeeping INSERT runs
+    /// last, so calling this twice on the same connection is safe — which
+    /// is what lets `restore_from` migrate a restored file again.
+    fn apply_migrations(conn: &Connection) -> Result<()> {
+        let current = Self::read_schema_version(conn)?;
+        for migration in MIGRATIONS {
+            if migration.version > current {
+                (migration.apply)(conn)?;
+                info!(
+                    "Applied database migration to schema v{}",
+                    migration.version
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Roadmap item 15: copies the live database file to `dest`.
+    ///
+    /// Refuses `dest == live path` first: copying the live database onto
+    /// itself would truncate the only copy that exists, and
+    /// `std::fs::copy` has no same-file guard. The comparison canonicalizes
+    /// both paths so differently spelled paths to the same file are caught.
+    ///
+    /// The copy is written to `<dest>.tmp` and then atomically renamed onto
+    /// `dest` (a rename replaces an existing target atomically on NTFS).
+    /// A failure — disk full, process kill mid-copy — therefore cannot
+    /// destroy a previous good backup at `dest`: the worst case is a
+    /// half-written temporary file, which is cleaned up best-effort.
+    ///
+    /// A `CHECKPOINT` runs first so the write-ahead log is flushed into the
+    /// main file — a plain copy of an un-checkpointed database could miss
+    /// the newest rows. (Dropping the parked connection below also performs
+    /// a clean-shutdown checkpoint; the explicit `CHECKPOINT` is kept so a
+    /// WAL flush failure fails early and loudly.) The copy is a complete,
+    /// standalone database that opens like any other (verified by tests on
+    /// temp paths).
+    ///
+    /// On Windows DuckDB holds the database file in a way that blocks
+    /// external reads (verified empirically), so the connection is parked
+    /// on an in-memory database for the duration of the copy and the live
+    /// file is reopened afterwards — whatever the copy's outcome. If the
+    /// reopen itself fails, the error is logged and the backup's error
+    /// (when there is one) takes precedence; until the app restarts,
+    /// writes would then go to the in-memory database and be lost — a
+    /// residual window documented in DECISIONS.md that no error handling
+    /// inside this method can fully close.
+    ///
+    /// The error type is boxed because this method mixes DuckDB errors
+    /// (`CHECKPOINT`, reopen) with file-system errors (`copy`, `rename`),
+    /// and `duckdb::Error` has no IO variant.
+    pub fn backup_to(
+        &mut self,
+        dest: &Path,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if resolve_for_comparison(dest) == resolve_for_comparison(&self.path) {
+            return Err(format!(
+                "Backup destination is the live database: {}",
+                dest.display()
+            )
+            .into());
+        }
+        self.conn.execute_batch("CHECKPOINT")?;
+        // Park: releases the OS handle on the live file.
+        self.conn = Connection::open_in_memory()?;
+        // Same directory as `dest` so the rename stays within one volume.
+        let tmp = dest.with_file_name(format!(
+            "{}.tmp",
+            dest.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "activity-backup".to_string())
+        ));
+        let outcome: std::result::Result<(), Box<dyn std::error::Error>> = (|| {
+            std::fs::copy(&self.path, &tmp)?;
+            std::fs::rename(&tmp, dest)?;
+            Ok(())
+        })();
+        if outcome.is_err() {
+            // Best effort: never leave a half-written temporary copy behind.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        // Reopen the live file whatever happened to the backup.
+        match Connection::open(&self.path) {
+            Ok(conn) => {
+                self.conn = conn;
+                match outcome {
+                    Ok(()) => {
+                        info!("Backed up database to {}", dest.display());
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(reopen_err) => {
+                // The live file itself is untouched by a backup, but the
+                // connection is parked: without a reopen, every write would
+                // go to the in-memory database until the app restarts.
+                error!(
+                    "Could not reopen the live database after a backup attempt ({reopen_err}); \
+                     writes will be lost on restart until the app is restarted"
+                );
+                match outcome {
+                    Err(e) => Err(e),
+                    Ok(()) => Err(reopen_err.into()),
+                }
+            }
+        }
+    }
+
+    /// Roadmap item 15: replaces the live database file with the contents of
+    /// `src` (a backup made by [`Self::backup_to`]) and reopens it, so the
+    /// live database afterwards holds exactly the backup's rows.
+    ///
+    /// Order matters on Windows, where an open file cannot be overwritten
+    /// (and DuckDB's open handle blocks both reading and replacing it):
+    /// 0. the backup must exist as a file — without this check, DuckDB
+    ///    would silently *create* an empty database at a missing path and
+    ///    the restore would wipe the live DB with it;
+    /// 1. the backup is opened as a probe and checked for the
+    ///    `activityRecords` table: a valid DuckDB file that is *not* a
+    ///    backup of this app (another tool's database, a freshly created
+    ///    file) is rejected here, before the live database is touched. The
+    ///    probe is deliberately **not** migrated — migrating it would write
+    ///    to a file the user considers a pristine backup;
+    /// 2. the live connection is parked on an in-memory database, which
+    ///    releases the OS handle on the live file;
+    /// 3. the backup is copied to `<live>.tmp` and atomically renamed onto
+    ///    the live path — a kill or I/O failure mid-copy cannot leave a
+    ///    truncated live database behind (the worst case is a half-written
+    ///    `.tmp`, cleaned up best-effort); the live file is then reopened
+    ///    and migrated (idempotent, so a no-op for an up-to-date backup).
+    ///
+    /// If step 3 fails partway, a best-effort reopen of the live file
+    /// still runs, so the app is never left parked on an in-memory database
+    /// (writes there would be lost on restart); the original error is
+    /// reported either way. A backup from a newer build (schema above the
+    /// one this build supports) is restored with the same warning
+    /// `Database::open` emits.
+    ///
+    /// The error type is boxed because this method mixes DuckDB errors with
+    /// file-system errors, and `duckdb::Error` has no IO variant.
+    pub fn restore_from(
+        &mut self,
+        src: &Path,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // DuckDB creates a missing file on open; refusing that here is what
+        // keeps a bad path from wiping the live database.
+        if !src.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Backup file not found: {}", src.display()),
+            )
+            .into());
+        }
+        {
+            // Probe: must be a readable DuckDB database that actually holds
+            // this app's table. Anything else — corrupt file, foreign
+            // database, empty new file — fails before the live one is
+            // touched, and the probe file is left untouched (no migration).
+            let probe = Connection::open(src)?;
+            let has_records: bool = probe.query_row(
+                "SELECT COUNT(*) > 0 FROM information_schema.tables \
+                 WHERE table_name = 'activityRecords'",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_records {
+                return Err(format!(
+                    "{} is not a database backup (no activityRecords table)",
+                    src.display()
+                )
+                .into());
+            }
+        }
+        // Park: releases the OS handle on the live file.
+        self.conn = Connection::open_in_memory()?;
+        let tmp = self.path.with_file_name(format!(
+            "{}.tmp",
+            self.path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "database".to_string())
+        ));
+        // One closure so `?` can box both IO and DuckDB errors (an
+        // `and_then` chain would lock the error type to the first one).
+        let result: std::result::Result<Connection, Box<dyn std::error::Error>> = (|| {
+            std::fs::copy(src, &tmp)?;
+            std::fs::rename(&tmp, &self.path)?;
+            let conn = Connection::open(&self.path)?;
+            Self::apply_migrations(&conn)?;
+            Ok(conn)
+        })();
+        match result {
+            Ok(conn) => {
+                // Mirror `Database::open`'s guard: a restored file from a
+                // newer build must not run silently on an unsupported
+                // schema. Read best-effort — a failure here must not undo
+                // an otherwise successful restore.
+                if let Some(latest) = MIGRATIONS.last().map(|m| m.version) {
+                    if let Ok(version) = Self::read_schema_version(&conn) {
+                        if version > latest {
+                            warn!(
+                                "Restored database is schema v{}, newer than this build supports (v{}); \
+                                 unknown features may misbehave",
+                                version, latest
+                            );
+                        }
+                    }
+                }
+                self.conn = conn;
+                info!("Restored database from {}", src.display());
+                Ok(())
+            }
+            Err(e) => {
+                // Best effort: never leave a half-written temporary file
+                // behind, and reopen the live file so later writes are not
+                // silently lost to a parked in-memory database. If this
+                // also fails, the original error is what the caller sees.
+                let _ = std::fs::remove_file(&tmp);
+                if let Ok(conn) = Connection::open(&self.path) {
+                    self.conn = conn;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Inserts many rows in one go (JSON import, roadmap item 15). Returns
+    /// the number of inserted rows. A failure partway through leaves the
+    /// rows inserted so far in the database — import is not transactional,
+    /// which is documented in DECISIONS.md.
+    pub fn insert_entries(&self, entries: &[ActivityEntry]) -> Result<usize> {
+        let mut count = 0;
+        for entry in entries {
+            self.insert_activity_entry(entry)?;
+            count += 1;
+        }
+        info!("Inserted {count} activity rows");
+        Ok(count)
     }
 
     /// Schema version recorded in the database: 0 for a legacy database that
@@ -694,6 +951,270 @@ mod tests {
                 serde_json::json!(row.is_audio_playing)
             );
         }
+    }
+
+    /// Roadmap item 15: backup produces a copy that reopens with data
+    /// intact — including a change written after the last insert, which
+    /// requires the WAL to be flushed into the main file before the copy
+    /// (the explicit `CHECKPOINT`, plus the clean-shutdown checkpoint that
+    /// dropping the parked connection performs).
+    #[test]
+    fn backup_produces_a_copy_that_reopens_with_data_intact() {
+        let dir = TempDir::new().unwrap();
+        let live = dir.path().join("live.duckdb");
+        let backup = dir.path().join("backup.duckdb");
+
+        {
+            let mut db = Database::open(&live).unwrap();
+            db.insert_entries(&[
+                entry(
+                    "Span",
+                    "2026-01-05T10:00:00Z",
+                    "2026-01-05T10:30:00Z",
+                    false,
+                ),
+                entry("Zoom", "2026-01-05T09:00:00Z", "2026-01-05T09:45:00Z", true),
+            ])
+            .unwrap();
+            // Extend the newest entry after the inserts: a backup that only
+            // copied a stale main file would silently lose this change.
+            db.update_latest_entry(&entry(
+                "Span",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T11:00:00Z",
+                false,
+            ))
+            .unwrap();
+            db.backup_to(&backup).unwrap();
+        }
+
+        let reopened = Database::open(&backup).unwrap();
+        let rows = reopened.all_entries().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].app_name, "Zoom");
+        assert_eq!(rows[1].app_name, "Span");
+        assert_eq!(rows[1].end_time, ts("2026-01-05T11:00:00Z"));
+        assert_eq!(rows[1].title, "Span title");
+        assert!(rows[0].is_idle);
+    }
+
+    /// Roadmap item 15: restore replaces the live DB with the backup's
+    /// contents (temp paths only — the real database is never touched), a
+    /// failed restore leaves the live DB intact.
+    #[test]
+    fn restore_from_replaces_the_live_database() {
+        let dir = TempDir::new().unwrap();
+        let live = dir.path().join("live.duckdb");
+        let backup = dir.path().join("backup.duckdb");
+
+        // The "golden" state that a later restore must bring back.
+        let golden = entry(
+            "Golden",
+            "2026-02-01T08:00:00Z",
+            "2026-02-01T08:10:00Z",
+            false,
+        );
+        {
+            let mut db = Database::open(&live).unwrap();
+            db.insert_entries(&[golden]).unwrap();
+            db.backup_to(&backup).unwrap();
+        }
+
+        // The live DB drifts away from the backup (delete everything, add
+        // new rows), then restore replaces it with the backup's contents.
+        // `db` is scoped because DuckDB refuses a second open of the same
+        // file within one process — the fresh open below must happen after
+        // this connection is closed, exactly like the app (which holds a
+        // single `Database` in its managed state).
+        {
+            let mut db = Database::open(&live).unwrap();
+            db.insert_entries(&[entry(
+                "Drift",
+                "2026-02-02T08:00:00Z",
+                "2026-02-02T08:10:00Z",
+                false,
+            )])
+            .unwrap();
+            db.delete_all_entries().unwrap();
+            assert_eq!(db.all_entries().unwrap().len(), 0);
+
+            db.restore_from(&backup).unwrap();
+
+            let rows = db.all_entries().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].app_name, "Golden");
+            assert_eq!(rows[0].start_time, ts("2026-02-01T08:00:00Z"));
+            rows
+        };
+
+        // The replacement is visible to a fresh open of the same file too.
+        let reopened = Database::open(&live).unwrap();
+        assert_eq!(reopened.all_entries().unwrap().len(), 1);
+        drop(reopened);
+
+        // A failed restore (missing backup file) errors out and leaves the
+        // live database untouched — the connection was never parked.
+        let mut db = Database::open(&live).unwrap();
+        let missing = dir.path().join("missing.duckdb");
+        assert!(db.restore_from(&missing).is_err());
+        assert_eq!(
+            db.all_entries().unwrap().len(),
+            1,
+            "live DB must survive a failed restore"
+        );
+    }
+
+    /// Review fix (item 15): `backup_to` refuses to copy the live database
+    /// onto itself — `std::fs::copy` has no same-file guard, and the copy
+    /// would truncate the only copy that exists. The guard canonicalizes
+    /// both paths, so a differently spelled path to the same file is
+    /// caught too.
+    #[test]
+    fn backup_to_refuses_the_live_database_path() {
+        let dir = TempDir::new().unwrap();
+        let live = dir.path().join("live.duckdb");
+        let mut db = Database::open(&live).unwrap();
+        db.insert_entries(&[entry(
+            "Golden",
+            "2026-02-01T08:00:00Z",
+            "2026-02-01T08:10:00Z",
+            false,
+        )])
+        .unwrap();
+
+        // The exact same path…
+        assert!(db.backup_to(&live).is_err());
+        // …and the same file spelled differently (an extra `.` component),
+        // which the guard must normalize before comparing.
+        let spelled_differently = dir.path().join(".").join("live.duckdb");
+        assert!(db.backup_to(&spelled_differently).is_err());
+
+        assert_eq!(
+            db.all_entries().unwrap().len(),
+            1,
+            "live DB must survive a refused same-file backup"
+        );
+    }
+
+    /// Review fix (item 15): the probe must reject a valid DuckDB file that
+    /// is *not* a backup of this app — otherwise restoring from, say,
+    /// another tool's database would silently wipe the live DB with a
+    /// foreign file. The rejected file must also be left untouched: the
+    /// probe does not migrate it.
+    #[test]
+    fn restore_from_refuses_a_foreign_database_file() {
+        let dir = TempDir::new().unwrap();
+        let live = dir.path().join("live.duckdb");
+        let foreign = dir.path().join("foreign.duckdb");
+
+        {
+            let db = Database::open(&live).unwrap();
+            db.insert_entries(&[entry(
+                "Golden",
+                "2026-02-01T08:00:00Z",
+                "2026-02-01T08:10:00Z",
+                false,
+            )])
+            .unwrap();
+        }
+
+        // A valid DuckDB database without `activityRecords`.
+        {
+            let conn = Connection::open(&foreign).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (x INTEGER)")
+                .unwrap();
+        }
+
+        let mut db = Database::open(&live).unwrap();
+        // `ActivityEntry` has no Debug, so `unwrap_err` is unavailable.
+        let err = db.restore_from(&foreign).err().unwrap();
+        assert!(
+            err.to_string().contains("not a database backup"),
+            "the error must explain why the file was rejected: {err}"
+        );
+        // The live DB is untouched, and no temporary debris was left.
+        assert_eq!(
+            db.all_entries().unwrap().len(),
+            1,
+            "live DB must survive a refused foreign restore"
+        );
+        assert!(!dir.path().join("live.duckdb.tmp").exists());
+
+        // The probe did not write to the foreign file: it still has only
+        // its own table, none of the app's schema.
+        let probe_again = Connection::open(&foreign).unwrap();
+        let app_tables: i64 = probe_again
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables \
+                 WHERE table_name IN ('activityRecords', 'schema_meta')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(app_tables, 0, "a rejected file must not be migrated");
+        drop(probe_again);
+    }
+
+    /// Roadmap item 15: JSON import recreates rows 1:1 (fixed dataset,
+    /// temp DBs only). Importing the same document twice appends the rows
+    /// again — documented, non-transactional behavior.
+    #[test]
+    fn json_import_recreates_rows_one_to_one() {
+        use crate::core::export::{entries_from_json, entries_to_json};
+
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source.duckdb");
+        let target = dir.path().join("target.duckdb");
+
+        // Deliberately out of chronological order; the export must sort.
+        let rows = [
+            entry(
+                "Span",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T10:30:00Z",
+                false,
+            ),
+            entry("Zoom", "2026-01-05T09:00:00Z", "2026-01-05T09:45:00Z", true),
+            entry(
+                "Slack",
+                "2026-01-06T08:15:00Z",
+                "2026-01-06T08:20:00Z",
+                false,
+            ),
+        ];
+        let source_db = Database::open(&source).unwrap();
+        source_db.insert_entries(&rows).unwrap();
+
+        // Export to a file, read it back from disk, import into a fresh DB.
+        let export_path = dir.path().join("export.json");
+        std::fs::write(
+            &export_path,
+            entries_to_json(&source_db.all_entries().unwrap()),
+        )
+        .unwrap();
+        let parsed = entries_from_json(&std::fs::read_to_string(&export_path).unwrap()).unwrap();
+        let target_db = Database::open(&target).unwrap();
+        assert_eq!(target_db.insert_entries(&parsed).unwrap(), 3);
+
+        // 1:1: every row, every field, same order (fixtures use whole
+        // seconds, so the millisecond timestamps round-trip exactly).
+        let imported = target_db.all_entries().unwrap();
+        assert_eq!(imported.len(), 3);
+        let apps: Vec<&str> = imported.iter().map(|e| e.app_name.as_str()).collect();
+        assert_eq!(apps, vec!["Zoom", "Span", "Slack"]);
+        for (got, app) in imported.iter().zip(["Zoom", "Span", "Slack"]) {
+            let want = rows.iter().find(|r| r.app_name == app).unwrap();
+            assert_eq!(got.start_time, want.start_time);
+            assert_eq!(got.end_time, want.end_time);
+            assert_eq!(got.title, want.title);
+            assert_eq!(got.process_path, want.process_path);
+            assert_eq!(got.is_idle, want.is_idle);
+            assert_eq!(got.is_audio_playing, want.is_audio_playing);
+        }
+
+        // A second import of the same document appends the rows again.
+        assert_eq!(target_db.insert_entries(&parsed).unwrap(), 3);
+        assert_eq!(target_db.all_entries().unwrap().len(), 6);
     }
 
     #[test]

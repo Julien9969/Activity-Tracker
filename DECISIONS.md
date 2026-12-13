@@ -534,6 +534,110 @@ without asking, with the reason.
 - **Row order is chronological** (`ORDER BY start_time`) — the natural
   reading order for a timeline export.
 
+## Backup, restore and JSON import (roadmap item 15)
+
+- **Backup = refuse self-copy, `CHECKPOINT`, release the handle, copy to a
+  temp file, atomic rename, reopen** — `std::fs::copy` has no same-file
+  guard, so `backup_to` first canonicalizes both paths and rejects
+  `dest == live path` (copying the live database onto itself would truncate
+  the only copy that exists — a future save dialog with a `*.duckdb`
+  filter would make selecting the live file an easy mistake). DuckDB runs
+  in WAL mode, so committed rows can live in the write-ahead log and a
+  plain copy of the file could miss the newest writes; `CHECKPOINT`
+  (via `execute_batch`; the duckdb crate exposes no native checkpoint
+  method) flushes the log into the main file first. (Dropping the parked
+  connection below also performs a clean-shutdown checkpoint — the explicit
+  `CHECKPOINT` is kept so a WAL flush failure fails early and loudly, as
+  defence in depth.) DuckDB holds the database file in a way that **blocks
+  external reads on Windows** (verified empirically: `std::fs::read` on an
+  open database fails with a sharing violation, while the same read
+  succeeds once the connection is parked). `Database::backup_to` therefore:
+  guards → checkpoints → parks the live connection on
+  `Connection::open_in_memory()` (releases the OS handle) → copies the file
+  to `<dest>.tmp` → **atomically renames** it onto `dest` → **reopens the
+  live file whatever happened to the copy**. The temp-file-plus-rename step
+  means a failure (disk full, kill mid-copy) cannot destroy a previous good
+  backup at `dest`: the worst case is a half-written `.tmp`, removed
+  best-effort. The backup test inserts a row, *updates* the latest entry,
+  backs up, reopens the copy in a fresh connection and sees the update; the
+  copy is a complete standalone database that opens like any other. No
+  extra machinery (zip, compression, incremental diffs, SQL `EXPORT
+  DATABASE`) is warranted for an acceptance criterion that asks for "a copy
+  that reopens with data intact".
+- **The "never left parked" guarantee has one residual window, and it is
+  logged** — the reopen of the live file runs whatever the copy's outcome,
+  but the reopen itself can fail (external interference such as antivirus
+  or a race with deletion). In that case the error is logged at `error!`
+  level and the backup's error — when there is one — takes precedence;
+  until the app restarts, writes would go to the in-memory database and be
+  lost. The live *file* is untouched by a backup, so this never corrupts
+  data; it is a documented residual window, not something the method can
+  fully close.
+- **Restore probes first, parks the live handle, then replaces and reopens
+  through a temp file** — on Windows an open file cannot be overwritten, so
+  the order is fixed: (0) the backup path must exist as a file — DuckDB
+  *creates* a missing file on open, so without this check a mistyped path
+  would produce an empty database that the restore then copies over the
+  live one, wiping it (the failed-restore test pins exactly this); (1) the
+  backup is opened as a probe and checked for the `activityRecords` table:
+  a valid DuckDB file that is *not* a backup of this app (another tool's
+  database, a freshly created file) is rejected here — otherwise restore
+  would report success and leave the live DB holding foreign content. The
+  probe is deliberately **not migrated**: migrating it would write to a
+  file the user considers a pristine backup (the foreign-file test pins
+  both halves); (2) the live `Connection` is swapped to
+  `Connection::open_in_memory()`, which releases the OS handle on the live
+  file (parking the old state — nothing else holds a reference); (3) the
+  backup is copied to `<live>.tmp` and **atomically renamed** onto the live
+  path — a kill or I/O failure mid-copy cannot leave a truncated live
+  database behind (the old code copied in place; the rename shrinks the
+  corrupt-live window to ~zero, which is the standard mitigation and needs
+  no rollback machinery); the live file is then reopened on the real path
+  and (4) migrations run again. Re-migrating is safe by construction (item
+  1's idempotent DDL with the bookkeeping row last), and is a no-op for an
+  up-to-date backup. A restored file from a newer build gets the same
+  "newer than this build supports" warning `Database::open` emits.
+  **Failure handling**: if step 3 fails (disk full, source deleted
+  mid-restore), the half-written `.tmp` is removed best-effort and a
+  best-effort reopen of the live file still runs before the error is
+  reported, so the app is not left parked on an in-memory database — the
+  only state in which writes would be silently lost on restart. If that
+  reopen also fails (the live file itself is now damaged), the original
+  restore error is what the caller sees.
+- **`entries_from_json` is strict and loud** — the parser rejects anything
+  that is not a JSON array, any missing required field, and any timestamp
+  that is not RFC 3339, naming the offending value or field in the error.
+  The two booleans (`isIdle`, `isAudioPlaying`) are optional with
+  `#[serde(default)]`: exports always carry them, and a hand-written minimal
+  document then imports with both `false` rather than failing. Parsing is
+  pure (`&str` in, `Result<Vec<ActivityEntry>, String>` out) and unit-tested
+  on malformed documents independently of any database.
+- **Import reads and parses *before* taking the database lock** — the
+  command reads the file and parses the whole document first, so a missing
+  or malformed file can never touch the database at all.
+- **Import appends; it does not dedupe or replace** — importing the same
+  export twice doubles the rows. Deliberate: dedupe would need a content
+  hash or a uniqueness constraint (a schema change with no acceptance
+  criterion behind it), and "recreate rows 1:1" means the import reproduces
+  the document faithfully, duplicates included. The append behaviour is
+  pinned by the 1:1 test (a second import brings the total to 6). Import is
+  also **not transactional**: a failure mid-document leaves the rows
+  inserted so far — documented on `insert_entries`, same reasoning as the
+  parked-restore edge above (the realistic failure, a bad document, is
+  rejected before any insert).
+- **Round-trip granularity** — per the item-14 note, exports truncate
+  sub-millisecond timestamps. The 1:1 test fixtures use whole seconds, so
+  the export → import round trip is exact there; real collector rows can
+  lose sub-millisecond components through the file, which is the documented
+  precision choice, not a bug.
+- **No UI in this item** — the acceptance criteria are test-only ("temp
+  paths only in tests"), so backup/restore/import ship as three registered
+  commands (`backup_database`, `restore_database`, `import_activity_json`)
+  without settings-page buttons. A UI would need its own confirmation flow
+  (restore *replaces* the live database, which demands item-12-style
+  explicit confirmation) and no roadmap item asks for it yet; the commands
+  are the IPC surface a later item can build on.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
