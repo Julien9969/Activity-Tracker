@@ -980,6 +980,7 @@ mod tests {
             active_window_tracking: false,
             idle_timeout_seconds: 90,
             excluded_apps: vec!["Spotify.exe".to_string(), "Calculator.exe".to_string()],
+            fullscreen_and_audio_count_as_active: true,
         };
         db.set_settings(&custom).unwrap();
         assert_eq!(db.get_settings().unwrap(), custom);
@@ -989,6 +990,7 @@ mod tests {
             active_window_tracking: true,
             idle_timeout_seconds: 600,
             excluded_apps: vec![],
+            fullscreen_and_audio_count_as_active: false,
         };
         db.set_settings(&updated).unwrap();
         assert_eq!(db.get_settings().unwrap(), updated);
