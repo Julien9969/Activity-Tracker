@@ -211,6 +211,22 @@ dismissing it does not show it again.
 → Expected: every page has sane empty/loading/error states; nothing is
 keyboard-unreachable.
 
+### Away-time label prompt (item 21)
+The prompt logic and its non-blocking behaviour are E2E-tested with mocked
+events; the real idle→active flow and the banner's look are not.
+1. `npm run tauri dev`; leave the machine untouched past the idle threshold,
+   then move the mouse.
+→ Expected: a small "You were away for …" banner appears in the bottom-right
+corner within a few seconds; it does not cover the page and typing elsewhere
+(e.g. the greet form) keeps working while it is open.
+2. Type a label and press Save.
+→ Expected: the banner closes; the away time appears as a manual entry (label
+as title, app you returned to) in the recorded data.
+3. Trigger it again and press Skip.
+→ Expected: the banner closes and nothing is recorded.
+4. Repeat in light/dark/system themes.
+→ Expected: the banner stays readable in every theme.
+
 ### Performance feel (item 44)
 1. With a large database (import a year of synthetic data), watch Task Manager
    while the app idles.

@@ -999,6 +999,60 @@ without asking, with the reason.
   including the far-future manual row that an unguarded
   `next_session_start` would anchor the recorded start to.
 
+## Idle→active label prompt (roadmap item 21)
+
+- **Pure state machine, component-local state** —
+  `src/lib/services/idlePrompt.ts` folds each `status-update` event into an
+  `{ idleRunStart, runHadAudio }` state and returns an optional prompt; it is
+  unit-tested without Tauri. The banner component holds the state — no new
+  store, no service singleton to reset between mounts. Events with an
+  unparseable timestamp are inert (they can neither start a run nor bound a
+  prompt), so a malformed payload cannot poison the state with NaN.
+- **Prompt only for observed idle runs** — a run starts at the *first* idle
+  event's `startTime` (consecutive idle events keep the original start) and
+  ends at the first active event after it. An active event with no run in
+  progress — e.g. the first event the app ever sees — never prompts. The
+  collector only extends a session while the idle flag holds, so the active
+  event always opens a new session whose `startTime` is the moment of
+  return; no minimum-duration magic number was added.
+- **The entry is attributed to the app the user returned to** — the active
+  event's `appName`; the typed label becomes the entry title. Attributing it
+  to the app active when they left is wrong more often than right (the
+  window usually changed while away).
+- **No double-counting — audio-bearing runs are never offered** — grouped
+  queries already exclude *pure* idle rows (`is_idle = 0 OR is_audio_playing
+  = 1`), so saving the prompt *adds* the away segment as labeled time via
+  `create_manual_entry` (epoch ms — the item-20 convention) instead of
+  overlapping it. That holds only for rows the grouping excludes: a tick that
+  is idle-by-time but had audio playing persists `(is_idle = 1,
+  is_audio_playing = 1)`, and the grouping predicate **includes** those rows
+  — the time is already counted. The state machine therefore folds an
+  `isAudioPlaying` flag into the run and suppresses the prompt entirely when
+  any row of the run had audio; offering it would silently inflate the
+  primary metric. Such windows stay recordable through manual entries
+  (item 20), so the user keeps full control while the automatic path never
+  double-counts.
+- **Non-blocking by construction** — a fixed-position banner: no modal
+  overlay, no focus trap, no autofocus. The E2E proves the greet input stays
+  typeable while the prompt is open. Save is disabled until the label is
+  non-empty (a skipped label would be meaningless); Skip closes the prompt
+  and is disabled only while a save is in flight — the entry is being created
+  regardless, and the invoke settles in milliseconds, so the user is never
+  trapped. A save failure keeps the banner open with the error shown, so the
+  user can retry or skip; the E2E mock's `__throws` sentinel exercises that
+  path (see Frontend testing).
+- **Prompts queue, never replace** — a second away segment observed while
+  the first prompt is unanswered is offered after it, so no segment is
+  silently dropped. Dismissal is by object identity, so a settled save or a
+  redelivered event can never close a newer prompt; identical prompts (the
+  E2E re-emit pattern) are deduped on the way into the queue.
+- **Runtime dates are strings** — the Tauri event serializes `DateTime<Utc>`
+  as RFC3339 even though `ActivityEntry` declares `Date`; the service
+  re-parses through `new Date(...)` and a unit test feeds it the string
+  shape to prove it.
+- **Visual appearance is a manual check** — the banner's look across themes
+  is in `MANUAL_CHECKS.md` (item 21), never claimed automatically.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
@@ -1030,6 +1084,10 @@ without asking, with the reason.
 - **E2E bootstrap injection is verified, not assumed** — `mockTauriIPC` throws
   if the document HTML has no `<head>` to inject into, instead of silently
   serving an unmocked page that fails later with cryptic invoke errors.
+- **Failure injection via a `__throws` scenario sentinel** — a scenario value
+  of the shape `{ __throws: "message" }` makes that command reject with
+  `Error("message")`, so failure paths (the item-21 save-error banner) are
+  tested instead of only happy paths. Normal canned values are unaffected.
 
 ## Process
 

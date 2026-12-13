@@ -14,6 +14,10 @@ export type Scenario = Record<string, unknown>;
  * arguments) *before* the scenario lookup, so tests can assert on exactly what
  * the app sent — including calls whose response is a canned value.
  *
+ * A scenario value of the shape `{ __throws: "message" }` makes that command
+ * reject with `Error("message")`, so failure paths (save errors, retry and
+ * skip behaviour) are testable instead of only the happy path.
+ *
  * Module scripts execute in document order, and this block sits at the top of
  * `<head>`, so the mocks are always in place before the SvelteKit entry module
  * runs — no races, no queuing shims. The path stays inside Vite's serving
@@ -36,7 +40,11 @@ function bootstrapScript(scenario: Scenario): string {
     "  if (!(cmd in scenario)) {" +
     '    throw new Error(`[e2e] No mock defined for command "${cmd}" (defined: ${Object.keys(scenario).join(", ") || "none"})`);' +
     "  }" +
-    "  return scenario[cmd];" +
+    "  const value = scenario[cmd];" +
+    "  if (value !== null && typeof value === 'object' && typeof value.__throws === 'string') {" +
+    "    return Promise.reject(new Error(value.__throws));" +
+    "  }" +
+    "  return value;" +
     "}, { shouldMockEvents: true });" +
     "window.__E2E__ = {" +
     '  emit: (event, payload) => window.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event, payload }),' +
