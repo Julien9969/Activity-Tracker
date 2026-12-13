@@ -1,5 +1,5 @@
 use crate::database::{Database, DbState};
-use crate::shared::structs::ActivityEntry;
+use crate::shared::structs::{ActivityEntry, Settings};
 use active_win_pos_rs::{get_active_window, ActiveWindow};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::path::PathBuf;
@@ -101,12 +101,18 @@ pub fn send_status(app: &AppHandle, status_update: ActivityEntry) {
 /// this; tests inject stores that fail on demand to prove a bad tick
 /// degrades gracefully instead of killing the loop.
 pub(crate) trait ActivityStore {
+    /// The persisted settings, read on every tick so a toggle takes effect
+    /// within one tick instead of requiring a restart.
+    fn settings(&self) -> std::result::Result<Settings, Box<dyn std::error::Error>>;
     fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>>;
     fn store_entry(&self, entry: &ActivityEntry) -> duckdb::Result<()>;
     fn extend_latest_entry(&self, entry: &ActivityEntry) -> duckdb::Result<usize>;
 }
 
 impl ActivityStore for Database {
+    fn settings(&self) -> std::result::Result<Settings, Box<dyn std::error::Error>> {
+        Database::get_settings(self)
+    }
     fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>> {
         Database::get_latest_entry(self)
     }
@@ -160,20 +166,36 @@ fn sample_environment() -> Option<Sample> {
 }
 
 /// The persistence step of one collector tick, with the store and clock
-/// injected so it is unit-testable with failure injection. The DB read
-/// happens first and `now` is taken afterwards, so the gap check includes
-/// any read latency (larger gap → new session, never phantom time).
+/// injected so it is unit-testable with failure injection. The settings are
+/// read first — tracking disabled skips the tick before any row is touched —
+/// then the latest-entry DB read, and `now` is taken afterwards so the gap
+/// check includes any read latency (larger gap → new session, never phantom
+/// time).
 ///
 /// Returns `Some(entry)` when the sample was persisted (the caller should
-/// emit it) and `None` when any DB operation failed. Failures are logged
-/// and swallowed: a failing read, insert or update never kills the collector
-/// loop — the next tick simply tries again, and nothing is emitted that was
-/// not actually persisted.
+/// emit it) and `None` when tracking is disabled or any DB operation failed.
+/// Failures are logged and swallowed: a failing settings read, entry read,
+/// insert or update never kills the collector loop — the next tick simply
+/// tries again, and nothing is emitted that was not actually persisted.
 pub(crate) fn collect_tick(
     store: &impl ActivityStore,
     sample: &Sample,
     now: impl FnOnce() -> DateTime<Utc>,
 ) -> Option<ActivityEntry> {
+    // Settings gate first: with tracking off the tick is a no-op, and a
+    // settings failure degrades exactly like any other DB failure.
+    match store.settings() {
+        Ok(settings) if settings.active_window_tracking => {}
+        Ok(_) => {
+            debug!("Active window tracking is disabled; skipping tick");
+            return None;
+        }
+        Err(e) => {
+            error!("Error reading settings: {}", e);
+            return None;
+        }
+    }
+
     let latest = match store.latest_entry() {
         Ok(latest) => latest,
         Err(e) => {
@@ -303,7 +325,7 @@ mod tests {
         should_extend_session, ActivityStore, Sample, SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
-    use crate::shared::structs::ActivityEntry;
+    use crate::shared::structs::{ActivityEntry, Settings};
     use chrono::{TimeDelta, TimeZone, Utc};
     use std::cell::Cell;
     use std::path::PathBuf;
@@ -525,9 +547,11 @@ mod tests {
     #[derive(Default)]
     struct FakeStore {
         latest: Option<ActivityEntry>,
+        settings: Settings,
         fail_get: bool,
         fail_insert: bool,
         fail_update: bool,
+        fail_settings: bool,
         /// Simulates the row-to-extend vanishing between read and update
         /// (only possible with a second DB writer): the update succeeds but
         /// matches zero rows.
@@ -541,6 +565,13 @@ mod tests {
     }
 
     impl ActivityStore for FakeStore {
+        fn settings(&self) -> std::result::Result<Settings, Box<dyn std::error::Error>> {
+            if self.fail_settings {
+                return Err("injected settings failure".into());
+            }
+            Ok(self.settings.clone())
+        }
+
         fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>> {
             if self.fail_get {
                 return Err(injected_failure());
@@ -679,6 +710,55 @@ mod tests {
     }
 
     #[test]
+    fn disabled_tracking_skips_the_tick_and_resumes_when_reenabled() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // A store that already has a session: with tracking off the tick
+        // must neither extend it nor insert anything, and emit nothing.
+        let mut store = FakeStore {
+            settings: Settings {
+                active_window_tracking: false,
+                ..Default::default()
+            },
+            latest: Some(sample("Code", false, false)),
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || now).is_none());
+        assert_eq!(store.inserts.get(), 0);
+        assert_eq!(store.updates.get(), 0);
+
+        // Re-enabling on the same store resumes recording on the next tick
+        // (the toggle takes effect live, no restart needed): the 5 s gap is
+        // within tolerance, so the existing session is extended.
+        store.settings = Settings::default();
+        let later = now + TimeDelta::seconds(5);
+        let entry = collect_tick(&store, &sample_env("Code"), || later).unwrap();
+        assert_eq!(entry.end_time, later);
+        assert_eq!(store.updates.get(), 1);
+        assert_eq!(store.inserts.get(), 0);
+    }
+
+    #[test]
+    fn settings_read_failure_degrades_to_none() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // A failing settings read skips the tick before touching the write
+        // path — same degradation as any other DB failure, logged inside
+        // `collect_tick`, loop keeps going.
+        let store = FakeStore {
+            fail_settings: true,
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || now).is_none());
+        assert_eq!(store.inserts.get(), 0);
+        assert_eq!(
+            store.updates.get(),
+            0,
+            "a settings failure must not reach the write path"
+        );
+    }
+
+    #[test]
     fn real_database_round_trips_through_the_tick() {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Database::open(&dir.path().join("tick.duckdb")).unwrap();
@@ -708,5 +788,33 @@ mod tests {
         .unwrap();
         assert_eq!(third.start_time, later + TimeDelta::seconds(5));
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Firefox");
+    }
+
+    /// The settings gate against a real (migrated) database: defaults keep
+    /// recording on, a persisted "off" stops the ticks, and turning it back
+    /// on resumes — the whole persisted-settings path end to end.
+    #[test]
+    fn real_database_settings_gate_the_tick() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("gate.duckdb")).unwrap();
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // Fresh database: no settings row yet, defaults keep tracking on.
+        assert!(collect_tick(&db, &sample_env("Code"), || t).is_some());
+
+        // Persisted "tracking off": the next tick skips entirely.
+        db.set_settings(&Settings {
+            active_window_tracking: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(collect_tick(&db, &sample_env("Code"), || t + TimeDelta::seconds(5)).is_none());
+
+        // Back on: recording resumes and extends the session from the first
+        // tick (the 10 s gap is within tolerance).
+        db.set_settings(&Settings::default()).unwrap();
+        let later = t + TimeDelta::seconds(10);
+        let entry = collect_tick(&db, &sample_env("Code"), || later).unwrap();
+        assert_eq!(entry.end_time, later);
     }
 }

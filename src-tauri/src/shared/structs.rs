@@ -29,6 +29,34 @@ pub struct GroupedEntry {
     pub total_ms: i64,
 }
 
+/// Application settings, persisted as a single JSON document in the
+/// `app_settings` table (roadmap item 6). `#[serde(default)]` on the struct
+/// means a document saved by an older version that lacks a field falls back
+/// to its default — future settings need no migration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// Whether the collector records the focused window's activity. When
+    /// off, the collector skips every tick instead of writing rows.
+    pub active_window_tracking: bool,
+    /// Seconds without input after which the user counts as idle. The
+    /// collector starts using this value in roadmap item 7.
+    pub idle_timeout_seconds: u64,
+    /// Apps excluded from tracking (matched by process name). The collector
+    /// starts honouring this in roadmap item 10.
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            active_window_tracking: true,
+            idle_timeout_seconds: 300,
+            excluded_apps: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Display for ActivityEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

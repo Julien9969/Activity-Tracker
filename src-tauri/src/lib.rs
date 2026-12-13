@@ -5,7 +5,7 @@ mod shared;
 mod tracing_init;
 
 use crate::commands::autostart::{get_autostart_status, set_autostart};
-use crate::commands::{get_grouped_data, get_icons};
+use crate::commands::{get_grouped_data, get_icons, get_settings, set_settings};
 use crate::core::collector::run_collector;
 use crate::database as db;
 use crate::shared::paths;
@@ -48,7 +48,9 @@ pub fn run() {
             get_grouped_data,
             set_autostart,
             get_autostart_status,
-            get_icons
+            get_icons,
+            get_settings,
+            set_settings
         ])
         .setup(|app| {
             let db_path = paths::database_path(Some(app.handle()));

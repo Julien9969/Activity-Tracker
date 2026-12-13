@@ -18,21 +18,51 @@
   } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { fetchSettings, saveSettings } from "$lib/services/settingsService";
+  import type { Settings } from "$lib/services/settingsService";
 
+  // Persisted settings (roadmap item 6). These are UI state mirrors of the
+  // backend document; every change is saved automatically and rolled back on
+  // failure, so there is no Save/Discard flow to get out of sync.
   let activeWindowTracking = $state(true);
-  let idleTimeout = $state([5]);
-  let localStorageOnly = $state(true);
-  let dataEncryption = $state(true);
-  let hardwareAcceleration = $state(false);
+  let idleTimeoutMinutes = $state([5]);
+  let excludedApps = $state<string[]>([]);
 
-  let excludedApps = $state(["Spotify.exe", "Calculator.exe"]);
   let autostartEnabled = $state(false);
 
   let autostartLoaded = $state(false);
+  let settingsLoaded = $state(false);
 
   let lastSyncedAutostart = $state<boolean | null>(null);
+  let lastSyncedSettings = $state<Settings | null>(null);
+
+  function applySettings(settings: Settings) {
+    activeWindowTracking = settings.activeWindowTracking;
+    idleTimeoutMinutes = [Math.round(settings.idleTimeoutSeconds / 60)];
+    excludedApps = [...settings.excludedApps];
+  }
+
+  function currentSettings(): Settings {
+    return {
+      activeWindowTracking,
+      idleTimeoutSeconds: idleTimeoutMinutes[0] * 60,
+      excludedApps: [...excludedApps],
+    };
+  }
 
   onMount(async () => {
+    try {
+      const settings = await fetchSettings();
+      applySettings(settings);
+      lastSyncedSettings = settings;
+      // Only mark loaded after a successful fetch: on a transient failure the
+      // UI keeps placeholder defaults and must NOT write them over the real
+      // document on the first effect run.
+      settingsLoaded = true;
+    } catch (error) {
+      console.error("Failed to load settings:", error);
+    }
+
     try {
       const status = await invoke<boolean>("get_autostart_status");
       autostartEnabled = status;
@@ -42,6 +72,41 @@
     } finally {
       autostartLoaded = true;
     }
+  });
+
+  // Writes are serialized on a single promise chain: a slider drag emits many
+  // changes, and concurrent unsynchronized `set_settings` calls could land on
+  // the backend out of order (an older value persisting last). Chaining keeps
+  // write order equal to intent order, so the backend always ends with the
+  // newest value and the UI converges to it as each response is applied.
+  let saveChain: Promise<void> = Promise.resolve();
+
+  // Auto-persist: any change to the settings state is written through to the
+  // backend exactly once per change, and a failed write rolls the UI back to
+  // the last known-good document.
+  $effect(() => {
+    if (!settingsLoaded) {
+      return;
+    }
+
+    const snapshot = JSON.stringify(currentSettings());
+    if (lastSyncedSettings !== null && JSON.stringify(lastSyncedSettings) === snapshot) {
+      return;
+    }
+
+    const next = currentSettings();
+    saveChain = saveChain.then(async () => {
+      try {
+        const saved = await saveSettings(next);
+        applySettings(saved);
+        lastSyncedSettings = saved;
+      } catch (error) {
+        console.error("Failed to save settings:", error);
+        if (lastSyncedSettings !== null) {
+          applySettings(lastSyncedSettings);
+        }
+      }
+    });
   });
 
   $effect(() => {
@@ -103,7 +168,10 @@
                   >Log time only for the application currently in focus.</span
                 >
               </p>
-              <Switch bind:checked={activeWindowTracking} />
+              <Switch
+                bind:checked={activeWindowTracking}
+                aria-label="Active Window Tracking"
+              />
             </div>
 
             <!-- Setting Item -->
@@ -115,11 +183,11 @@
                     >Stop tracking after a period of no mouse or keyboard input.</span
                   >
                 </p>
-                <Badge variant="secondary">{idleTimeout[0]} min</Badge>
+                <Badge variant="secondary">{idleTimeoutMinutes[0]} min</Badge>
               </div>
               <Slider
                 type="multiple"
-                bind:value={idleTimeout}
+                bind:value={idleTimeoutMinutes}
                 max={60}
                 min={1}
                 step={1}
@@ -147,6 +215,7 @@
                     <Button
                       variant="ghost"
                       size="icon"
+                      aria-label={`Remove ${app}`}
                       onclick={() => removeApp(app)}
                       class="h-4 w-4 text-muted-foreground hover:text-destructive"
                     >
@@ -172,24 +241,6 @@
             </Card.Title>
           </Card.Header>
           <Card.Content class="space-y-4 text-sm">
-            <div class="flex items-start justify-between gap-4">
-              <p class="flex-1">
-                <span class="font-semibold block">Local Storage Only</span>
-                <span class="text-muted-foreground block"
-                  >Keep all tracking data strictly on this device.</span
-                >
-              </p>
-              <Switch bind:checked={localStorageOnly} />
-            </div>
-            <div class="flex items-start justify-between gap-4">
-              <p class="flex-1">
-                <span class="font-semibold block">Data Encryption</span>
-                <span class="text-muted-foreground block"
-                  >Encrypt local database using AES-256.</span
-                >
-              </p>
-              <Switch bind:checked={dataEncryption} />
-            </div>
             <div class="space-y-2 border-t pt-3">
               <h3 class="font-semibold">Data Management</h3>
               <div class="flex gap-2">
@@ -278,25 +329,10 @@
                   >Start tracking silently when OS boots.</span
                 >
               </p>
-              <Switch bind:checked={autostartEnabled} />
-            </div>
-            <div class="flex items-start justify-between gap-4">
-              <p class="flex-1">
-                <span class="font-semibold block">Hardware Acceleration</span>
-                <span class="text-muted-foreground block"
-                  >Use GPU for smoother UI rendering.</span
-                >
-              </p>
-              <Switch bind:checked={hardwareAcceleration} />
+              <Switch bind:checked={autostartEnabled} aria-label="Launch on Startup" />
             </div>
           </Card.Content>
         </Card.Root>
-
-        <!-- Save Actions -->
-        <div class="flex justify-end gap-2 lg:col-span-2">
-          <Button variant="ghost">Discard</Button>
-          <Button>Save Changes</Button>
-        </div>
       </div>
     </div>
   </div>

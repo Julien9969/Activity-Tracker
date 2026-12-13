@@ -1,0 +1,163 @@
+import { expect, test, type Page } from "@playwright/test";
+import { mockTauriIPC, updateScenario } from "./helpers";
+
+/**
+ * The document the mocked backend persists (roadmap item 6). `set_settings`
+ * answers with the same value, so tests assert on the recorded call
+ * arguments — what the page actually sent — via `window.__E2E_CALLS__`.
+ */
+const PERSISTED = {
+  activeWindowTracking: true,
+  idleTimeoutSeconds: 600,
+  excludedApps: ["Spotify.exe"],
+};
+
+type IpcCall = { cmd: string; args: unknown };
+
+async function ipcCalls(page: Page): Promise<IpcCall[]> {
+  return page.evaluate(
+    () => (window as unknown as { __E2E_CALLS__?: IpcCall[] }).__E2E_CALLS__ ?? []
+  );
+}
+
+async function settingsSaves(page: Page): Promise<Array<Record<string, unknown>>> {
+  const calls = await ipcCalls(page);
+  return calls
+    .filter((c) => c.cmd === "set_settings")
+    .map((c) => (c.args as { settings: Record<string, unknown> }).settings);
+}
+
+async function openSettings(page: Page): Promise<void> {
+  await mockTauriIPC(page, {
+    get_settings: PERSISTED,
+    get_autostart_status: false,
+  });
+  await page.goto("/settings");
+}
+
+test("settings page renders the persisted document, not placeholders", async ({ page }) => {
+  await openSettings(page);
+
+  // The backend said 600 s and one excluded app: the page must show exactly
+  // that (a fake/localStorage-only page would show 5 min and two apps).
+  await expect(page.getByText("10 min")).toBeVisible();
+  await expect(page.getByText("Spotify.exe", { exact: true })).toBeVisible();
+  await expect(page.getByText("Calculator.exe")).toHaveCount(0);
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toHaveAttribute(
+    "aria-checked",
+    "true"
+  );
+
+  // The document was fetched through the real command path.
+  await expect
+    .poll(async () => (await ipcCalls(page)).some((c) => c.cmd === "get_settings"))
+    .toBe(true);
+});
+
+test("toggling active window tracking writes the change through set_settings", async ({
+  page,
+}) => {
+  await openSettings(page);
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toBeVisible();
+
+  // The mocked backend persists the toggle and returns the updated document,
+  // like the real `set_settings` does.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, activeWindowTracking: false },
+  });
+
+  await page.getByRole("switch", { name: "Active Window Tracking" }).click();
+
+  // The toggle must produce a set_settings call with tracking off.
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some((s) => s.activeWindowTracking === false);
+    })
+    .toBe(true);
+
+  // The rest of the document travels unchanged alongside the toggle.
+  const saves = await settingsSaves(page);
+  expect(saves.at(-1)).toEqual({
+    activeWindowTracking: false,
+    idleTimeoutSeconds: 600,
+    excludedApps: ["Spotify.exe"],
+  });
+
+  // The persisted response keeps the UI in the off position.
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toHaveAttribute(
+    "aria-checked",
+    "false"
+  );
+});
+
+test("removing an excluded app persists the reduced list", async ({ page }) => {
+  await openSettings(page);
+
+  // The mocked backend persists the reduced list and returns it, like the
+  // real `set_settings` does.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, excludedApps: [] },
+  });
+
+  const removeButton = page.getByRole("button", { name: "Remove Spotify.exe" });
+  await expect(removeButton).toBeVisible();
+  await removeButton.click();
+
+  // Removing the last excluded app must persist an empty list.
+  await expect
+    .poll(async () => {
+      const saves = await settingsSaves(page);
+      return saves.some((s) => Array.isArray(s.excludedApps) && s.excludedApps.length === 0);
+    })
+    .toBe(true);
+
+  // The badge disappears from the UI as well.
+  await expect(page.getByText("Spotify.exe", { exact: true })).toHaveCount(0);
+});
+
+test("a failed settings load never writes placeholder defaults over the real document", async ({
+  page,
+}) => {
+  // `get_settings` is deliberately absent from the scenario, so the mock
+  // throws — a transient backend failure on mount.
+  await mockTauriIPC(page, { get_autostart_status: false });
+  await page.goto("/settings");
+
+  // The failed attempt was made (and recorded) …
+  await expect
+    .poll(async () => (await ipcCalls(page)).some((c) => c.cmd === "get_settings"))
+    .toBe(true);
+
+  // … and the UI now sits on placeholder defaults. Toggling must NOT persist
+  // them over the (unknown) real document: no `set_settings` may be sent.
+  await page.getByRole("switch", { name: "Active Window Tracking" }).click();
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toHaveAttribute(
+    "aria-checked",
+    "false"
+  );
+  await page.waitForTimeout(500);
+  const saves = (await ipcCalls(page)).filter((c) => c.cmd === "set_settings");
+  // Placeholder defaults must not be written when the initial load failed.
+  expect(saves).toHaveLength(0);
+});
+
+test("a failed save rolls the UI back to the last known-good document", async ({ page }) => {
+  await openSettings(page);
+  // `set_settings` is absent from the scenario (openSettings defines only
+  // get_settings/get_autostart_status), so the save attempt throws like a
+  // failing backend.
+
+  await page.getByRole("switch", { name: "Active Window Tracking" }).click();
+
+  // The save was attempted …
+  await expect
+    .poll(async () => (await ipcCalls(page)).some((c) => c.cmd === "set_settings"))
+    .toBe(true);
+
+  // … and the UI rolled back to the persisted document (tracking back on).
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toHaveAttribute(
+    "aria-checked",
+    "true"
+  );
+});

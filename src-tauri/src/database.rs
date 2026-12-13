@@ -1,6 +1,6 @@
 pub mod timeline;
 
-use crate::shared::structs::{ActivityEntry, GroupedEntry};
+use crate::shared::structs::{ActivityEntry, GroupedEntry, Settings};
 use duckdb::{params, Connection, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -28,12 +28,22 @@ struct Migration {
 /// the `schema_meta` bookkeeping — no existing row is touched.
 ///
 /// If a migration fails midway the version is not advanced (it is written
-/// last), so the next open retries — safely, because every statement is
-/// `IF NOT EXISTS` or an insert into a table the same migration just created.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    apply: migrate_v1,
-}];
+/// last), so the next open retries — safely, because every DDL statement is
+/// idempotent (`CREATE TABLE/INDEX IF NOT EXISTS`) and the only non-idempotent
+/// statements are the bookkeeping INSERTs: the `version > current` guard means
+/// they run only while the version row is missing, so a retry inserts it once
+/// — and `schema_meta.version` is a PRIMARY KEY, so a regressed guard would
+/// fail loudly instead of accumulating duplicate rows.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        apply: migrate_v1,
+    },
+    Migration {
+        version: 2,
+        apply: migrate_v2,
+    },
+];
 
 fn migrate_v1(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -71,6 +81,26 @@ fn migrate_v1(conn: &Connection) -> Result<()> {
     conn.execute("INSERT INTO schema_meta(version) VALUES (1)", params![])?;
     Ok(())
 }
+
+/// v2 adds the persisted application settings table (roadmap item 6). The
+/// settings live as a single JSON document under [`SETTINGS_KEY`], so new
+/// settings fields can be added later without another migration
+/// (`Settings` uses `#[serde(default)]`). Like v1, every statement is
+/// idempotent and the bookkeeping INSERT runs last.
+fn migrate_v2(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (2)", params![])?;
+    Ok(())
+}
+
+/// Key under which the single settings JSON document is stored.
+const SETTINGS_KEY: &str = "app";
 
 /// Owns the DuckDB connection. All database access goes through this type so
 /// tests can open isolated temporary databases without touching globals.
@@ -288,6 +318,51 @@ impl Database {
             self.conn.execute(
                 "INSERT INTO icons_entries(process_path, icon_path) VALUES (?, ?)",
                 params![process_path, icon_path_str],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Loads the persisted application settings.
+    ///
+    /// A database that never saved settings (no row) gets
+    /// [`Settings::default`]. A corrupt document is an **error**, not a
+    /// silent fallback to defaults — quietly discarding the user's settings
+    /// is worse than surfacing the problem (the collector logs it and skips
+    /// the tick; the UI shows it).
+    pub fn get_settings(&self) -> std::result::Result<Settings, Box<dyn std::error::Error>> {
+        let stored = self.conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?",
+            params![SETTINGS_KEY],
+            |row| row.get::<_, String>(0),
+        );
+        let value = match stored {
+            Ok(value) => value,
+            Err(duckdb::Error::QueryReturnedNoRows) => return Ok(Settings::default()),
+            Err(e) => return Err(Box::new(e)),
+        };
+        Ok(serde_json::from_str(&value)?)
+    }
+
+    /// Persists the settings as a single JSON document under
+    /// [`SETTINGS_KEY`], using the same update-then-insert upsert as
+    /// [`Database::upsert_icon_entry`].
+    pub fn set_settings(
+        &self,
+        settings: &Settings,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let value = serde_json::to_string(settings)?;
+
+        let rows = self.conn.execute(
+            "UPDATE app_settings SET value = ? WHERE key = ?",
+            params![value, SETTINGS_KEY],
+        )?;
+
+        if rows == 0 {
+            self.conn.execute(
+                "INSERT INTO app_settings(key, value) VALUES (?, ?)",
+                params![SETTINGS_KEY, value],
             )?;
         }
 
@@ -709,7 +784,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
     }
 
     #[test]
@@ -749,9 +824,10 @@ mod tests {
             .unwrap();
         }
 
-        // Opening with the current code migrates the file in place.
+        // Opening with the current code migrates the file in place: v1 adds
+        // the bookkeeping, v2 adds the settings table.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -768,23 +844,24 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 1, nothing is duplicated.
+        // Re-opening is stable: version stays 2, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 2, "migration must not duplicate or drop rows");
-        // The version guard must also not re-run the migration: exactly one
-        // bookkeeping row. (MAX() would hide duplicates, so count explicitly;
-        // the PRIMARY KEY on schema_meta.version makes this fail loudly too.)
+        // The version guard must also not re-run the migrations: exactly one
+        // bookkeeping row per applied version (v1 + v2). (MAX() would hide
+        // duplicates, so count explicitly; the PRIMARY KEY on schema_meta.version
+        // makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 1, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 2, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -805,9 +882,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
 
-        // The retried migration created everything that was missing.
+        // The retried migration created everything that was missing, and v2
+        // then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -824,7 +902,45 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 1);
+        assert_eq!(meta_rows, 2);
+    }
+
+    #[test]
+    fn v2_migration_retries_when_only_the_bookkeeping_row_is_missing() {
+        // Simulate a crash between migrate_v2's CREATE TABLE and its INSERT:
+        // the full v2 schema exists, but schema_meta still says version 1.
+        // The next open must retry v2 safely (CREATE TABLE IF NOT EXISTS is a
+        // no-op, the INSERT lands once) and keep all data.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v2-partial.duckdb");
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_activity_entry(&entry(
+                "Survivor",
+                "2026-01-01T08:00:00Z",
+                "2026-01-01T08:05:00Z",
+                false,
+            ))
+            .unwrap();
+            // Roll the bookkeeping back to the crash point: v2's table stays,
+            // its version row is removed.
+            db.conn
+                .execute("DELETE FROM schema_meta WHERE version = 2", params![])
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(
+            db.get_latest_entry().unwrap().unwrap().app_name,
+            "Survivor",
+            "the retry must not touch existing rows"
+        );
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(meta_rows, 2);
     }
 
     #[test]
@@ -849,6 +965,146 @@ mod tests {
             db.get_icon_path_for_process("C:\\app.exe").unwrap(),
             Some(second.to_path_buf())
         );
+    }
+
+    #[test]
+    fn settings_roundtrip_persists_across_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("settings.duckdb");
+
+        // A fresh database has no settings row: the defaults apply.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_settings().unwrap(), Settings::default());
+
+        let custom = Settings {
+            active_window_tracking: false,
+            idle_timeout_seconds: 90,
+            excluded_apps: vec!["Spotify.exe".to_string(), "Calculator.exe".to_string()],
+        };
+        db.set_settings(&custom).unwrap();
+        assert_eq!(db.get_settings().unwrap(), custom);
+
+        // Re-saving replaces the document (upsert), it does not duplicate.
+        let updated = Settings {
+            active_window_tracking: true,
+            idle_timeout_seconds: 600,
+            excluded_apps: vec![],
+        };
+        db.set_settings(&updated).unwrap();
+        assert_eq!(db.get_settings().unwrap(), updated);
+
+        // The document is really persisted: a re-open sees it.
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_settings().unwrap(), updated);
+
+        // Still exactly one settings row.
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM app_settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "saving settings must upsert, not duplicate");
+    }
+
+    /// The "upgrade an old database" test required for schema changes: a v1
+    /// database (as written by the previous release) opens at v2 with every
+    /// pre-existing row intact and the new settings feature usable.
+    #[test]
+    fn v1_database_is_upgraded_to_v2_without_data_loss() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v1.duckdb");
+
+        // Build the database the way a v1-era release would have left it:
+        // baseline tables, bookkeeping at version 1, one existing row.
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE INDEX idx_start_time ON activityRecords(start_time)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE icons_entries (process_path TEXT PRIMARY KEY, icon_path TEXT)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO schema_meta VALUES (1)", params![])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                    'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false
+                )",
+                params![],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.schema_version().unwrap(),
+            2,
+            "v2 must apply on top of v1"
+        );
+
+        // Every pre-existing row survived.
+        let latest = db.get_latest_entry().unwrap().unwrap();
+        assert_eq!(latest.app_name, "OldApp");
+        assert_eq!(latest.title, "old title");
+
+        // v1 did not re-run: exactly the two bookkeeping rows, no duplicates.
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(meta_rows, 2);
+
+        // The new feature works on the upgraded database: defaults first,
+        // then a persisted round-trip.
+        assert_eq!(db.get_settings().unwrap(), Settings::default());
+        db.set_settings(&Settings {
+            active_window_tracking: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!db.get_settings().unwrap().active_window_tracking);
+    }
+
+    #[test]
+    fn corrupt_settings_document_is_an_error_not_silent_defaults() {
+        let (_dir, db) = test_db();
+        db.conn
+            .execute(
+                "INSERT INTO app_settings(key, value) VALUES ('app', 'not json')",
+                params![],
+            )
+            .unwrap();
+
+        // A corrupt document must surface as an error: silently resetting to
+        // defaults would discard whatever the user had configured.
+        assert!(db.get_settings().is_err());
+
+        // Writing over the corrupt document repairs it.
+        db.set_settings(&Settings::default()).unwrap();
+        assert_eq!(db.get_settings().unwrap(), Settings::default());
     }
 
     #[test]

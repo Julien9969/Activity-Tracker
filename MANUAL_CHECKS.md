@@ -28,6 +28,16 @@ aggregations.
 → Expected: playing audio is detected on this machine's default render device;
 stopping audio clears it within one collector tick.
 
+### Persisted settings take effect live (roadmap item 6)
+1. `npm run tauri dev`; confirm recording works (rows accumulate).
+2. On the settings page, turn "Active Window Tracking" **off**, then switch
+   apps for a minute; turn it back **on** and switch apps again.
+3. Inspect the log file / recorded rows.
+→ Expected: no new rows are recorded while the toggle is off; recording
+resumes within one collector tick (~5 s) of turning it back on, with no
+restart. The toggle state survives an app restart (it is persisted, not
+in-memory).
+
 ### Sleep / hibernate / lock / shutdown (no phantom time)
 1. Note the current time, then suspend the machine (sleep) for ~10 minutes and
    resume.

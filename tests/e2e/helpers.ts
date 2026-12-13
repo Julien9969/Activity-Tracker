@@ -10,6 +10,10 @@ export type Scenario = Record<string, unknown>;
  *    `node_modules/@tauri-apps/api/mocks.js` and installs the mocks with
  *    `shouldMockEvents`, so `invoke`, `listen` and `emit` all work offline.
  *
+ * Every invoke is also recorded into `window.__E2E_CALLS__` (command name and
+ * arguments) *before* the scenario lookup, so tests can assert on exactly what
+ * the app sent — including calls whose response is a canned value.
+ *
  * Module scripts execute in document order, and this block sits at the top of
  * `<head>`, so the mocks are always in place before the SvelteKit entry module
  * runs — no races, no queuing shims. The path stays inside Vite's serving
@@ -25,7 +29,9 @@ function bootstrapScript(scenario: Scenario): string {
     '<script type="module">' +
     'import { mockIPC, mockWindows } from "/node_modules/@tauri-apps/api/mocks.js";' +
     'mockWindows("main");' +
-    "mockIPC((cmd) => {" +
+    "window.__E2E_CALLS__ = [];" +
+    "mockIPC((cmd, args) => {" +
+    "  window.__E2E_CALLS__.push({ cmd, args: args ?? null });" +
     "  const scenario = window.__E2E_SCENARIO__ ?? {};" +
     "  if (!(cmd in scenario)) {" +
     '    throw new Error(`[e2e] No mock defined for command "${cmd}" (defined: ${Object.keys(scenario).join(", ") || "none"})`);' +
@@ -75,6 +81,22 @@ export async function mockTauriIPC(page: Page, scenario: Scenario): Promise<void
       body,
     });
   });
+}
+
+/**
+ * Updates canned scenario responses mid-session, as if the backend state
+ * changed. Keys are merged into the existing scenario (shallow, per command),
+ * so a test can prime `set_settings` to return the document it is about to
+ * persist before triggering the UI action that saves it.
+ */
+export async function updateScenario(page: Page, updates: Scenario): Promise<void> {
+  await page.evaluate((updates: Scenario) => {
+    const w = window as unknown as { __E2E_SCENARIO__?: Scenario };
+    if (!w.__E2E_SCENARIO__) {
+      throw new Error("E2E mock bootstrap did not run — was mockTauriIPC called?");
+    }
+    Object.assign(w.__E2E_SCENARIO__, updates);
+  }, updates);
 }
 
 /**
