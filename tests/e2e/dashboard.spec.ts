@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { emitEvent, mockTauriIPC } from "./helpers";
+import { EMPTY_DASHBOARD, emitEvent, mockTauriIPC } from "./helpers";
 
 test("dashboard renders aggregated chart data from the backend", async ({ page }) => {
   await mockTauriIPC(page, {
@@ -7,6 +7,7 @@ test("dashboard renders aggregated chart data from the backend", async ({ page }
       { name: "Code", totalMs: 10 * 60 * 1000 },
       { name: "Firefox", totalMs: 3 * 60 * 1000 },
     ],
+    get_dashboard_summary: EMPTY_DASHBOARD,
   });
 
   await page.goto("/");
@@ -19,7 +20,10 @@ test("dashboard renders aggregated chart data from the backend", async ({ page }
 });
 
 test("dashboard shows the empty-state message when there is no data", async ({ page }) => {
-  await mockTauriIPC(page, { get_grouped_data: [] });
+  await mockTauriIPC(page, {
+    get_grouped_data: [],
+    get_dashboard_summary: EMPTY_DASHBOARD,
+  });
 
   await page.goto("/");
 
@@ -27,7 +31,10 @@ test("dashboard shows the empty-state message when there is no data", async ({ p
 });
 
 test("activity status card reacts to status-update events", async ({ page }) => {
-  await mockTauriIPC(page, { get_grouped_data: [] });
+  await mockTauriIPC(page, {
+    get_grouped_data: [],
+    get_dashboard_summary: EMPTY_DASHBOARD,
+  });
 
   await page.goto("/");
   await expect(page.getByText("Waiting for status updates...")).toBeVisible();
@@ -58,6 +65,7 @@ test("activity status card reacts to status-update events", async ({ page }) => 
 test("greet form shows the backend response", async ({ page }) => {
   await mockTauriIPC(page, {
     get_grouped_data: [],
+    get_dashboard_summary: EMPTY_DASHBOARD,
     greet: "Hello, Autopilot! You've been greeted from Rust!",
   });
 
@@ -67,4 +75,79 @@ test("greet form shows the backend response", async ({ page }) => {
   await page.getByRole("button", { name: "Greet" }).click();
 
   await expect(page.getByText("Hello, Autopilot! You've been greeted from Rust!")).toBeVisible();
+});
+
+test("dashboard stats show the total, active/idle split, comparison and top lists", async ({
+  page,
+}) => {
+  await mockTauriIPC(page, {
+    get_grouped_data: [],
+    get_dashboard_summary: {
+      totalMs: (3 * 60 + 30) * 60_000, // 3h 30m
+      activeMs: 3 * 3600_000, // 3h
+      idleMs: 30 * 60_000, // 30m
+      prevTotalMs: 2 * 3600_000, // 2h → delta +1h 30m
+      topApps: [
+        { name: "Code", totalMs: 2 * 3600_000 },
+        { name: "Firefox", totalMs: 3600_000 },
+        { name: "Chat", totalMs: 50 * 60_000 },
+        { name: "Mail", totalMs: 40 * 60_000 },
+        // 35m, not 30m: the Idle tile also renders "30m" and duplicate
+        // duration strings would break strict-mode locators.
+        { name: "Docs", totalMs: 35 * 60_000 },
+        // Sixth app: past the component's TOP_N = 5 slice.
+        { name: "Notes", totalMs: 20 * 60_000 },
+      ],
+      topCategories: [
+        { name: "Work", totalMs: 2 * 3600_000 },
+        { name: "Uncategorized", totalMs: 3600_000 },
+      ],
+    },
+  });
+
+  await page.goto("/");
+
+  // Total tile with the previous-period comparison.
+  await expect(page.getByText("3h 30m", { exact: true })).toBeVisible();
+  await expect(page.getByText("+1h 30m vs previous period")).toBeVisible();
+  // Active / Idle split tiles.
+  await expect(page.getByText("3h", { exact: true })).toBeVisible();
+  await expect(page.getByText("30m", { exact: true })).toBeVisible();
+  // Top lists.
+  await expect(page.getByText("Top apps")).toBeVisible();
+  await expect(page.getByText("Top categories")).toBeVisible();
+  await expect(page.getByText("Code", { exact: true })).toBeVisible();
+  await expect(page.getByText("Firefox", { exact: true })).toBeVisible();
+  await expect(page.getByText("Chat", { exact: true })).toBeVisible();
+  await expect(page.getByText("Mail", { exact: true })).toBeVisible();
+  await expect(page.getByText("Docs", { exact: true })).toBeVisible();
+  await expect(page.getByText("Work", { exact: true })).toBeVisible();
+  await expect(page.getByText("Uncategorized", { exact: true })).toBeVisible();
+  // The component slices the lists to its top five.
+  await expect(page.getByText("Notes", { exact: true })).toHaveCount(0);
+});
+
+test("dashboard stats show an empty state when nothing was recorded today", async ({ page }) => {
+  await mockTauriIPC(page, {
+    get_grouped_data: [],
+    get_dashboard_summary: EMPTY_DASHBOARD,
+  });
+
+  await page.goto("/");
+
+  await expect(page.getByText("No activity recorded today.")).toBeVisible();
+  await expect(page.getByText("Top apps")).toHaveCount(0);
+});
+
+test("dashboard stats surface backend failures", async ({ page }) => {
+  await mockTauriIPC(page, {
+    get_grouped_data: [],
+    get_dashboard_summary: { __throws: "dashboard exploded" },
+  });
+
+  await page.goto("/");
+
+  // refreshDashboard stores String(err), which is "Error: dashboard exploded".
+  await expect(page.getByText("dashboard exploded")).toBeVisible();
+  await expect(page.getByText("No activity recorded today.")).toHaveCount(0);
 });

@@ -8,7 +8,8 @@ use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, GroupedEntry, IconEntry, Project, Settings, Tag,
+    ActivityEntry, CategorizationRule, Category, DashboardSummary, GroupedEntry, IconEntry,
+    Project, Settings, Tag,
 };
 
 #[tauri::command]
@@ -22,6 +23,23 @@ pub async fn get_grouped_data(
         .map_err(|e| format!("Database lock error: {e}"))?
         .get_grouped_entry(&group_by, start_time, end_time)
         .map_err(|e| format!("Error fetching grouped data: {e}"))
+}
+
+/// Roadmap item 23: everything the dashboard shows for one range — the
+/// total/active/idle split of all recorded time, the previous period of the
+/// same length, and the top apps and categories. Callers compute the range
+/// from *local* day boundaries and pass epoch milliseconds, like
+/// [`get_grouped_data`]; the backend never derives calendar days itself.
+#[tauri::command]
+pub async fn get_dashboard_summary(
+    db: State<'_, DbState>,
+    start_time: i64,
+    end_time: i64,
+) -> Result<DashboardSummary, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_dashboard_summary(start_time, end_time)
+        .map_err(|e| format!("Error fetching dashboard summary: {e}"))
 }
 
 /// Returns icons for apps active in `[start_time, end_time)` (epoch ms).

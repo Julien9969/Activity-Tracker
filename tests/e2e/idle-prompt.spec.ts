@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { emitEvent, mockTauriIPC } from "./helpers";
+import { EMPTY_DASHBOARD, emitEvent, mockTauriIPC } from "./helpers";
 
 // The runtime payload carries RFC3339 strings despite the `Date` type in
 // `ActivityEntry` — exactly what the collector's serde serialization sends.
@@ -74,6 +74,7 @@ test("offers a label prompt on idle→active, never blocks input, and saves the 
   await mockTauriIPC(page, {
     get_grouped_data: [],
     create_manual_entry: 7,
+    get_dashboard_summary: EMPTY_DASHBOARD,
   });
 
   await page.goto("/");
@@ -113,6 +114,7 @@ test("skipping is always possible and creates no entry", async ({ page }) => {
   await mockTauriIPC(page, {
     get_grouped_data: [],
     create_manual_entry: 7,
+    get_dashboard_summary: EMPTY_DASHBOARD,
   });
 
   await page.goto("/");
@@ -125,7 +127,10 @@ test("skipping is always possible and creates no entry", async ({ page }) => {
 });
 
 test("never prompts when no idle segment was observed", async ({ page }) => {
-  await mockTauriIPC(page, { get_grouped_data: [] });
+  await mockTauriIPC(page, {
+    get_grouped_data: [],
+    get_dashboard_summary: EMPTY_DASHBOARD,
+  });
 
   await page.goto("/");
 
@@ -153,6 +158,7 @@ test("queues a second away segment behind the first instead of replacing it", as
   await mockTauriIPC(page, {
     get_grouped_data: [],
     create_manual_entry: 7,
+    get_dashboard_summary: EMPTY_DASHBOARD,
   });
 
   await page.goto("/");
@@ -205,6 +211,7 @@ test("a failed save keeps the banner open, shows the error, and Skip still works
     // Failure injection: the command rejects instead of returning a
     // canned value, exercising the save-error path.
     create_manual_entry: { __throws: "database is locked" },
+    get_dashboard_summary: EMPTY_DASHBOARD,
   });
 
   await page.goto("/");

@@ -29,6 +29,26 @@ pub struct GroupedEntry {
     pub total_ms: i64,
 }
 
+/// Everything the dashboard needs for one time range (roadmap item 23):
+/// the total/active/idle split of **all recorded time** (`active + idle ==
+/// total`, an exact partition — the idle half includes rows that were idle
+/// but had audio playing), the total of the previous period of the same
+/// length for comparison, and the top apps and categories by **tracked**
+/// time — the [`GroupedEntry`] lists use the same predicate as
+/// `get_grouped_data` (idle rows without audio excluded), so they match the
+/// app-usage chart exactly. Rows without a category appear under the name
+/// "Uncategorized" in `top_categories`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummary {
+    pub total_ms: i64,
+    pub active_ms: i64,
+    pub idle_ms: i64,
+    pub prev_total_ms: i64,
+    pub top_apps: Vec<GroupedEntry>,
+    pub top_categories: Vec<GroupedEntry>,
+}
+
 /// A user-visible category with a display colour (roadmap item 16) and a
 /// productivity level (roadmap item 18). Categories are seeded with sensible
 /// defaults on a fresh database and managed through CRUD commands; `color`

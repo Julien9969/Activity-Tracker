@@ -2,8 +2,8 @@ pub mod timeline;
 
 use crate::core::categorize;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, GroupedEntry, Project, Settings, Tag,
-    PRODUCTIVITY_LEVELS,
+    ActivityEntry, CategorizationRule, Category, DashboardSummary, GroupedEntry, Project, Settings,
+    Tag, PRODUCTIVITY_LEVELS,
 };
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
@@ -1964,6 +1964,134 @@ impl Database {
         Ok(entries)
     }
 
+    /// Dashboard summary for `[start_time_ms, end_time_ms)` (roadmap
+    /// item 23). The split counts **all recorded time** —
+    /// `active_ms + idle_ms == total_ms` holds exactly — while `top_apps`
+    /// and `top_categories` reuse the tracked-time predicate of
+    /// [`Self::get_grouped_entry`] (idle rows without audio excluded), so
+    /// the lists match the app-usage chart. `prev_total_ms` totals the
+    /// previous period of the same length, `[start - span, start)`, letting
+    /// the dashboard compare today-so-far against the same elapsed window
+    /// before it. Sessions are clipped to the range exactly like
+    /// [`Self::get_grouped_entry`], so day views stay correct across
+    /// midnight. An empty or inverted range yields zeros and empty lists.
+    pub fn get_dashboard_summary(
+        &self,
+        start_time_ms: i64,
+        end_time_ms: i64,
+    ) -> Result<DashboardSummary, Box<dyn std::error::Error>> {
+        if start_time_ms >= end_time_ms {
+            return Ok(DashboardSummary {
+                total_ms: 0,
+                active_ms: 0,
+                idle_ms: 0,
+                prev_total_ms: 0,
+                top_apps: Vec::new(),
+                top_categories: Vec::new(),
+            });
+        }
+
+        let (total_ms, active_ms, idle_ms) = self.time_split(start_time_ms, end_time_ms)?;
+        let span = end_time_ms - start_time_ms;
+        let (prev_total_ms, _, _) = self.time_split(start_time_ms - span, start_time_ms)?;
+
+        let top_apps = self.get_grouped_entry("app_name", start_time_ms, end_time_ms)?;
+        let top_categories = self.category_breakdown(start_time_ms, end_time_ms)?;
+
+        Ok(DashboardSummary {
+            total_ms,
+            active_ms,
+            idle_ms,
+            prev_total_ms,
+            top_apps,
+            top_categories,
+        })
+    }
+
+    /// Clipped totals of **all** recorded time in `[start, end)` split by
+    /// `is_idle`: `(total, active, idle)`, with `active + idle == total`
+    /// holding exactly. The column has no DEFAULT in the original schema,
+    /// so a hand-edited database could carry a NULL flag: the `CASE` arms
+    /// test `COALESCE(is_idle, FALSE)`, which counts such rows as active,
+    /// so the partition survives any value the column can hold.
+    fn time_split(
+        &self,
+        start_time_ms: i64,
+        end_time_ms: i64,
+    ) -> Result<(i64, i64, i64), Box<dyn std::error::Error>> {
+        if start_time_ms >= end_time_ms {
+            return Ok((0, 0, 0));
+        }
+
+        // Same LEAST/GREATEST clipping and half-open window as
+        // `get_grouped_entry`; one pass yields all three totals.
+        let sql = "SELECT \
+            COALESCE(SUM(LEAST(epoch_ms(end_time), ?) - GREATEST(epoch_ms(start_time), ?)), 0), \
+            COALESCE(SUM(CASE WHEN NOT COALESCE(is_idle, FALSE) \
+                THEN LEAST(epoch_ms(end_time), ?) - GREATEST(epoch_ms(start_time), ?) \
+                ELSE 0 END), 0), \
+            COALESCE(SUM(CASE WHEN COALESCE(is_idle, FALSE) \
+                THEN LEAST(epoch_ms(end_time), ?) - GREATEST(epoch_ms(start_time), ?) \
+                ELSE 0 END), 0) \
+            FROM activityRecords \
+            WHERE epoch_ms(start_time) < ? AND epoch_ms(end_time) > ?";
+        let mut stmt = self.conn.prepare(sql)?;
+        let (total, active, idle) = stmt.query_row(
+            params![
+                end_time_ms,
+                start_time_ms,
+                end_time_ms,
+                start_time_ms,
+                end_time_ms,
+                start_time_ms,
+                end_time_ms,
+                start_time_ms
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok((total, active, idle))
+    }
+
+    /// Activity rows of `[start, end)` grouped by category name (roadmap
+    /// item 23): the tracked-time predicate of
+    /// [`Self::get_grouped_entry`], LEFT JOINed to `categories` so rows
+    /// without a category surface under "Uncategorized" instead of
+    /// disappearing. Clipped to the range like every other aggregation.
+    fn category_breakdown(
+        &self,
+        start_time_ms: i64,
+        end_time_ms: i64,
+    ) -> Result<Vec<GroupedEntry>, Box<dyn std::error::Error>> {
+        if start_time_ms >= end_time_ms {
+            return Ok(Vec::new());
+        }
+
+        let sql = "SELECT COALESCE(c.name, 'Uncategorized') AS name, \
+            SUM(LEAST(epoch_ms(r.end_time), ?) - GREATEST(epoch_ms(r.start_time), ?)) AS total_ms \
+            FROM activityRecords r \
+            LEFT JOIN categories c ON r.category_id = c.id \
+            WHERE epoch_ms(r.start_time) < ? AND epoch_ms(r.end_time) > ? \
+                AND (r.is_idle = 0 OR r.is_audio_playing = 1) \
+            GROUP BY COALESCE(c.name, 'Uncategorized') \
+            ORDER BY total_ms DESC";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params![
+            end_time_ms,
+            start_time_ms,
+            end_time_ms,
+            start_time_ms
+        ])?;
+
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(GroupedEntry {
+                name: row.get(0)?,
+                total_ms: row.get(1)?,
+            });
+        }
+        Ok(entries)
+    }
+
     pub fn get_icon_path_for_process(
         &self,
         process_path: &str,
@@ -3380,6 +3508,276 @@ mod tests {
             .get_grouped_entry("app_name", spring_start, spring_end)
             .unwrap();
         assert_eq!(spring_rows[0].total_ms, 23 * 3600 * 1000);
+    }
+
+    // --- Roadmap item 23: dashboard summary ------------------------------
+
+    #[test]
+    fn dashboard_summary_splits_all_recorded_time() {
+        let (_dir, db) = test_db();
+        // 10 minutes active.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:10:00Z",
+            false,
+        ))
+        .unwrap();
+        // 5 minutes plain idle.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:05:00Z",
+            true,
+        ))
+        .unwrap();
+        // 3 minutes idle with audio: idle for the split, but tracked for
+        // the top lists (see the next test).
+        let mut audio = entry(
+            "Spotify",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T12:03:00Z",
+            true,
+        );
+        audio.is_audio_playing = true;
+        db.insert_activity_entry(&audio).unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let summary = db.get_dashboard_summary(start, end).unwrap();
+
+        assert_eq!(
+            summary.total_ms,
+            18 * 60 * 1000,
+            "the total is all recorded time, idle included"
+        );
+        assert_eq!(summary.active_ms, 10 * 60 * 1000);
+        assert_eq!(summary.idle_ms, 8 * 60 * 1000, "plain idle + audio idle");
+        assert_eq!(
+            summary.active_ms + summary.idle_ms,
+            summary.total_ms,
+            "the split is an exact partition of the total"
+        );
+    }
+
+    #[test]
+    fn dashboard_summary_previous_period_is_the_same_length_window_before() {
+        let (_dir, db) = test_db();
+        // Previous window [10:00, 12:00): 30 minutes active.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        // Current window [12:00, 14:00): 1 h active, 15 m idle.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T13:00:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T13:00:00Z",
+            "2026-01-01T13:15:00Z",
+            true,
+        ))
+        .unwrap();
+
+        let start = ts("2026-01-01T12:00:00Z").timestamp_millis();
+        let end = ts("2026-01-01T14:00:00Z").timestamp_millis();
+        let summary = db.get_dashboard_summary(start, end).unwrap();
+
+        assert_eq!(summary.total_ms, 75 * 60 * 1000);
+        assert_eq!(
+            summary.prev_total_ms,
+            30 * 60 * 1000,
+            "the 2 h window right before the current one"
+        );
+    }
+
+    #[test]
+    fn dashboard_summary_top_apps_and_categories_use_tracked_time() {
+        let (_dir, db) = test_db();
+        // "Focus", not "Work": the initial schema seeds a default "Work"
+        // category, and names are unique.
+        let focus = db
+            .create_category("Focus", "#16a34a", "productive")
+            .unwrap();
+        // Any app containing "code" lands in Focus; inserted entries are
+        // categorized through the same rule path as the collector.
+        db.create_categorization_rule(1, "Code", "", "", focus.id)
+            .unwrap();
+
+        // 20 minutes of Code — categorized "Focus" at insert time.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:20:00Z",
+            false,
+        ))
+        .unwrap();
+        // 5 minutes idle Firefox: no rule, no audio — in neither top list.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:05:00Z",
+            true,
+        ))
+        .unwrap();
+        // 3 minutes idle Spotify with audio: tracked, no rule —
+        // "Uncategorized".
+        let mut audio = entry(
+            "Spotify",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T12:03:00Z",
+            true,
+        );
+        audio.is_audio_playing = true;
+        db.insert_activity_entry(&audio).unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let summary = db.get_dashboard_summary(start, end).unwrap();
+
+        let apps: Vec<(&str, i64)> = summary
+            .top_apps
+            .iter()
+            .map(|g| (g.name.as_str(), g.total_ms))
+            .collect();
+        assert_eq!(
+            apps,
+            vec![("Code", 20 * 60 * 1000), ("Spotify", 3 * 60 * 1000)],
+            "top apps follow the get_grouped_data predicate"
+        );
+        let categories: Vec<(&str, i64)> = summary
+            .top_categories
+            .iter()
+            .map(|g| (g.name.as_str(), g.total_ms))
+            .collect();
+        assert_eq!(
+            categories,
+            vec![("Focus", 20 * 60 * 1000), ("Uncategorized", 3 * 60 * 1000)],
+            "category-less tracked rows surface under Uncategorized"
+        );
+    }
+
+    #[test]
+    fn dashboard_summary_empty_or_inverted_range_is_zeroed() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:10:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        for (s, e) in [(start, start), (start + 1000, start)] {
+            let summary = db.get_dashboard_summary(s, e).unwrap();
+            assert_eq!(summary.total_ms, 0);
+            assert_eq!(summary.active_ms, 0);
+            assert_eq!(summary.idle_ms, 0);
+            assert_eq!(summary.prev_total_ms, 0);
+            assert!(summary.top_apps.is_empty());
+            assert!(summary.top_categories.is_empty());
+        }
+    }
+
+    #[test]
+    fn dashboard_summary_clips_sessions_across_midnight() {
+        let (_dir, db) = test_db();
+        // Dec 31 23:00 -> Jan 1 01:00: one hour belongs to each side of the
+        // window's start, so the session is clipped on both sides.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2025-12-31T23:00:00Z",
+            "2026-01-01T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let today_start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let today_end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let summary = db.get_dashboard_summary(today_start, today_end).unwrap();
+
+        assert_eq!(
+            summary.total_ms,
+            60 * 60 * 1000,
+            "only the 00:00–01:00 part falls in today's window"
+        );
+        assert_eq!(
+            summary.prev_total_ms,
+            60 * 60 * 1000,
+            "the 23:00–00:00 part lands in the previous period"
+        );
+    }
+
+    #[test]
+    fn dashboard_summary_today_so_far_compares_the_window_before_midnight() {
+        let (_dir, db) = test_db();
+        // 4 h yesterday 10:00–14:00 …
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2025-12-31T10:00:00Z",
+            "2025-12-31T14:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // … and 2 h today 00:00–02:00.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T02:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        // Today so far: [00:00, 14:00), span 14 h → the previous period is
+        // [yesterday 10:00, yesterday 24:00), *not* yesterday 00:00–14:00.
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-01T14:00:00Z").timestamp_millis();
+        let summary = db.get_dashboard_summary(start, end).unwrap();
+
+        assert_eq!(summary.total_ms, 2 * 3_600_000);
+        assert_eq!(
+            summary.prev_total_ms,
+            4 * 3_600_000,
+            "the 14 h window right before today's midnight"
+        );
+    }
+
+    #[test]
+    fn dashboard_summary_partition_survives_a_null_is_idle_flag() {
+        let (_dir, db) = test_db();
+        // Hand-crafted row: `is_idle` has no DEFAULT in the original
+        // schema, so a NULL flag is possible outside the app's write path.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:30:00',
+                    'mystery', 'C:\\Program Files\\Mystery\\mystery.exe', 'Mystery', NULL, false, NULL, 1, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let summary = db.get_dashboard_summary(start, end).unwrap();
+
+        assert_eq!(summary.total_ms, 30 * 60 * 1000);
+        assert_eq!(summary.active_ms, 30 * 60 * 1000, "NULL counts as active");
+        assert_eq!(summary.idle_ms, 0);
+        assert_eq!(
+            summary.active_ms + summary.idle_ms,
+            summary.total_ms,
+            "the partition is exact whatever the flag holds"
+        );
     }
 
     #[test]
