@@ -49,7 +49,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: rules match on app/process/title with priority ordering (unit tests); a backfill applies rules to existing rows (temp-DB test); new entries are categorized on insert (test).
 - [x] 18. Productivity level per category (productive, neutral, distracting)
   - Accept: level is stored per category and readable through commands (test).
-- [ ] 19. Projects and tags
+- [x] 19. Projects and tags
   - Accept: projects/tags CRUD with many-to-many linking to entries/categories (temp-DB tests); filtering by tag works (test).
 - [ ] 20. Manual time entries and editing of recorded entries
   - Accept: manually created entries are flagged and never overwritten by the collector (test); editing an entry persists (test).

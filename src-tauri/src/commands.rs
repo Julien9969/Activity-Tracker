@@ -6,7 +6,9 @@ use tracing::info;
 use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
-use crate::shared::structs::{CategorizationRule, Category, GroupedEntry, IconEntry, Settings};
+use crate::shared::structs::{
+    ActivityEntry, CategorizationRule, Category, GroupedEntry, IconEntry, Project, Settings, Tag,
+};
 
 #[tauri::command]
 pub async fn get_grouped_data(
@@ -239,18 +241,8 @@ pub async fn delete_category(db: State<'_, DbState>, id: i64) -> Result<(), Stri
         .map_err(|e| category_error(id, "deleting", e))
 }
 
-/// Maps a category CRUD error to a readable message. A missing id must not
-/// surface as a bare "Query returned no rows"; duplicate names are already
-/// friendly errors produced by the database layer's pre-checks.
 fn category_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
-    let is_no_rows = e
-        .downcast_ref::<duckdb::Error>()
-        .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows));
-    if is_no_rows {
-        format!("Category {id} does not exist")
-    } else {
-        format!("Error {action} category: {e}")
-    }
+    entity_error("Category", id, action, e)
 }
 
 /// Roadmap item 17: all categorization rules in matching order (lowest
@@ -340,12 +332,233 @@ pub async fn backfill_categorization(db: State<'_, DbState>) -> Result<usize, St
 /// returned no rows"; invalid rules are already friendly errors produced by
 /// the database layer's validation.
 fn rule_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
+    entity_error("Rule", id, action, e)
+}
+
+// ---------------------------------------------------------------------
+// Projects and tags (roadmap item 19)
+// ---------------------------------------------------------------------
+
+/// Roadmap item 19: all projects in id order.
+#[tauri::command]
+pub async fn get_projects(db: State<'_, DbState>) -> Result<Vec<Project>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_projects()
+        .map_err(|e| format!("Error loading projects: {e}"))
+}
+
+/// Roadmap item 19: creates a project. Fails when the name is already in
+/// use (pre-checked in the database layer).
+#[tauri::command]
+pub async fn create_project(db: State<'_, DbState>, name: String) -> Result<Project, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .create_project(&name)
+        .map_err(|e| format!("Error creating project: {e}"))
+}
+
+/// Roadmap item 19: renames a project. Its links survive untouched.
+#[tauri::command]
+pub async fn update_project(db: State<'_, DbState>, id: i64, name: String) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .update_project(id, &name)
+        .map_err(|e| entity_error("Project", id, "updating", e))
+}
+
+/// Roadmap item 19: deletes a project and the links pointing at it.
+/// Entries and categories survive — deleting a project never deletes
+/// recorded time.
+#[tauri::command]
+pub async fn delete_project(db: State<'_, DbState>, id: i64) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .delete_project(id)
+        .map_err(|e| entity_error("Project", id, "deleting", e))
+}
+
+/// Roadmap item 19: all tags in id order.
+#[tauri::command]
+pub async fn get_tags(db: State<'_, DbState>) -> Result<Vec<Tag>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_tags()
+        .map_err(|e| format!("Error loading tags: {e}"))
+}
+
+/// Roadmap item 19: creates a tag. Fails when the name is already in use.
+#[tauri::command]
+pub async fn create_tag(db: State<'_, DbState>, name: String) -> Result<Tag, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .create_tag(&name)
+        .map_err(|e| format!("Error creating tag: {e}"))
+}
+
+/// Roadmap item 19: renames a tag. Its links survive untouched.
+#[tauri::command]
+pub async fn update_tag(db: State<'_, DbState>, id: i64, name: String) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .update_tag(id, &name)
+        .map_err(|e| entity_error("Tag", id, "updating", e))
+}
+
+/// Roadmap item 19: deletes a tag and every link pointing at it. Entries
+/// and categories survive.
+#[tauri::command]
+pub async fn delete_tag(db: State<'_, DbState>, id: i64) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .delete_tag(id)
+        .map_err(|e| entity_error("Tag", id, "deleting", e))
+}
+
+/// Roadmap item 19: an entry's projects, in id order.
+#[tauri::command]
+pub async fn get_entry_projects(
+    db: State<'_, DbState>,
+    entry_id: i64,
+) -> Result<Vec<Project>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_entry_projects(entry_id)
+        .map_err(|e| entity_error("Entry", entry_id, "loading", Box::new(e)))
+}
+
+/// Roadmap item 19: replaces an entry's projects with exactly
+/// `project_ids` (full-set-replace, de-duplicated). Fails when the entry
+/// or one of the projects does not exist, leaving the current links
+/// untouched.
+#[tauri::command]
+pub async fn set_entry_projects(
+    db: State<'_, DbState>,
+    entry_id: i64,
+    project_ids: Vec<i64>,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .set_entry_projects(entry_id, &project_ids)
+        .map_err(|e| entity_error("Entry", entry_id, "setting projects for", e))
+}
+
+/// Roadmap item 19: an entry's tags, in id order.
+#[tauri::command]
+pub async fn get_entry_tags(db: State<'_, DbState>, entry_id: i64) -> Result<Vec<Tag>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_entry_tags(entry_id)
+        .map_err(|e| entity_error("Entry", entry_id, "loading", Box::new(e)))
+}
+
+/// Roadmap item 19: replaces an entry's tags with exactly `tag_ids`
+/// (full-set-replace, de-duplicated). Same failure behaviour as
+/// `set_entry_projects`.
+#[tauri::command]
+pub async fn set_entry_tags(
+    db: State<'_, DbState>,
+    entry_id: i64,
+    tag_ids: Vec<i64>,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .set_entry_tags(entry_id, &tag_ids)
+        .map_err(|e| entity_error("Entry", entry_id, "setting tags for", e))
+}
+
+/// Roadmap item 19: a category's projects, in id order.
+#[tauri::command]
+pub async fn get_category_projects(
+    db: State<'_, DbState>,
+    category_id: i64,
+) -> Result<Vec<Project>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_category_projects(category_id)
+        .map_err(|e| entity_error("Category", category_id, "loading", Box::new(e)))
+}
+
+/// Roadmap item 19: replaces a category's projects with exactly
+/// `project_ids`. Same failure behaviour as `set_entry_projects`.
+#[tauri::command]
+pub async fn set_category_projects(
+    db: State<'_, DbState>,
+    category_id: i64,
+    project_ids: Vec<i64>,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .set_category_projects(category_id, &project_ids)
+        .map_err(|e| entity_error("Category", category_id, "setting projects for", e))
+}
+
+/// Roadmap item 19: a category's tags, in id order.
+#[tauri::command]
+pub async fn get_category_tags(
+    db: State<'_, DbState>,
+    category_id: i64,
+) -> Result<Vec<Tag>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_category_tags(category_id)
+        .map_err(|e| entity_error("Category", category_id, "loading", Box::new(e)))
+}
+
+/// Roadmap item 19: replaces a category's tags with exactly `tag_ids`.
+/// Same failure behaviour as `set_entry_projects`.
+#[tauri::command]
+pub async fn set_category_tags(
+    db: State<'_, DbState>,
+    category_id: i64,
+    tag_ids: Vec<i64>,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .set_category_tags(category_id, &tag_ids)
+        .map_err(|e| entity_error("Category", category_id, "setting tags for", e))
+}
+
+/// Roadmap item 19: every entry carrying `tag_id`, oldest first — the
+/// "filtering by tag works" acceptance criterion. A tag without links
+/// (or a deleted one) matches nothing.
+#[tauri::command]
+pub async fn get_entries_for_tag(
+    db: State<'_, DbState>,
+    tag_id: i64,
+) -> Result<Vec<ActivityEntry>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .entries_for_tag(tag_id)
+        .map_err(|e| format!("Error loading tagged entries: {e}"))
+}
+
+/// Roadmap item 19: every entry's stable id, oldest first — the UI's
+/// handle for asking which entries carry which tags. `ActivityEntry`
+/// itself stays id-free: its shape is frozen by the CSV/JSON export.
+#[tauri::command]
+pub async fn get_all_entry_ids(db: State<'_, DbState>) -> Result<Vec<i64>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .all_entry_ids()
+        .map_err(|e| format!("Error loading entry ids: {e}"))
+}
+
+/// Maps a CRUD error for any entity to a readable message: a missing id
+/// must never surface as a bare "Query returned no rows" (the database
+/// layer signals one with [`duckdb::Error::QueryReturnedNoRows`]); anything
+/// else keeps the original text, which for pre-check violations is already
+/// friendly ("Project name \"x\" is already in use"). `label` is the
+/// capitalized entity name — "Category", "Rule", "Project", "Tag", "Entry"
+/// — and the action message uses its lowercased form ("Error updating
+/// category: …").
+fn entity_error(label: &str, id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
     let is_no_rows = e
         .downcast_ref::<duckdb::Error>()
         .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows));
     if is_no_rows {
-        format!("Rule {id} does not exist")
+        format!("{label} {id} does not exist")
     } else {
-        format!("Error {action} rule: {e}")
+        format!("Error {action} {}: {e}", label.to_lowercase())
     }
 }

@@ -846,6 +846,96 @@ without asking, with the reason.
   sets a level to `"productive"` before rolling the bookkeeping back and
   asserts it survives the retried v5.
 
+## Projects and tags (roadmap item 19)
+
+- **Migration v6: `activityRecords.id` + four link tables, no foreign
+  keys** — `ALTER TABLE ADD COLUMN id INTEGER`, then
+  `UPDATE activityRecords SET id = rowid WHERE id IS NULL` (this
+  assignment works on the bundled DuckDB build, empirically verified),
+  then `CREATE TABLE IF NOT EXISTS` for `projects`, `tags`,
+  `entry_projects`, `entry_tags`, `category_projects` and `category_tags`,
+  with the bookkeeping row last so a retry is safe. The link tables
+  deliberately carry **no PKs and no FKs**: a constraint violation poisons
+  the connection on this build (later statements hang or fail with
+  `resource deadlock`), so every integrity rule is a COUNT pre-check
+  before any write instead — the same discipline as items 16–18. The
+  schema has no FKs anywhere for the same reason.
+- **Entry ids are unique among live entries, handed out as MAX(id) + 1,
+  and may restart after a delete-all** — chosen over a persisted counter
+  table or a sequence because the property that actually matters is
+  "no link row outlives its entry", and every deletion path already
+  enforces it: link rows are deleted **before** the entries they point
+  at (subquery-first order), so a recycled id can never inherit links.
+  A counter table would add schema surface and a second write per insert
+  for a guarantee the deletion order already gives; the v6 migration
+  backfill and the reuse test pin the behaviour.
+- **`ActivityEntry` stays frozen — no `id` field** — the struct's shape
+  is the export contract (export.rs builds CSV/JSON field by field) and
+  the frontend payload. Entry identity for the link API is exposed
+  separately through `all_entry_ids()` (ordered by `start_time, id`)
+  rather than by widening the entry struct.
+- **Projects and tags have independent name spaces** — uniqueness is
+  per table, so a tag may carry the name a project already uses (and
+  vice versa). Cross-entity name collisions are not conflicts; only
+  same-table duplicates are rejected with
+  `Project name "…" is already in use` / `Tag name "…" is already in
+  use`.
+- **The roadmap's "linking to entries/categories" is applied uniformly** —
+  four link tables (`entry_projects`, `entry_tags`, `category_projects`,
+  `category_tags`), one private `set_links` helper parameterised by
+  table/column names (interpolated from internal constants only, never
+  user input), and symmetric get/set commands for all four.
+- **`set_*` replaces the full set** — de-duplicated in first-seen order,
+  an empty list clears, and every target id is COUNT-pre-checked
+  **before** any write: a failed set leaves the owner's old links
+  intact and the connection unpolluted. Unknown targets fail with
+  `"{table} id {id} does not exist"`; unknown owners fail the
+  no-rows way, which the command layer maps to
+  `"{Entity} {id} does not exist"`.
+- **Deletion cleans up exactly its own links, on both sides** —
+  `delete_category` clears the category's project/tag links;
+  `delete_project` removes its `entry_projects` **and**
+  `category_projects` rows; `delete_tag` removes its `entry_tags` **and**
+  `category_tags` rows — while entries and categories survive. The
+  category-side cleanup is not cosmetic: ids are reused via `MAX(id)+1`
+  once a table empties, so a dangling `category_projects` row would
+  silently re-link the category to the next project that inherits the
+  old id (and the live-filtered getters would display it as a real
+  link). All four entry-deletion paths (`delete_all_entries`,
+  `delete_entries_between`, `delete_entries_for_app`,
+  `purge_entries_older_than`) remove link rows via `WHERE entry_id IN
+  (SELECT id FROM activityRecords WHERE <same predicate>)` before the
+  entry DELETE.
+- **List-with-links filters in Rust** — `list_entry_projects` & co. read
+  the linked ids, then filter the full `list_projects()`/`list_tags()`
+  (already `ORDER BY id`). These are small tables; fixed-text SQL plus
+  an in-memory `contains` keeps the query surface free of dynamic SQL
+  and returns read-backs in id order regardless of set order.
+- **`entity_error` is shared** — the category and rule error mappers
+  collapsed into one `entity_error(label, id, action, e)`, used by the
+  12 item-19 commands that take an entity id, so every missing-entity
+  IPC error reads `"{entity} {id} does not exist"`. The 6 id-less
+  commands (`get_projects`, `create_project`, `get_tags`, `create_tag`,
+  `get_entries_for_tag`, `get_all_entry_ids`) have no missing-entity
+  case and surface their errors directly.
+- **Tests** — a hand-built v5-era database (8-column entries, categorised
+  categories, bookkeeping 1–5) opens as v6 with unique backfilled ids,
+  links working on them immediately and fresh inserts continuing the
+  sequence; CRUD covers the independent name spaces, same-table
+  duplicates and missing ids; the linking test covers many-to-many in
+  both directions, full-set replacement, de-duplication, empty-clears,
+  unknown targets leaving old links intact, unknown owners, and deletes
+  removing exactly their own links — asserted with **raw** link-row
+  counts (the live-filtered getters hide rows pointing at deleted
+  entities), including the id-reuse scenario: after a project is
+  deleted and its id reused by a new project, the old category link is
+  provably gone; tag filtering returns exactly the linked entries
+  oldest-first; the entry-deletion test counts raw link rows (the public
+  API cannot see links of entries that no longer exist) and proves the
+  recycled id after a delete-all inherits nothing; the category-deletion
+  test links a project and a tag, deletes the category, and raw-counts
+  both link tables to zero while the entities survive.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
