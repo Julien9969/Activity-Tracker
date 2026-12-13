@@ -24,6 +24,12 @@ export type Settings = {
    * tick count as active (videos, calls) — roadmap item 8.
    */
   fullscreenAndAudioCountAsActive: boolean;
+  /**
+   * Data retention in days — roadmap item 13. Rows whose session ended more
+   * than this many days ago are purged when the app starts and when settings
+   * are saved. 0 keeps everything forever (the default).
+   */
+  retentionDays: number;
 };
 
 /** Matches `Settings::default()` in Rust — the document a fresh database returns. */
@@ -34,6 +40,7 @@ export const DEFAULT_SETTINGS: Settings = {
   excludedTitlePatterns: [],
   recordWindowTitles: true,
   fullscreenAndAudioCountAsActive: false,
+  retentionDays: 0,
 };
 
 /** Reads the persisted settings (defaults on a database that never saved). */

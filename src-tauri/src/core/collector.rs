@@ -310,6 +310,17 @@ pub async fn run_collector(app: AppHandle) {
     let mut ticker = interval(Duration::from_secs(5));
     let mut was_paused = false;
 
+    // Roadmap item 13: enforce the retention period once at startup,
+    // before the first tick. Settings and purge failures are logged and
+    // swallowed — a retention problem must never stop the collector.
+    {
+        let store = db.lock().unwrap_or_else(|e| e.into_inner());
+        match store.settings() {
+            Ok(settings) => store.purge_if_retention_configured(&settings),
+            Err(e) => error!("Error reading settings for retention purge: {e}"),
+        }
+    }
+
     loop {
         ticker.tick().await;
 

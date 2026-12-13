@@ -30,6 +30,10 @@
   let excludedTitlePatterns = $state<string[]>([]);
   let recordWindowTitles = $state(true);
   let mediaCountsAsActive = $state(false);
+  // Data retention in days (roadmap item 13): mirror of the backend
+  // `retentionDays`, kept as a string so an empty input can mean "off"
+  // (0 = keep everything). Parsed in currentSettings().
+  let retentionInput = $state("0");
 
   // Inline "add" flows for the exclusion lists (roadmap item 10): clicking
   // the add button reveals a text input; Enter (or the confirm button)
@@ -55,6 +59,7 @@
     excludedTitlePatterns = [...settings.excludedTitlePatterns];
     recordWindowTitles = settings.recordWindowTitles;
     mediaCountsAsActive = settings.fullscreenAndAudioCountAsActive;
+    retentionInput = String(settings.retentionDays);
   }
 
   function currentSettings(): Settings {
@@ -65,6 +70,10 @@
       excludedTitlePatterns: [...excludedTitlePatterns],
       recordWindowTitles,
       fullscreenAndAudioCountAsActive: mediaCountsAsActive,
+      // Blank, invalid or negative input means "off" (0 = keep forever).
+      // Number() (not parseInt) so "1e5" is 100000, not 1; floor so "3.7"
+      // is 3 whole days; || 0 turns NaN (invalid text) into 0.
+      retentionDays: Math.max(0, Math.floor(Number(retentionInput) || 0)),
     };
   }
 
@@ -517,6 +526,21 @@
               <h3 class="font-semibold">Data Management</h3>
               <div class="flex gap-2">
                 <Button variant="outline" class="flex-1">Export Data</Button>
+              </div>
+              <div class="space-y-1.5">
+                <Input
+                  class="h-8 w-24"
+                  type="number"
+                  min="0"
+                  aria-label="Data retention (days)"
+                  bind:value={retentionInput}
+                />
+                <p class="text-muted-foreground">
+                  Data retention in days. Activity rows whose session ended
+                  more than this many days ago are purged when the app starts
+                  and when settings are saved. 0 or empty keeps all data
+                  forever.
+                </p>
               </div>
               <p class="text-muted-foreground">
                 Deleting is permanent. Every mode asks for an explicit
