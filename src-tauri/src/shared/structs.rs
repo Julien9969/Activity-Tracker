@@ -29,6 +29,19 @@ pub struct GroupedEntry {
     pub total_ms: i64,
 }
 
+/// A user-visible category with a display colour (roadmap item 16).
+/// Categories are seeded with sensible defaults on a fresh database and
+/// managed through CRUD commands; `color` is a `#rrggbb` string the UI can
+/// use directly. Linking entries to categories arrives with roadmap items
+/// 17 and 19 — this type is the storage/IPC shape they build on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Category {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+}
+
 /// Application settings, persisted as a single JSON document in the
 /// `app_settings` table (roadmap item 6). `#[serde(default)]` on the struct
 /// means a document saved by an older version that lacks a field falls back

@@ -638,6 +638,67 @@ without asking, with the reason.
   explicit confirmation) and no roadmap item asks for it yet; the commands
   are the IPC surface a later item can build on.
 
+## Categories (roadmap item 16)
+
+- **Storage is a dedicated `categories` table added by migration v3** —
+  `id INTEGER PRIMARY KEY`, `name TEXT NOT NULL UNIQUE`, `color TEXT NOT
+  NULL` (an `#rrggbb` string the frontend can use directly), with the
+  version-3 bookkeeping INSERT written last, following the same
+  idempotent-migration discipline as v1/v2. `name` is UNIQUE because
+  duplicate names would make the categorization rules (item 17) and the
+  future UI ambiguous.
+- **Defaults are seeded once, per id, and never resurrected** —
+  `DEFAULT_CATEGORIES` (Work, Meetings, Communication, Learning, Personal,
+  Other, fixed ids 1–6) is inserted only when its id is missing, so a
+  crash between the seed INSERTs and the bookkeeping row retries safely.
+  Once the version row exists, migrate_v3 never runs again, so defaults a
+  user later deletes are not re-created on re-open (pinned by test).
+- **DuckDB has no auto-increment → ids via `MAX(id) + 1`** —
+  `create_category` computes the next free id and inserts under the same
+  lock hold; all database access is already serialized behind the single
+  `Mutex<Database>`, so the read-then-insert is race-free without extra
+  machinery. A deleted id can be reused by the next create; that is
+  harmless today because nothing references category ids yet — linking
+  arrives with items 17/19, and if those add foreign keys the id-reuse
+  semantics get revisited there.
+- **Missing ids fail loudly** — `update_category`/`delete_category` run
+  `require_category` first; `query_row` on no rows is exactly
+  `duckdb::Error::QueryReturnedNoRows`, which the command layer maps to
+  "Category {id} does not exist". A stale id can never silently update
+  or delete nothing (pinned by `matches!` in the CRUD test).
+- **No UI in this item** — the acceptance criteria are test-only
+  ("seeded on a fresh DB (test)", "CRUD + colors"), so categories ship as
+  four registered commands (`get_categories`, `create_category`,
+  `update_category`, `delete_category`) and the `Category` IPC type.
+  Managing them in the UI and applying them to entries comes with items
+  17–19; this item's CRUD deliberately leaves activity entries untouched.
+- **Duplicate names are rejected by a pre-check, never by the UNIQUE
+  constraint** — empirical discovery while writing this item's tests: on
+  DuckDB 1.4.4 a statement that fails on a constraint **poisons the
+  connection**. After one duplicate-name INSERT was rejected, every later
+  statement on that same connection either hung forever (CPU-spinning
+  busy-wait, even a completely valid INSERT) or intermittently failed with
+  `resource deadlock would occur` (seen in a parallel test run). Marker
+  bisect pinned it to the failed statement, not the wrapper: duckdb-rs'
+  execute path is standard and the error text comes from the compiled
+  DuckDB C++ library. So `create_category`/`update_category` check name
+  availability first (`SELECT COUNT(*) > 0 … WHERE name = ?1`, plus
+  `AND id != ?2` on update) and return a friendly
+  `Category name "…" is already in use` before any write. The UNIQUE
+  constraint stays in the schema as a safety net the API cannot reach.
+  All other write paths were audited against the same hazard:
+  `upsert_icon_entry`/`set_settings` use update-then-insert-if-missing
+  under the mutex (PK violations unreachable) and migration INSERTs are
+  guarded by existence/version checks. The boxed-error returns
+  (`Box<dyn std::error::Error>`, the codebase's established pattern) carry
+  the friendly message, which also resolves the review nit about raw
+  DuckDB error text on duplicates.
+- **Remaining input validation is deferred to items 17/19** (review nits,
+  considered and declined): an empty name or an arbitrary colour string is
+  still accepted. The acceptance criterion is CRUD + colours at the
+  storage/IPC layer, and the places that genuinely need validation — the
+  rules engine (17) and the UI (19) — are where a friendly error belongs.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
