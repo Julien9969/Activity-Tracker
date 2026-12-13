@@ -6,6 +6,21 @@ import type { DateRange } from "bits-ui";
 export type GroupedEntry = { name: string; totalMs: number };
 export type ChartItem = { app: string; duration: number; color: string };
 
+/**
+ * Mirrors the Rust `DashboardSummary` (camelCase over IPC). `totalMs` is
+ * all recorded time (`activeMs + idleMs == totalMs`); `prevTotalMs` is the
+ * total of the previous period of the same length; the top lists use the
+ * tracked-time predicate of `get_grouped_data`, so they match the chart.
+ */
+export type DashboardSummary = {
+    totalMs: number;
+    activeMs: number;
+    idleMs: number;
+    prevTotalMs: number;
+    topApps: GroupedEntry[];
+    topCategories: GroupedEntry[];
+};
+
 // TODO should assign per apps (maybe generate using app name hash)
 const CHART_COLORS = [
     "var(--chart-1)",
@@ -28,6 +43,12 @@ export const totalMinutes = writable(0);
 export const isLoading = writable(true);
 export const error = writable("");
 export const rangeLabel = writable("");
+
+// Dashboard (roadmap item 23) keeps its own stores: the donut range and the
+// dashboard's fixed "today" range fail and load independently.
+export const dashboard = writable<DashboardSummary | null>(null);
+export const dashboardLoading = writable(true);
+export const dashboardError = writable("");
 
 /**
  * First millisecond of `date`'s local day. Built from local calendar getters,
@@ -150,4 +171,60 @@ export function stopAutoRefresh(): void {
 
     clearInterval(refreshTimer);
     refreshTimer = null;
+}
+
+/**
+ * The dashboard's fixed "today" window: local midnight up to `now`
+ * (roadmap item 23). DST-correct via {@link toStartOfDay}; at exactly
+ * midnight the window is empty, which the backend answers with zeros. The
+ * previous period of the same length is derived by the backend from this
+ * window, so the frontend only ever sends the current one.
+ */
+export function todayRange(now: Date): { startMs: number; endMs: number } {
+    return { startMs: toStartOfDay(now).getTime(), endMs: now.getTime() };
+}
+
+export async function refreshDashboard(now: Date = new Date()): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const { startMs, endMs } = todayRange(now);
+    dashboardLoading.set(true);
+    dashboardError.set("");
+
+    try {
+        const summary = await invoke<DashboardSummary>("get_dashboard_summary", {
+            startTime: startMs,
+            endTime: endMs,
+        });
+        dashboard.set(summary);
+    } catch (err) {
+        dashboardError.set(String(err));
+    } finally {
+        dashboardLoading.set(false);
+    }
+}
+
+let dashboardRefreshTimer: number | null = null;
+
+/**
+ * Periodic dashboard refresh, owned by the dashboard component (the donut
+ * has its own timer via {@link startAutoRefresh} — the two ranges and
+ * failure modes are independent).
+ */
+export function startDashboardAutoRefresh(intervalMs = 60 * 1000): () => void {
+    if (typeof window === "undefined") return stopDashboardAutoRefresh;
+
+    stopDashboardAutoRefresh();
+    dashboardRefreshTimer = window.setInterval(() => {
+        void refreshDashboard();
+    }, intervalMs);
+
+    return stopDashboardAutoRefresh;
+}
+
+export function stopDashboardAutoRefresh(): void {
+    if (dashboardRefreshTimer === null) return;
+
+    clearInterval(dashboardRefreshTimer);
+    dashboardRefreshTimer = null;
 }

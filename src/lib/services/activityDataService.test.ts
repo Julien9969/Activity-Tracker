@@ -4,16 +4,23 @@ import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   chartData,
+  dashboard,
+  dashboardError,
+  dashboardLoading,
   error,
   isLoading,
+  refreshDashboard,
   refreshData,
   selectedRange,
+  todayRange,
   toEndOfDay,
   toStartOfDay,
   totalMinutes,
+  type DashboardSummary,
 } from "./activityDataService";
 
 type GroupedDataArgs = { groupBy: string; startTime: number; endTime: number };
+type DashboardArgs = { startTime: number; endTime: number };
 
 function selectDay(year: number, month: number, day: number) {
   const day1 = new CalendarDate(year, month, day);
@@ -25,6 +32,9 @@ beforeEach(() => {
   totalMinutes.set(0);
   error.set("");
   isLoading.set(true);
+  dashboard.set(null);
+  dashboardError.set("");
+  dashboardLoading.set(true);
   selectDay(2026, 1, 15);
 });
 
@@ -155,5 +165,97 @@ describe("local day boundaries (DST)", () => {
     expect(calls).toHaveLength(1);
     // Exclusive end: the fall-back day query spans its full real 25 h.
     expect(calls[0].args.endTime - calls[0].args.startTime).toBe(25 * HOUR);
+  });
+});
+
+// Roadmap item 23: the dashboard's fixed "today" window and refresh path.
+describe("refreshDashboard", () => {
+  const summary: DashboardSummary = {
+    totalMs: (3 * 60 + 30) * 60_000,
+    activeMs: 3 * 3600_000,
+    idleMs: 30 * 60_000,
+    prevTotalMs: 2 * 3600_000,
+    topApps: [{ name: "Code", totalMs: 2 * 3600_000 }],
+    topCategories: [{ name: "Work", totalMs: 2 * 3600_000 }],
+  };
+
+  it("queries the window from local midnight up to the given now", async () => {
+    const calls: Array<{ cmd: string; args: DashboardArgs }> = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as DashboardArgs });
+      return summary;
+    });
+
+    await refreshDashboard(new Date(2026, 0, 15, 14, 30));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_dashboard_summary");
+    const start = new Date(calls[0].args.startTime);
+    expect([
+      start.getFullYear(),
+      start.getMonth(),
+      start.getDate(),
+      start.getHours(),
+      start.getMinutes(),
+      start.getSeconds(),
+    ]).toEqual([2026, 0, 15, 0, 0, 0]);
+    expect(calls[0].args.endTime).toBe(new Date(2026, 0, 15, 14, 30).getTime());
+
+    expect(get(dashboard)).toEqual(summary);
+    expect(get(dashboardLoading)).toBe(false);
+    expect(get(dashboardError)).toBe("");
+  });
+
+  it("surfaces backend failures in the dashboard error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshDashboard(new Date(2026, 0, 15, 12, 0));
+
+    expect(get(dashboardError)).toContain("db exploded");
+    expect(get(dashboard)).toBeNull();
+    expect(get(dashboardLoading)).toBe(false);
+  });
+});
+
+describe("todayRange", () => {
+  const HOUR = 3_600_000;
+
+  it("spans local midnight to now on an ordinary day", () => {
+    const { startMs, endMs } = todayRange(new Date(2026, 0, 15, 14, 30));
+    const start = new Date(startMs);
+    expect([start.getFullYear(), start.getMonth(), start.getDate()]).toEqual([
+      2026,
+      0,
+      15,
+    ]);
+    expect([start.getHours(), start.getMinutes(), start.getSeconds()]).toEqual([
+      0,
+      0,
+      0,
+    ]);
+    expect(endMs - startMs).toBe(14 * HOUR + 30 * 60_000);
+  });
+
+  it("anchors on the real DST-correct local midnight", () => {
+    // Europe/Paris fall-back: local midnight Oct 26 -> Oct 27 is 25 h. The
+    // clock strikes 02:00 twice, so local noon on Oct 26 is 13 h of real
+    // time after local midnight even though the clock shows only 12 h.
+    const { startMs, endMs } = todayRange(new Date(2025, 9, 26, 12, 0));
+    expect(endMs - startMs).toBe(13 * HOUR);
+    expect(toStartOfDay(new Date(2025, 9, 27)).getTime() - startMs).toBe(
+      25 * HOUR
+    );
+  });
+
+  it("spans the short spring-forward day", () => {
+    // Europe/Paris spring-forward: Mar 30 2025 has 23 h — local noon is
+    // 11 h of real time after local midnight.
+    const { startMs, endMs } = todayRange(new Date(2025, 2, 30, 12, 0));
+    expect(endMs - startMs).toBe(11 * HOUR);
+    expect(toStartOfDay(new Date(2025, 2, 31)).getTime() - startMs).toBe(
+      23 * HOUR
+    );
   });
 });

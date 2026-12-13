@@ -60,7 +60,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
 
 ## M4. Views and reports
 
-- [ ] 23. Dashboard: today's total, active vs idle, top apps and categories, comparison with the previous period
+- [x] 23. Dashboard: today's total, active vs idle, top apps and categories, comparison with the previous period
   - Accept: dashboard renders from `get_grouped_data`-backed real queries (temp-DB tests for the queries; E2E with mocked IPC proves rendering); previous-period comparison is computed and shown.
 - [ ] 24. Timeline built from recorded activity, with zoom, filters and details
   - Accept: fake timeline data is removed; the timeline renders sessions from backend queries (temp-DB test for the query, E2E for rendering); zoom/filter/details work (E2E).

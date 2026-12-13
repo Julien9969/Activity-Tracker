@@ -1080,6 +1080,44 @@ without asking, with the reason.
   wins when a title mentions several.
 - **No new dependencies** — pure string logic on the standard library.
 
+## Dashboard (roadmap item 23)
+
+- **"Today" total is all recorded time; the donut is tracked time** — the
+  dashboard tiles form an exact partition: `active_ms + idle_ms == total_ms`,
+  with active = `is_idle = 0` and idle = `is_idle = 1` (including rows that
+  were idle while audio played). The donut keeps `get_grouped_data`'s
+  tracked-time predicate (`is_idle = 0 OR is_audio_playing = 1`), so the
+  dashboard total and the donut center total deliberately differ — they are
+  different metrics, and this entry records that so the divergence is not
+  mistaken for a bug. The exact split keeps the three tiles self-consistent;
+  folding audio-playing idle rows into the idle half preserves the partition.
+- **Previous period = the same-length window immediately before** — computed
+  in the backend inside the same call: `[start - span, start)` where
+  `span = end - start`. For today-so-far (end = now) that is the same number
+  of hours ending at today's midnight: at 14:30 the comparison window is
+  yesterday 09:30 → 24:00, *not* yesterday 00:00 → 14:30. One command, no
+  calendar logic in JavaScript, and the backend never derives calendar days
+  itself (callers pass epoch ms, like `get_grouped_data`).
+- **Top apps and categories use tracked time** — top apps reuse
+  `get_grouped_entry`, literally the `get_grouped_data` query, so the list
+  matches the donut exactly. Categories use `LEFT JOIN categories` with
+  `COALESCE(c.name, 'Uncategorized')` so uncategorized time shows up rather
+  than disappearing.
+- **The dashboard owns a fixed "today" range** — `todayRange(now)` (local
+  midnight → now) drives `get_dashboard_summary`; the date picker's
+  `selectedRange` keeps driving the donut. The dashboard is "today at a
+  glance", not a second range selector.
+- **Its own 60 s auto-refresh timer** — `DashboardStats` owns
+  `startDashboardAutoRefresh`/`stopDashboardAutoRefresh`, decoupled from the
+  donut's timer; each feature manages its own refresh lifecycle.
+- **Client-only date label** — the app is built with adapter-static, which
+  prerenders pages at build time; a date computed at component init would be
+  baked into the generated HTML with the build date. `todayLabel` is therefore
+  set in `onMount`.
+- **Minute-precision formatter** — the tiles show "3h 30m"/"45m", deliberately
+  simpler than the away-prompt's seconds-precision formatter.
+- **No new dependencies.**
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

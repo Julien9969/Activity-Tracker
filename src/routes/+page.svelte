@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import StatusDisplay from "$lib/components/ActivityEntry.svelte";
+  import DashboardStats from "$lib/components/DashboardStats.svelte";
   import { Button } from "$lib/components/ui/button";
   import * as Card from "$lib/components/ui/card";
   import { Input } from "$lib/components/ui/input";
@@ -49,6 +50,7 @@
 
 <main class="min-h-screen bg-background">
   <div class="mx-auto space-y-4 scale-98">
+    <DashboardStats />
     <div class="flex items-stretch gap-4 [&>*>div]:h-full">
       <div class="flex flex-col *:first:h-full">
         <Card.Root class="w-80">

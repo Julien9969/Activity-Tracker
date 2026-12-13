@@ -3,6 +3,20 @@ import type { Page, Route } from "@playwright/test";
 export type Scenario = Record<string, unknown>;
 
 /**
+ * Zeroed `get_dashboard_summary` response (roadmap item 23): the dashboard
+ * card renders its empty state, so scenarios that do not exercise the
+ * dashboard stay free of its text — and of the unmocked-command throw.
+ */
+export const EMPTY_DASHBOARD = {
+  totalMs: 0,
+  activeMs: 0,
+  idleMs: 0,
+  prevTotalMs: 0,
+  topApps: [],
+  topCategories: [],
+};
+
+/**
  * Builds the bootstrap injected into every document response:
  *
  * 1. an inline classic script stores the scenario (plain JSON) on `window`;
