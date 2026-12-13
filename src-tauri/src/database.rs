@@ -1,6 +1,6 @@
 pub mod timeline;
 
-use crate::shared::structs::{ActivityEntry, GroupedEntry, Settings};
+use crate::shared::structs::{ActivityEntry, Category, GroupedEntry, Settings};
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,25 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         apply: migrate_v2,
     },
+    Migration {
+        version: 3,
+        apply: migrate_v3,
+    },
+];
+
+/// Sensible default categories seeded once on a fresh (or upgraded)
+/// database — roadmap item 16. Colours are `#rrggbb` strings the UI can
+/// use directly. Seeding is idempotent per id so a crash between the
+/// INSERTs and the bookkeeping row retries safely, and defaults the user
+/// later deletes are never resurrected (the migration runs only while the
+/// recorded version is below 3).
+const DEFAULT_CATEGORIES: &[(i64, &str, &str)] = &[
+    (1, "Work", "#3b82f6"),
+    (2, "Meetings", "#8b5cf6"),
+    (3, "Communication", "#06b6d4"),
+    (4, "Learning", "#f59e0b"),
+    (5, "Personal", "#10b981"),
+    (6, "Other", "#6b7280"),
 ];
 
 fn migrate_v1(conn: &Connection) -> Result<()> {
@@ -97,6 +116,38 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
         params![],
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (2)", params![])?;
+    Ok(())
+}
+
+/// v3 adds the categories table and seeds [`DEFAULT_CATEGORIES`] (roadmap
+/// item 16). DuckDB has no auto-increment, so ids are fixed here; user
+/// categories pick the next free id in `create_category` under the single
+/// database mutex. Every step is idempotent and the bookkeeping INSERT
+/// runs last: a crash between the seed INSERTs and the version row retries
+/// safely because each default is only inserted when its id is missing.
+fn migrate_v3(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS categories (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            color TEXT NOT NULL
+        )",
+        params![],
+    )?;
+    for (id, name, color) in DEFAULT_CATEGORIES {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM categories WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                "INSERT INTO categories (id, name, color) VALUES (?1, ?2, ?3)",
+                params![id, name, color],
+            )?;
+        }
+    }
+    conn.execute("INSERT INTO schema_meta(version) VALUES (3)", params![])?;
     Ok(())
 }
 
@@ -396,6 +447,117 @@ impl Database {
         }
         info!("Inserted {count} activity rows");
         Ok(count)
+    }
+
+    /// All categories ordered by id (roadmap item 16).
+    pub fn list_categories(&self) -> Result<Vec<Category>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, color FROM categories ORDER BY id")?;
+        let mut categories = Vec::new();
+        for row in stmt.query_map([], |row| {
+            Ok(Category {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+            })
+        })? {
+            categories.push(row?);
+        }
+        Ok(categories)
+    }
+
+    /// Creates a category with the given colour and returns it. The id is
+    /// the next free one — DuckDB has no auto-increment, and the single
+    /// database mutex makes the read-then-insert race-free.
+    ///
+    /// A duplicate name is rejected by an explicit **pre-check**, never by
+    /// the UNIQUE constraint: on this DuckDB build a statement that fails
+    /// on a constraint poisons the connection — every later statement on
+    /// the same connection then hangs or fails with "resource deadlock
+    /// would occur" (observed empirically while writing this item's
+    /// tests). The constraint stays in the schema as a safety net the API
+    /// cannot reach.
+    pub fn create_category(
+        &self,
+        name: &str,
+        color: &str,
+    ) -> std::result::Result<Category, Box<dyn std::error::Error>> {
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM categories WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(format!("Category name \"{name}\" is already in use").into());
+        }
+        let next_id: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM categories",
+            [],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO categories (id, name, color) VALUES (?1, ?2, ?3)",
+            params![next_id, name, color],
+        )?;
+        info!("Created category {next_id} ({name})");
+        Ok(Category {
+            id: next_id,
+            name: name.to_string(),
+            color: color.to_string(),
+        })
+    }
+
+    /// Renames and recolours a category. Fails when `id` does not exist
+    /// ([`duckdb::Error::QueryReturnedNoRows`], which the commands map to
+    /// "Category {id} does not exist") or when **another** category
+    /// already uses `name` — rejected by pre-check, for the same
+    /// connection-poisoning reason documented on `create_category`.
+    /// Renaming a category to its own current name is not a conflict.
+    pub fn update_category(
+        &self,
+        id: i64,
+        name: &str,
+        color: &str,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_category(id)?;
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM categories WHERE name = ?1 AND id != ?2",
+            params![name, id],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(format!("Category name \"{name}\" is already in use").into());
+        }
+        self.conn.execute(
+            "UPDATE categories SET name = ?2, color = ?3 WHERE id = ?1",
+            params![id, name, color],
+        )?;
+        info!("Updated category {id} ({name})");
+        Ok(())
+    }
+
+    /// Deletes a category. Fails with [`duckdb::Error::QueryReturnedNoRows`]
+    /// when `id` does not exist. Entries are not touched — linking them to
+    /// categories is roadmap items 17/19.
+    pub fn delete_category(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_category(id)?;
+        self.conn
+            .execute("DELETE FROM categories WHERE id = ?1", params![id])?;
+        info!("Deleted category {id}");
+        Ok(())
+    }
+
+    /// Fails unless a category with `id` exists — `query_row` on no rows is
+    /// exactly [`duckdb::Error::QueryReturnedNoRows`], which the commands
+    /// map to a readable "does not exist" message.
+    fn require_category(&self, id: i64) -> Result<()> {
+        self.conn.query_row(
+            "SELECT 1 FROM categories WHERE id = ?1",
+            params![id],
+            |_| Ok(()),
+        )?;
+        Ok(())
     }
 
     /// Schema version recorded in the database: 0 for a legacy database that
@@ -1762,7 +1924,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
     }
 
     #[test]
@@ -1803,9 +1965,10 @@ mod tests {
         }
 
         // Opening with the current code migrates the file in place: v1 adds
-        // the bookkeeping, v2 adds the settings table.
+        // the bookkeeping, v2 adds the settings table, v3 adds the categories
+        // table (with the default categories seeded).
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -1822,24 +1985,28 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 2, nothing is duplicated.
+        // Re-opening is stable: version stays 3, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 2, "migration must not duplicate or drop rows");
+        // The v3 defaults were seeded by the upgrade and survive re-opening
+        // without duplication: the version guard must not re-run migrate_v3.
+        assert_eq!(db.list_categories().unwrap().len(), 6);
+
         // The version guard must also not re-run the migrations: exactly one
-        // bookkeeping row per applied version (v1 + v2). (MAX() would hide
-        // duplicates, so count explicitly; the PRIMARY KEY on schema_meta.version
-        // makes this fail loudly too.)
+        // bookkeeping row per applied version (v1 + v2 + v3). (MAX() would
+        // hide duplicates, so count explicitly; the PRIMARY KEY on
+        // schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 2, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 3, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -1860,10 +2027,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
 
         // The retried migration created everything that was missing, and v2
-        // then applied on top of it.
+        // and v3 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -1880,17 +2047,21 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 2);
+        assert_eq!(meta_rows, 3);
     }
 
     #[test]
-    fn v2_migration_retries_when_only_the_bookkeeping_row_is_missing() {
-        // Simulate a crash between migrate_v2's CREATE TABLE and its INSERT:
-        // the full v2 schema exists, but schema_meta still says version 1.
-        // The next open must retry v2 safely (CREATE TABLE IF NOT EXISTS is a
-        // no-op, the INSERT lands once) and keep all data.
+    fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
+        // Simulate bookkeeping loss after the schema landed (e.g. a crash
+        // between a migration's DDL and its INSERT, plus later migrations):
+        // the full v2 and v3 schemas exist, but schema_meta still says
+        // version 1. The next open must retry both safely — CREATE TABLE IF
+        // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
+        // the INSERTs land once — and keep all data. (If only version 2's
+        // row were removed, MAX(version) would still be 3 and nothing would
+        // retry, so both rows go.)
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("v2-partial.duckdb");
+        let path = dir.path().join("bookkeeping-partial.duckdb");
         {
             let db = Database::open(&path).unwrap();
             db.insert_activity_entry(&entry(
@@ -1900,25 +2071,27 @@ mod tests {
                 false,
             ))
             .unwrap();
-            // Roll the bookkeeping back to the crash point: v2's table stays,
-            // its version row is removed.
+            // Roll the bookkeeping back: both schemas stay, their version
+            // rows are removed.
             db.conn
-                .execute("DELETE FROM schema_meta WHERE version = 2", params![])
+                .execute("DELETE FROM schema_meta WHERE version >= 2", params![])
                 .unwrap();
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
             "the retry must not touch existing rows"
         );
+        // The retried v3 seeding did not duplicate the defaults.
+        assert_eq!(db.list_categories().unwrap().len(), 6);
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 2);
+        assert_eq!(meta_rows, 3);
     }
 
     #[test]
@@ -1993,10 +2166,11 @@ mod tests {
     }
 
     /// The "upgrade an old database" test required for schema changes: a v1
-    /// database (as written by the previous release) opens at v2 with every
-    /// pre-existing row intact and the new settings feature usable.
+    /// database (as written by the previous release) opens at the current
+    /// schema with every pre-existing row intact, and the features added by
+    /// the later migrations (settings, categories) usable.
     #[test]
-    fn v1_database_is_upgraded_to_v2_without_data_loss() {
+    fn v1_database_is_upgraded_without_data_loss() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("v1.duckdb");
 
@@ -2047,8 +2221,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            2,
-            "v2 must apply on top of v1"
+            3,
+            "v2 and v3 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -2056,14 +2230,18 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly the two bookkeeping rows, no duplicates.
+        // v1 did not re-run: exactly the three bookkeeping rows, no
+        // duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 2);
+        assert_eq!(meta_rows, 3);
 
-        // The new feature works on the upgraded database: defaults first,
+        // The v3 defaults were seeded by the upgrade.
+        assert_eq!(db.list_categories().unwrap().len(), 6);
+
+        // The v2 feature works on the upgraded database: defaults first,
         // then a persisted round-trip.
         assert_eq!(db.get_settings().unwrap(), Settings::default());
         db.set_settings(&Settings {
@@ -2202,5 +2380,114 @@ mod tests {
             insert_elapsed < std::time::Duration::from_secs(60),
             "bulk insert of 150k rows took {insert_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn fresh_database_seeds_the_default_categories() {
+        let (_dir, db) = test_db();
+
+        // Roadmap item 16 acceptance: a fresh database is seeded with the
+        // sensible defaults, with fixed ids in order and their colours.
+        let expected: Vec<Category> = [
+            (1, "Work", "#3b82f6"),
+            (2, "Meetings", "#8b5cf6"),
+            (3, "Communication", "#06b6d4"),
+            (4, "Learning", "#f59e0b"),
+            (5, "Personal", "#10b981"),
+            (6, "Other", "#6b7280"),
+        ]
+        .iter()
+        .map(|(id, name, color)| Category {
+            id: *id,
+            name: (*name).to_string(),
+            color: (*color).to_string(),
+        })
+        .collect();
+        assert_eq!(db.list_categories().unwrap(), expected);
+    }
+
+    #[test]
+    fn category_crud_with_colors_and_unique_names() {
+        let (_dir, db) = test_db();
+
+        // Create: the new category gets the next free id and reads back.
+        let created = db.create_category("Research", "#ff00aa").unwrap();
+        assert_eq!(created.id, 7);
+        assert_eq!(created.name, "Research");
+        assert_eq!(created.color, "#ff00aa");
+        assert_eq!(db.list_categories().unwrap().len(), 7);
+
+        // Update: the rename and recolour are visible to readers.
+        db.update_category(created.id, "Deep Work", "#00ff00")
+            .unwrap();
+        let updated: Vec<Category> = db
+            .list_categories()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.id == created.id)
+            .collect();
+        assert_eq!(
+            updated,
+            vec![Category {
+                id: 7,
+                name: "Deep Work".to_string(),
+                color: "#00ff00".to_string(),
+            }]
+        );
+
+        // Uniqueness: a duplicate name is rejected by the pre-check with a
+        // friendly error — never by the UNIQUE constraint, whose failure
+        // would poison the connection — and the rejected writes changed
+        // nothing.
+        let dup = db.create_category("Work", "#123456").unwrap_err();
+        assert!(
+            dup.to_string().contains("already in use"),
+            "unexpected error: {dup}"
+        );
+        let dup = db.update_category(7, "Work", "#123456").unwrap_err();
+        assert!(
+            dup.to_string().contains("already in use"),
+            "unexpected error: {dup}"
+        );
+        assert_eq!(db.list_categories().unwrap().len(), 7);
+
+        // Renaming a category to its own current name is not a conflict.
+        db.update_category(7, "Deep Work", "#00ff00").unwrap();
+
+        // Missing id: update and delete fail with the error the command
+        // layer maps to "Category {id} does not exist" — not silently no-op.
+        let is_no_rows = |e: Box<dyn std::error::Error>| {
+            e.downcast_ref::<duckdb::Error>()
+                .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
+        };
+        assert!(is_no_rows(
+            db.update_category(9999, "Ghost", "#000000").unwrap_err()
+        ));
+        assert!(is_no_rows(db.delete_category(9999).unwrap_err()));
+
+        // Delete: only the targeted row goes; the defaults remain. This
+        // statement follows the rejected duplicates above, so it also
+        // proves the connection is not poisoned by pre-check rejections.
+        db.delete_category(created.id).unwrap();
+        let categories = db.list_categories().unwrap();
+        assert_eq!(categories.len(), 6);
+        assert!(categories.iter().all(|c| c.id <= 6));
+    }
+
+    #[test]
+    fn deleted_default_categories_are_not_resurrected_on_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("categories.duckdb");
+        {
+            let db = Database::open(&path).unwrap();
+            db.delete_category(1).unwrap(); // the "Work" default
+        }
+
+        // Re-open: the recorded version is already 3, so migrate_v3 must not
+        // run again and re-seed the default the user deleted.
+        let db = Database::open(&path).unwrap();
+        let categories = db.list_categories().unwrap();
+        assert_eq!(categories.len(), 5);
+        assert!(categories.iter().all(|c| c.name != "Work"));
     }
 }

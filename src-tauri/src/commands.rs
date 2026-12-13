@@ -6,7 +6,7 @@ use tracing::info;
 use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
-use crate::shared::structs::{GroupedEntry, IconEntry, Settings};
+use crate::shared::structs::{Category, GroupedEntry, IconEntry, Settings};
 
 #[tauri::command]
 pub async fn get_grouped_data(
@@ -184,4 +184,65 @@ pub async fn import_activity_json(db: State<'_, DbState>, path: String) -> Resul
         .map_err(|e| format!("Error importing JSON export: {e}"))?;
     info!("Imported {count} activity rows from {path}");
     Ok(count)
+}
+
+/// Roadmap item 16: all categories in id order.
+#[tauri::command]
+pub async fn get_categories(db: State<'_, DbState>) -> Result<Vec<Category>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_categories()
+        .map_err(|e| format!("Error loading categories: {e}"))
+}
+
+/// Roadmap item 16: creates a category with the given name and display
+/// colour. Fails if the name is already used by another category.
+#[tauri::command]
+pub async fn create_category(
+    db: State<'_, DbState>,
+    name: String,
+    color: String,
+) -> Result<Category, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .create_category(&name, &color)
+        .map_err(|e| format!("Error creating category: {e}"))
+}
+
+/// Roadmap item 16: renames a category and changes its colour.
+#[tauri::command]
+pub async fn update_category(
+    db: State<'_, DbState>,
+    id: i64,
+    name: String,
+    color: String,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .update_category(id, &name, &color)
+        .map_err(|e| category_error(id, "updating", e))
+}
+
+/// Roadmap item 16: deletes a category. Activity entries are not removed or
+/// modified.
+#[tauri::command]
+pub async fn delete_category(db: State<'_, DbState>, id: i64) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .delete_category(id)
+        .map_err(|e| category_error(id, "deleting", e))
+}
+
+/// Maps a category CRUD error to a readable message. A missing id must not
+/// surface as a bare "Query returned no rows"; duplicate names are already
+/// friendly errors produced by the database layer's pre-checks.
+fn category_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
+    let is_no_rows = e
+        .downcast_ref::<duckdb::Error>()
+        .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows));
+    if is_no_rows {
+        format!("Category {id} does not exist")
+    } else {
+        format!("Error {action} category: {e}")
+    }
 }
