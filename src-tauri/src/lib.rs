@@ -5,7 +5,10 @@ mod shared;
 mod tracing_init;
 
 use crate::commands::autostart::{get_autostart_status, set_autostart};
-use crate::commands::{get_grouped_data, get_icons, get_settings, set_settings};
+use crate::commands::{
+    delete_all_entries, delete_entries_between, delete_entries_for_app, get_grouped_data,
+    get_icons, get_settings, set_settings,
+};
 use crate::core::collector::run_collector;
 use crate::core::pause::PauseState;
 use crate::database as db;
@@ -53,7 +56,10 @@ pub fn run() {
             get_autostart_status,
             get_icons,
             get_settings,
-            set_settings
+            set_settings,
+            delete_all_entries,
+            delete_entries_between,
+            delete_entries_for_app
         ])
         .setup(|app| {
             let db_path = paths::database_path(Some(app.handle()));

@@ -233,6 +233,56 @@ impl Database {
         Ok(rows)
     }
 
+    /// Deletes every recorded activity row. Returns the number of deleted
+    /// rows. This is the "everything" mode of roadmap item 12; the UI is
+    /// required to ask for an explicit confirmation before invoking it.
+    pub fn delete_all_entries(&self) -> Result<usize> {
+        let rows = self.conn.execute("DELETE FROM activityRecords", [])?;
+        info!("Deleted all activity rows: {rows}");
+        Ok(rows)
+    }
+
+    /// Deletes the rows whose session **starts** within
+    /// `[start_time_ms, end_time_ms)` (epoch milliseconds). An empty or
+    /// inverted range deletes nothing.
+    ///
+    /// Deletion is anchored to the row's own start: a session that began
+    /// before the range and merely continues into it is kept, so a range
+    /// never destroys time the user did not select (the aggregation query
+    /// clips overlapping sessions across days; deletion does not).
+    pub fn delete_entries_between(&self, start_time_ms: i64, end_time_ms: i64) -> Result<usize> {
+        if start_time_ms >= end_time_ms {
+            debug!("Empty or inverted delete range; nothing to delete");
+            return Ok(0);
+        }
+        let rows = self.conn.execute(
+            "DELETE FROM activityRecords
+             WHERE epoch_ms(start_time) >= ? AND epoch_ms(start_time) < ?",
+            params![start_time_ms, end_time_ms],
+        )?;
+        info!("Deleted activity rows in range: {rows}");
+        Ok(rows)
+    }
+
+    /// Deletes every row recorded for exactly one app name. The name is
+    /// trimmed and matched case-sensitively (stored values are the real
+    /// process names, e.g. `Spotify.exe`). An empty or blank name deletes
+    /// nothing — a guard so a blank input can never become an accidental
+    /// full wipe.
+    pub fn delete_entries_for_app(&self, app_name: &str) -> Result<usize> {
+        let app_name = app_name.trim();
+        if app_name.is_empty() {
+            debug!("Empty app name; nothing to delete");
+            return Ok(0);
+        }
+        let rows = self.conn.execute(
+            "DELETE FROM activityRecords WHERE app_name = ?",
+            params![app_name],
+        )?;
+        info!("Deleted activity rows for one app: {rows}");
+        Ok(rows)
+    }
+
     /// Sessions overlapping `[start_time_ms, end_time_ms)` are aggregated by
     /// `group_by`, with each session's duration **clipped to the range**: a
     /// session crossing local midnight contributes its first part to that
@@ -504,6 +554,153 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// All app names currently stored, in ascending start-time order.
+    fn stored_apps(db: &Database) -> Vec<String> {
+        let mut stmt = db
+            .conn
+            .prepare("SELECT app_name FROM activityRecords ORDER BY start_time")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn epoch_ms(s: &str) -> i64 {
+        ts(s).timestamp_millis()
+    }
+
+    /// Roadmap item 12, "everything" mode: the delete removes every row,
+    /// reports the count, and is a harmless no-op on an empty table.
+    #[test]
+    fn delete_all_entries_removes_every_row() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:05:00Z",
+            true,
+        ))
+        .unwrap();
+
+        assert_eq!(db.delete_all_entries().unwrap(), 2);
+        assert!(stored_apps(&db).is_empty());
+        assert!(db.get_latest_entry().unwrap().is_none());
+
+        // Deleting an already-empty table is a no-op, not an error.
+        assert_eq!(db.delete_all_entries().unwrap(), 0);
+    }
+
+    /// Roadmap item 12, date-range mode: exactly the rows whose session
+    /// *starts* inside `[start, end)` are removed — the range start is
+    /// inclusive, the end exclusive, and a session that began before the
+    /// range (but continues into it) survives. Empty/inverted ranges
+    /// delete nothing.
+    #[test]
+    fn delete_entries_between_removes_exactly_the_rows_starting_in_the_range() {
+        let (_dir, db) = test_db();
+        // Starts before the range, continues into it: kept.
+        db.insert_activity_entry(&entry(
+            "Spanning",
+            "2026-01-04T23:00:00Z",
+            "2026-01-06T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // One second before the range starts: kept.
+        db.insert_activity_entry(&entry(
+            "Before",
+            "2026-01-05T09:59:59Z",
+            "2026-01-05T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Exactly at the range start: deleted (inclusive).
+        db.insert_activity_entry(&entry(
+            "AtStart",
+            "2026-01-05T10:00:00Z",
+            "2026-01-05T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        // Just before the range end: deleted.
+        db.insert_activity_entry(&entry(
+            "NearEnd",
+            "2026-01-05T10:59:59Z",
+            "2026-01-05T11:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Exactly at the range end: kept (exclusive).
+        db.insert_activity_entry(&entry(
+            "AtEnd",
+            "2026-01-05T11:00:00Z",
+            "2026-01-05T11:05:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let start = epoch_ms("2026-01-05T10:00:00Z");
+        let end = epoch_ms("2026-01-05T11:00:00Z");
+        assert_eq!(db.delete_entries_between(start, end).unwrap(), 2);
+        assert_eq!(stored_apps(&db), vec!["Spanning", "Before", "AtEnd"]);
+
+        // An empty or inverted range deletes nothing.
+        assert_eq!(db.delete_entries_between(start, start).unwrap(), 0);
+        assert_eq!(db.delete_entries_between(end, start).unwrap(), 0);
+        assert_eq!(stored_apps(&db).len(), 3);
+    }
+
+    /// Roadmap item 12, per-app mode: exactly the rows of one app are
+    /// removed, other apps are untouched, and an empty app name is a
+    /// guard that never becomes an accidental wipe.
+    #[test]
+    fn delete_entries_for_app_removes_exactly_that_app() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T12:05:00Z",
+            false,
+        ))
+        .unwrap();
+
+        assert_eq!(db.delete_entries_for_app("Code").unwrap(), 2);
+        assert_eq!(stored_apps(&db), vec!["Firefox"]);
+
+        // An unknown app deletes nothing.
+        assert_eq!(db.delete_entries_for_app("Spotify").unwrap(), 0);
+
+        // An empty or blank app name never becomes an accidental wipe.
+        assert_eq!(db.delete_entries_for_app("").unwrap(), 0);
+        assert_eq!(db.delete_entries_for_app("   ").unwrap(), 0);
+        // Surrounding whitespace is trimmed before matching (exact, but
+        // case-sensitive — "firefox" would match nothing).
+        assert_eq!(db.delete_entries_for_app(" Firefox ").unwrap(), 1);
+        assert!(stored_apps(&db).is_empty());
     }
 
     #[test]

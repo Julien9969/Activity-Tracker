@@ -66,3 +66,41 @@ pub async fn set_settings(db: State<'_, DbState>, settings: Settings) -> Result<
     db.get_settings()
         .map_err(|e| format!("Error fetching settings: {e}"))
 }
+
+/// Deletes every recorded activity row (roadmap item 12, "everything"
+/// mode). Returns the number of deleted rows. The UI is required to ask for
+/// an explicit confirmation before invoking this command.
+#[tauri::command]
+pub async fn delete_all_entries(db: State<'_, DbState>) -> Result<usize, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+    db.delete_all_entries()
+        .map_err(|e| format!("Error deleting all entries: {e}"))
+}
+
+/// Deletes the activity rows whose session starts within
+/// `[start_time_ms, end_time_ms)` (epoch milliseconds; empty or inverted
+/// ranges delete nothing). Returns the number of deleted rows. The UI is
+/// required to ask for an explicit confirmation before invoking it.
+#[tauri::command]
+pub async fn delete_entries_between(
+    db: State<'_, DbState>,
+    start_time_ms: i64,
+    end_time_ms: i64,
+) -> Result<usize, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+    db.delete_entries_between(start_time_ms, end_time_ms)
+        .map_err(|e| format!("Error deleting entries in range: {e}"))
+}
+
+/// Deletes every activity row recorded for exactly one app name (an empty
+/// name deletes nothing). Returns the number of deleted rows. The UI is
+/// required to ask for an explicit confirmation before invoking it.
+#[tauri::command]
+pub async fn delete_entries_for_app(
+    db: State<'_, DbState>,
+    app_name: String,
+) -> Result<usize, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+    db.delete_entries_for_app(&app_name)
+        .map_err(|e| format!("Error deleting entries for app: {e}"))
+}

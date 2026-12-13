@@ -191,6 +191,111 @@
     addingPattern = false;
     newPatternName = "";
   }
+
+  // Delete-data flows (roadmap item 12). Every mode goes through an
+  // explicit confirmation step before any IPC call is made, and the date
+  // range is converted to local-midnight epoch milliseconds here — the
+  // backend only ever receives plain numbers.
+  type PendingDelete =
+    | { kind: "everything" }
+    | { kind: "range"; from: string; to: string; startMs: number; endMs: number }
+    | { kind: "app"; app: string };
+
+  let pendingDelete = $state<PendingDelete | null>(null);
+  let deletePanel = $state<"none" | "range" | "app">("none");
+  let deleteFrom = $state("");
+  let deleteTo = $state("");
+  let deleteAppName = $state("");
+  let deleteStatus = $state<{ ok: boolean; text: string } | null>(null);
+  let deleting = $state(false);
+
+  function localMidnight(date: string): number {
+    return new Date(`${date}T00:00:00`).getTime();
+  }
+
+  function nextLocalMidnight(date: string): number {
+    const d = new Date(`${date}T00:00:00`);
+    d.setDate(d.getDate() + 1);
+    return d.getTime();
+  }
+
+  function requestRangeDelete() {
+    deleteStatus = null;
+    if (!deleteFrom || !deleteTo) {
+      deleteStatus = { ok: false, text: "Pick both a start and an end date." };
+      return;
+    }
+    const startMs = localMidnight(deleteFrom);
+    const endMs = nextLocalMidnight(deleteTo);
+    if (!(endMs > startMs)) {
+      deleteStatus = {
+        ok: false,
+        text: "The end date must not be before the start date.",
+      };
+      return;
+    }
+    pendingDelete = { kind: "range", from: deleteFrom, to: deleteTo, startMs, endMs };
+  }
+
+  function requestAppDelete() {
+    deleteStatus = null;
+    const app = deleteAppName.trim();
+    if (!app) {
+      deleteStatus = { ok: false, text: "Type the app name to delete." };
+      return;
+    }
+    pendingDelete = { kind: "app", app };
+  }
+
+  function cancelDelete() {
+    pendingDelete = null;
+  }
+
+  async function confirmDelete() {
+    const pending = pendingDelete;
+    if (!pending || deleting) return;
+    deleting = true;
+    deleteStatus = null;
+    try {
+      let count: number;
+      if (pending.kind === "everything") {
+        count = await invoke<number>("delete_all_entries");
+      } else if (pending.kind === "range") {
+        count = await invoke<number>("delete_entries_between", {
+          startTimeMs: pending.startMs,
+          endTimeMs: pending.endMs,
+        });
+      } else {
+        count = await invoke<number>("delete_entries_for_app", {
+          appName: pending.app,
+        });
+      }
+      deleteStatus = {
+        ok: true,
+        text: `Deleted ${count} ${count === 1 ? "row" : "rows"}.`,
+      };
+      pendingDelete = null;
+      deletePanel = "none";
+      deleteFrom = "";
+      deleteTo = "";
+      deleteAppName = "";
+    } catch (error) {
+      deleteStatus = { ok: false, text: `Delete failed: ${String(error)}` };
+    } finally {
+      deleting = false;
+    }
+  }
+
+  function confirmationText(p: PendingDelete): string {
+    switch (p.kind) {
+      case "everything":
+        return "Delete ALL recorded activity? This cannot be undone.";
+      case "range":
+        return `Delete all activity from ${p.from} to ${p.to}? This cannot be undone.`;
+      case "app":
+        return `Delete all activity for "${p.app}"? This cannot be undone.`;
+    }
+  }
 </script>
 
 <main class="min-h-screen bg-background p-4">
@@ -408,14 +513,127 @@
             </Card.Title>
           </Card.Header>
           <Card.Content class="space-y-4 text-sm">
-            <div class="space-y-2 border-t pt-3">
+            <div class="space-y-3 border-t pt-3">
               <h3 class="font-semibold">Data Management</h3>
               <div class="flex gap-2">
                 <Button variant="outline" class="flex-1">Export Data</Button>
-                <Button variant="outline" class="flex-1 text-destructive"
-                  >Clear History</Button
-                >
               </div>
+              <p class="text-muted-foreground">
+                Deleting is permanent. Every mode asks for an explicit
+                confirmation before anything is deleted.
+              </p>
+              {#if pendingDelete}
+                <div class="space-y-2 rounded-md border border-destructive/50 p-3">
+                  <p class="text-destructive">
+                    {confirmationText(pendingDelete)}
+                  </p>
+                  <div class="flex gap-2">
+                    <Button
+                      variant="destructive"
+                      disabled={deleting}
+                      onclick={confirmDelete}
+                    >
+                      Confirm Delete
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={deleting}
+                      onclick={cancelDelete}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              {:else}
+                <div class="flex flex-wrap gap-2">
+                  <Button
+                    variant="outline"
+                    class="text-destructive"
+                    onclick={() => {
+                      deleteStatus = null;
+                      pendingDelete = { kind: "everything" };
+                    }}
+                  >
+                    Delete Everything
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onclick={() => {
+                      deleteStatus = null;
+                      deletePanel = deletePanel === "range" ? "none" : "range";
+                    }}
+                  >
+                    Delete Date Range
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onclick={() => {
+                      deleteStatus = null;
+                      deletePanel = deletePanel === "app" ? "none" : "app";
+                    }}
+                  >
+                    Delete by App
+                  </Button>
+                </div>
+                {#if deletePanel === "range"}
+                  <div class="space-y-2 rounded-md border p-3">
+                    <div class="flex items-end gap-2">
+                      <div class="space-y-1">
+                        <span class="text-xs text-muted-foreground block"
+                          >From</span
+                        >
+                        <Input
+                          type="date"
+                          bind:value={deleteFrom}
+                          aria-label="Delete range from"
+                        />
+                      </div>
+                      <div class="space-y-1">
+                        <span class="text-xs text-muted-foreground block"
+                          >To</span
+                        >
+                        <Input
+                          type="date"
+                          bind:value={deleteTo}
+                          aria-label="Delete range to"
+                        />
+                      </div>
+                      <Button variant="outline" onclick={requestRangeDelete}>
+                        Continue
+                      </Button>
+                    </div>
+                    <p class="text-xs text-muted-foreground">
+                      Deletes the sessions that start between those dates (both
+                      days included, local time). Sessions that started earlier
+                      and continue into the range are kept.
+                    </p>
+                  </div>
+                {/if}
+                {#if deletePanel === "app"}
+                  <div class="rounded-md border p-3">
+                    <div class="flex items-end gap-2">
+                      <Input
+                        bind:value={deleteAppName}
+                        aria-label="App name to delete"
+                        placeholder="e.g. Spotify.exe"
+                      />
+                      <Button variant="outline" onclick={requestAppDelete}>
+                        Continue
+                      </Button>
+                    </div>
+                  </div>
+                {/if}
+              {/if}
+              {#if deleteStatus}
+                <p
+                  class={deleteStatus.ok
+                    ? "text-sm text-green-600"
+                    : "text-sm text-destructive"}
+                  role="status"
+                >
+                  {deleteStatus.text}
+                </p>
+              {/if}
             </div>
           </Card.Content>
         </Card.Root>
