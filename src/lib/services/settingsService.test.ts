@@ -13,6 +13,7 @@ describe("fetchSettings", () => {
       activeWindowTracking: false,
       idleTimeoutSeconds: 900,
       excludedApps: ["Spotify.exe"],
+      excludedTitlePatterns: ["confidential"],
       fullscreenAndAudioCountAsActive: true,
     };
     const calls: Array<{ cmd: string; args: unknown }> = [];
@@ -43,6 +44,7 @@ describe("saveSettings", () => {
       activeWindowTracking: true,
       idleTimeoutSeconds: 600,
       excludedApps: ["Spotify.exe", "Calculator.exe"],
+      excludedTitlePatterns: [],
       fullscreenAndAudioCountAsActive: true,
     };
     // What the backend returns (e.g. after normalizing) may differ from input.

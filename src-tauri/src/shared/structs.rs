@@ -42,9 +42,14 @@ pub struct Settings {
     /// Seconds without input after which the user counts as idle; the
     /// collector reads it every tick (roadmap item 7).
     pub idle_timeout_seconds: u64,
-    /// Apps excluded from tracking (matched by process name). The collector
-    /// starts honouring this in roadmap item 10.
+    /// Apps excluded from tracking (roadmap item 10): a sample whose app
+    /// name, process file stem or process file name matches one of these
+    /// (case-insensitive) is never recorded.
     pub excluded_apps: Vec<String>,
+    /// Window-title patterns excluded from tracking (roadmap item 10): a
+    /// sample whose title *contains* one of these (case-insensitive
+    /// substring) is never recorded. Blank patterns are ignored.
+    pub excluded_title_patterns: Vec<String>,
     /// When on, audio playback or a fullscreen window makes a tick that is
     /// idle by time still count as active (videos, calls) — roadmap item 8.
     /// Off by default, so existing behaviour is unchanged until the user
@@ -58,6 +63,7 @@ impl Default for Settings {
             active_window_tracking: true,
             idle_timeout_seconds: 300,
             excluded_apps: Vec::new(),
+            excluded_title_patterns: Vec::new(),
             fullscreen_and_audio_count_as_active: false,
         }
     }

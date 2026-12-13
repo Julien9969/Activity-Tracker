@@ -65,6 +65,17 @@ resumes within one collector tick (~5 s) of turning it back on, with no
 restart. The toggle state survives an app restart (it is persisted, not
 in-memory).
 
+### Excluded apps and title patterns (roadmap item 10)
+1. On the settings page, add an app you can focus (e.g. `notepad.exe`) under
+   "Excluded Applications" and a phrase present in some window title (e.g.
+   "Untitled") under "Excluded Window Titles".
+2. Focus Notepad for a couple of minutes, then switch to a non-excluded app.
+3. Inspect the recorded rows / log file.
+→ Expected: no rows are recorded while the excluded app or a matching title
+is focused (not even a session extension); recording of other apps resumes
+within one tick (~5 s) of switching back. Removing the exclusion resumes
+recording for that app without a restart.
+
 ### Sleep / hibernate / lock / shutdown (no phantom time)
 1. Note the current time, then suspend the machine (sleep) for ~10 minutes and
    resume.

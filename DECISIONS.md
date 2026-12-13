@@ -321,6 +321,44 @@ without asking, with the reason.
 - **No frontend command yet** — pause/snooze are tray-only for this item; a
   UI toggle can reuse the same `PauseState` later without a schema change.
 
+## Exclusions (roadmap item 10)
+
+- **New settings field needs no migration** — `excluded_title_patterns` joins
+  `Settings`, which is `#[serde(default)]`: documents saved by an older
+  version fall back to the empty list. No schema change, so the "schema
+  changes must be migrations" rule is not engaged.
+- **App matching compares three spellings** — the exclusion entry is
+  matched case-insensitively against the sample's `app_name`, its process
+  file stem and its process file name, so both "Spotify" and "Spotify.exe"
+  work no matter which form the OS or the user provides. Blank entries are
+  ignored.
+- **Title patterns are case-insensitive substrings** — not globs, not
+  regexes. Substring matching is the simplest rule that is actually useful
+  for "never record windows titled *…confidential…*"; a glob or regex would
+  add parsing, escaping and error-surface for no acceptance criterion.
+  Blank (or whitespace-only) patterns are ignored: the empty string is a
+  substring of every title, so one accidental blank entry must never
+  silently stop all recording.
+- **An excluded tick writes nothing at all** — `collect_tick` checks the
+  exclusion right after the tracking gate and returns `None` before the
+  latest-entry read: no insert, no session extension, no emit. The pure
+  decision lives in `is_excluded(sample, settings)` (the items 7–9 seam
+  pattern); the temp-DB test proves an excluded sample is never persisted
+  while a non-excluded one records right after.
+- **Accepted trade-off** — excluded time shorter than `SESSION_GAP_TOLERANCE`
+  (15 s) merges into the previous session when the user returns to it, the
+  same as any other short gap; longer exclusions split the timeline via the
+  existing tested gap logic, so excluded time counts for nothing.
+- **Management UI** — the settings page gained working inline add inputs
+  (the previous "Add App" button was inert) for both lists, with trim,
+  blank-skip and case-insensitive dedupe; entries persist through the
+  existing auto-save chain and are covered by two new E2E tests.
+- **Pre-existing trace log noted, unchanged** — `get_active_window_infos`
+  logs the full active window (including the title) at `trace` level. The
+  default filter is `debug`, so it is off unless someone opts into trace
+  logging; it predates this item and was not changed here. The exclusion
+  log line itself is static text and leaks nothing.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

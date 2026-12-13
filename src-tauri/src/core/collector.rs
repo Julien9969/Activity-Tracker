@@ -183,7 +183,8 @@ fn sample_environment(idle_threshold_secs: u64) -> Option<Sample> {
 /// time).
 ///
 /// Returns `Some(entry)` when the sample was persisted (the caller should
-/// emit it) and `None` when tracking is disabled or any DB operation failed.
+/// emit it) and `None` when tracking is disabled, the sample matches an
+/// exclusion, or any DB operation failed.
 /// Failures are logged and swallowed: a failing settings read, entry read,
 /// insert or update never kills the collector loop — the next tick simply
 /// tries again, and nothing is emitted that was not actually persisted.
@@ -203,6 +204,14 @@ pub(crate) fn collect_tick(
     };
     if !settings.active_window_tracking {
         debug!("Active window tracking is disabled; skipping tick");
+        return None;
+    }
+
+    // Exclusions (roadmap item 10): an excluded app or a matching title
+    // pattern means this tick writes nothing at all — it neither inserts a
+    // row nor extends the open session — and emits nothing.
+    if is_excluded(sample, &settings) {
+        debug!("Sample matches an exclusion; skipping tick");
         return None;
     }
 
@@ -384,6 +393,51 @@ fn counts_as_active(
     !is_idle_by_time || (media_counts_as_active && (is_audio_playing || is_fullscreen))
 }
 
+/// Whether a sample must never be recorded (roadmap item 10) — the pure
+/// exclusion decision, unit-tested without any OS or DB access.
+///
+/// - An app is excluded when its `app_name`, its process file stem or its
+///   process file name equals one of the `excluded_apps` entries
+///   (case-insensitive). Comparing all three spellings means both
+///   "Spotify" and "Spotify.exe" work no matter which form the OS or the
+///   user provides.
+/// - A window title is excluded when it *contains* one of the
+///   `excluded_title_patterns` entries (case-insensitive substring, not a
+///   glob or regex — the simplest useful rule; see DECISIONS.md).
+/// - Blank patterns (empty or whitespace-only) are ignored: the empty
+///   string is a substring of every title, so one accidental blank entry
+///   must never silently stop all recording.
+pub(crate) fn is_excluded(sample: &Sample, settings: &Settings) -> bool {
+    let app_names = [
+        sample.app_name.clone(),
+        sample
+            .process_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+        sample
+            .process_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    ];
+    let excluded_app = settings.excluded_apps.iter().any(|excluded| {
+        let excluded = excluded.trim().to_lowercase();
+        !excluded.is_empty() && app_names.iter().any(|name| name.to_lowercase() == excluded)
+    });
+    if excluded_app {
+        return true;
+    }
+
+    let title = sample.title.to_lowercase();
+    settings.excluded_title_patterns.iter().any(|pattern| {
+        let pattern = pattern.trim().to_lowercase();
+        !pattern.is_empty() && title.contains(&pattern)
+    })
+}
+
 fn is_user_idle(threshold_secs: u64) -> Option<bool> {
     match get_idle_time() {
         Ok(idle_time) => {
@@ -405,8 +459,9 @@ fn is_user_idle(threshold_secs: u64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_idle, collect_tick, counts_as_active, is_time_continuous, next_session_end,
-        next_session_start, should_extend_session, ActivityStore, Sample, SESSION_GAP_TOLERANCE,
+        classify_idle, collect_tick, counts_as_active, is_excluded, is_time_continuous,
+        next_session_end, next_session_start, should_extend_session, ActivityStore, Sample,
+        SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
     use crate::shared::structs::{ActivityEntry, Settings};
@@ -924,6 +979,161 @@ mod tests {
             0,
             "a settings failure must not reach the write path"
         );
+    }
+
+    #[test]
+    fn excluded_apps_match_case_insensitively_in_any_spelling() {
+        // sample_env("Spotify") has app_name "Spotify", stem "Spotify"
+        // and file name "Spotify.exe": all three spellings match, in
+        // either case.
+        assert!(is_excluded(
+            &sample_env("Spotify"),
+            &Settings {
+                excluded_apps: vec!["SPOTIFY.EXE".to_string()],
+                ..Default::default()
+            }
+        ));
+        assert!(is_excluded(
+            &sample_env("Spotify"),
+            &Settings {
+                excluded_apps: vec!["spotify".to_string()],
+                ..Default::default()
+            }
+        ));
+        assert!(is_excluded(
+            &sample_env("Code"),
+            &Settings {
+                excluded_apps: vec!["code".to_string()],
+                ..Default::default()
+            }
+        ));
+
+        // A different app is not excluded.
+        assert!(!is_excluded(
+            &sample_env("Code"),
+            &Settings {
+                excluded_apps: vec!["Firefox".to_string()],
+                ..Default::default()
+            }
+        ));
+
+        // Blank entries never exclude anything.
+        assert!(!is_excluded(
+            &sample_env("Code"),
+            &Settings {
+                excluded_apps: vec!["".to_string(), "   ".to_string()],
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn title_patterns_are_case_insensitive_substrings() {
+        let mut secret = sample_env("Code");
+        secret.title = "Q3 Confidential Roadmap - Editor".to_string();
+
+        assert!(is_excluded(
+            &secret,
+            &Settings {
+                excluded_title_patterns: vec!["confidential".to_string()],
+                ..Default::default()
+            }
+        ));
+
+        // A substring matches anywhere in the title, not just whole words.
+        assert!(is_excluded(
+            &secret,
+            &Settings {
+                excluded_title_patterns: vec!["road".to_string()],
+                ..Default::default()
+            }
+        ));
+
+        // A non-matching title is recorded.
+        assert!(!is_excluded(
+            &sample_env("Code"),
+            &Settings {
+                excluded_title_patterns: vec!["confidential".to_string()],
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn blank_title_patterns_never_exclude_anything() {
+        // The empty string is a substring of every title: without the
+        // blank guard, one accidental entry would silently stop all
+        // recording.
+        let settings = Settings {
+            excluded_title_patterns: vec!["".to_string(), "   ".to_string()],
+            ..Default::default()
+        };
+        assert!(!is_excluded(&sample_env("Code"), &settings));
+        assert!(!is_excluded(&sample_env("Spotify"), &settings));
+    }
+
+    #[test]
+    fn exclusions_skip_the_tick_without_touching_the_write_path() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+        // A store that already holds a session for the same app: an
+        // excluded tick must neither insert nor extend, and emit nothing.
+        let mut store = FakeStore {
+            settings: Settings {
+                excluded_apps: vec!["Code".to_string()],
+                ..Default::default()
+            },
+            latest: Some(sample("Code", false, false)),
+            ..Default::default()
+        };
+        assert!(collect_tick(&store, &sample_env("Code"), || now).is_none());
+        assert_eq!(store.inserts.get(), 0);
+        assert_eq!(store.updates.get(), 0);
+
+        // Removing the exclusion on the same store resumes recording on
+        // the next tick (the list is re-read every tick, so it takes
+        // effect live): the 5 s gap is within tolerance, so the open
+        // session is extended.
+        store.settings = Settings::default();
+        let later = now + TimeDelta::seconds(5);
+        let entry = collect_tick(&store, &sample_env("Code"), || later).unwrap();
+        assert_eq!(entry.end_time, later);
+        // The open session was extended in place — not replaced by a fresh
+        // insert (which would also produce `end_time == later`).
+        assert_eq!(store.updates.get(), 1);
+        assert_eq!(store.inserts.get(), 0);
+    }
+
+    /// The exclusion gate against a real (migrated) database: excluded
+    /// apps and title patterns are never inserted — not even as an
+    /// extension of an open session — while non-excluded samples record
+    /// normally right afterwards.
+    #[test]
+    fn real_database_never_inserts_excluded_samples() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("exclusions.duckdb")).unwrap();
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+        db.set_settings(&Settings {
+            excluded_apps: vec!["Spotify".to_string()],
+            excluded_title_patterns: vec!["confidential".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Excluded app: nothing inserted, no latest row at all.
+        assert!(collect_tick(&db, &sample_env("Spotify"), || t).is_none());
+        assert!(db.get_latest_entry().unwrap().is_none());
+
+        // Excluded title pattern: same — an app that would otherwise be
+        // recorded is never persisted.
+        let mut secret = sample_env("Code");
+        secret.title = "Contract — confidential".to_string();
+        assert!(collect_tick(&db, &secret, || t + TimeDelta::seconds(5)).is_none());
+        assert!(db.get_latest_entry().unwrap().is_none());
+
+        // A non-excluded sample records right afterwards.
+        assert!(collect_tick(&db, &sample_env("Code"), || t + TimeDelta::seconds(10)).is_some());
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Code");
     }
 
     #[test]
