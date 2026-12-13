@@ -114,6 +114,19 @@ count.
 rows — including the still-open current session — remain. Setting the field
 back to `0` keeps everything and no purge runs.
 
+### CSV/JSON export (roadmap item 14)
+1. Settings → Privacy & Data → "Export CSV". A native Windows save dialog
+   opens with `activity-export-<today>.csv` pre-filled and a CSV filter.
+2. Pick a location inside a folder you can read (e.g. your Desktop) and save.
+→ Expected: status line "Exported N rows to …"; the file exists; opening it
+shows a header row plus one line per recorded activity row, in UTC with `Z`
+timestamps.
+3. Repeat with "Export JSON" and open the file.
+→ Expected: a pretty-printed JSON array with the same rows, same timestamps
+and camelCase keys.
+4. Click "Export CSV" and cancel the dialog.
+→ Expected: no status line, no file written, nothing else happens.
+
 ### Sleep / hibernate / lock / shutdown (no phantom time)
 1. Note the current time, then suspend the machine (sleep) for ~10 minutes and
    resume.

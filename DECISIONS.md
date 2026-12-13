@@ -499,6 +499,41 @@ without asking, with the reason.
   of the document unchanged, and clearing the field saves `0` — never
   `NaN`.
 
+## Export formats (roadmap item 14)
+
+- **Dependency: `tauri-plugin-dialog` (Rust + JS)** — the export path is
+  chosen in the *native* save dialog, which no pure-`tauri` command can do;
+  the plugin is the official, maintained way. Only `dialog:allow-save` is
+  granted in capabilities, so the app can never open/read arbitrary files
+  through the dialog bridge.
+- **Serializers are pure functions** in `src/core/export.rs` (no DB, no Tauri):
+  the exact bytes are unit-tested, and the command layer serializes in memory
+  *before* touching the file system — a serialization bug can never leave a
+  half-written export file, and the DB lock is released before any I/O.
+- **One timestamp rendering for both formats**: RFC 3339 in UTC with a `Z`
+  suffix and fixed three subsecond digits (`SecondsFormat::Millis`), e.g.
+  `2026-01-02T03:04:05.678Z`. The database stores `TIMESTAMP` (microsecond
+  precision) and rows come from `Utc::now()`, so an export truncates
+  sub-millisecond components — a deliberate, documented precision choice;
+  item 15's JSON import must compare at millisecond granularity and must not
+  assume a byte-perfect round trip. A single shared helper means CSV and
+  JSON can never disagree about time.
+- **CSV**: header `startTime,endTime,title,processPath,appName,isIdle,
+  isAudioPlaying` — the same camelCase field names as the JSON; RFC 4180
+  quoting (fields containing `,`, `"`, CR or LF are quoted with inner quotes
+  doubled); LF line endings; booleans as lowercase `true`/`false`; empty
+  dataset exports as the header row alone. The file is BOM-less UTF-8:
+  standards-correct for every programmatic reader. Windows Excel defaults to
+  the ANSI code page when double-clicking a BOM-less CSV, so non-ASCII titles
+  can look garbled there; the correct Excel path is Data → From Text/CSV
+  with UTF-8. A BOM was declined to keep the bytes strictly RFC 4180.
+- **JSON**: pretty-printed array of camelCase objects; empty dataset is `[]`.
+  `serde_json::to_string_pretty` on plain values cannot fail; the
+  `.expect(...)` documents that a panic here would be a bug, not a
+  recoverable condition.
+- **Row order is chronological** (`ORDER BY start_time`) — the natural
+  reading order for a timeline export.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

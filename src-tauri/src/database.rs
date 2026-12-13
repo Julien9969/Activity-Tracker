@@ -216,6 +216,31 @@ impl Database {
         }
     }
 
+    /// Every recorded row, oldest first. This is the export source for
+    /// roadmap item 14: chronological order matches how the CSV/JSON files
+    /// are meant to be read.
+    pub fn all_entries(&self) -> Result<Vec<ActivityEntry>> {
+        let mut rows = self.conn.prepare(
+            "SELECT start_time, end_time, title, process_path, app_name, is_idle, is_audio_playing
+            FROM activityRecords ORDER BY start_time",
+        )?;
+        let mut entries = Vec::new();
+        for row in rows.query_map([], |row| {
+            Ok(ActivityEntry {
+                start_time: row.get(0)?,
+                end_time: row.get(1)?,
+                title: row.get(2)?,
+                process_path: PathBuf::from(row.get::<_, String>(3)?),
+                app_name: row.get(4)?,
+                is_idle: row.get(5)?,
+                is_audio_playing: row.get(6)?,
+            })
+        })? {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
     /// Extends the newest entry's `end_time` (and keeps its idle/audio flags in
     /// sync). Returns the number of updated rows.
     pub fn update_latest_entry(&self, entry: &ActivityEntry) -> Result<usize> {
@@ -590,6 +615,85 @@ mod tests {
 
         let latest = db.get_latest_entry().unwrap().unwrap();
         assert_eq!(latest.end_time, updated.end_time);
+    }
+
+    /// Roadmap item 14 acceptance: for a fixed dataset in a temp DB, the
+    /// exported content matches the DB rows exactly.
+    #[test]
+    fn exported_content_matches_db_rows_for_a_fixed_dataset() {
+        use crate::core::export::{entries_to_csv, entries_to_json};
+
+        let (_dir, db) = test_db();
+        // Inserted out of chronological order on purpose: the export must
+        // come back sorted by start_time.
+        db.insert_activity_entry(&entry(
+            "Span",
+            "2026-01-05T10:00:00Z",
+            "2026-01-05T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Zoom",
+            "2026-01-05T09:00:00Z",
+            "2026-01-05T09:45:00Z",
+            true,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Slack",
+            "2026-01-06T08:15:00Z",
+            "2026-01-06T08:20:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let rows = db.all_entries().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(|e| e.app_name.as_str()).collect::<Vec<_>>(),
+            vec!["Zoom", "Span", "Slack"],
+            "all_entries must be ordered by start_time"
+        );
+
+        // The exact CSV bytes the database contains, header first.
+        assert_eq!(
+            entries_to_csv(&rows),
+            "startTime,endTime,title,processPath,appName,isIdle,isAudioPlaying\n\
+             2026-01-05T09:00:00.000Z,2026-01-05T09:45:00.000Z,Zoom title,C:\\Program Files\\Zoom\\Zoom.exe,Zoom,true,false\n\
+             2026-01-05T10:00:00.000Z,2026-01-05T10:30:00.000Z,Span title,C:\\Program Files\\Span\\Span.exe,Span,false,false\n\
+             2026-01-06T08:15:00.000Z,2026-01-06T08:20:00.000Z,Slack title,C:\\Program Files\\Slack\\Slack.exe,Slack,false,false\n"
+        );
+
+        // The JSON agrees with both the database rows and the CSV: same
+        // order, same values, same timestamps.
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&entries_to_json(&rows)).unwrap();
+        assert_eq!(parsed.len(), rows.len(), "JSON must carry every row");
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(parsed[i]["appName"], serde_json::json!(row.app_name));
+            assert_eq!(parsed[i]["title"], serde_json::json!(row.title));
+            assert_eq!(
+                parsed[i]["processPath"],
+                serde_json::json!(row.process_path.to_string_lossy())
+            );
+            assert_eq!(
+                parsed[i]["startTime"],
+                serde_json::json!(row
+                    .start_time
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            );
+            assert_eq!(
+                parsed[i]["endTime"],
+                serde_json::json!(row
+                    .end_time
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            );
+            assert_eq!(parsed[i]["isIdle"], serde_json::json!(row.is_idle));
+            assert_eq!(
+                parsed[i]["isAudioPlaying"],
+                serde_json::json!(row.is_audio_playing)
+            );
+        }
     }
 
     #[test]

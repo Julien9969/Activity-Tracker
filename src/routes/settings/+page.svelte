@@ -18,6 +18,7 @@
   } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { save } from "@tauri-apps/plugin-dialog";
   import { fetchSettings, saveSettings } from "$lib/services/settingsService";
   import type { Settings } from "$lib/services/settingsService";
 
@@ -217,6 +218,40 @@
   let deleteAppName = $state("");
   let deleteStatus = $state<{ ok: boolean; text: string } | null>(null);
   let deleting = $state(false);
+
+  // Export flow (roadmap item 14): the native save dialog picks the file
+  // path, then the backend serializes every recorded row and writes the
+  // file. `exporting` is set for the whole flow — including while the
+  // dialog is open — so the buttons stay disabled and a re-entrant click
+  // is ignored; a cancelled dialog (null) simply resets the status. Any
+  // failure (dialog IPC or the write itself) surfaces as an error status.
+  let exportStatus = $state<{ ok: boolean; text: string } | null>(null);
+  let exporting = $state<"csv" | "json" | null>(null);
+
+  async function exportData(kind: "csv" | "json") {
+    if (exporting !== null) return;
+    exporting = kind;
+    exportStatus = null;
+    try {
+      const filePath = await save({
+        defaultPath: `activity-export-${new Date().toISOString().slice(0, 10)}.${kind}`,
+        filters: [{ name: kind.toUpperCase(), extensions: [kind] }],
+      });
+      if (filePath === null) return; // user cancelled the dialog
+      const count = await invoke<number>(
+        kind === "csv" ? "export_activity_csv" : "export_activity_json",
+        { path: filePath },
+      );
+      exportStatus = {
+        ok: true,
+        text: `Exported ${count} ${count === 1 ? "row" : "rows"} to ${filePath}.`,
+      };
+    } catch (error) {
+      exportStatus = { ok: false, text: `Export failed: ${String(error)}` };
+    } finally {
+      exporting = null;
+    }
+  }
 
   function localMidnight(date: string): number {
     return new Date(`${date}T00:00:00`).getTime();
@@ -525,8 +560,33 @@
             <div class="space-y-3 border-t pt-3">
               <h3 class="font-semibold">Data Management</h3>
               <div class="flex gap-2">
-                <Button variant="outline" class="flex-1">Export Data</Button>
+                <Button
+                  variant="outline"
+                  class="flex-1"
+                  disabled={exporting !== null}
+                  onclick={() => exportData("csv")}
+                >
+                  Export CSV
+                </Button>
+                <Button
+                  variant="outline"
+                  class="flex-1"
+                  disabled={exporting !== null}
+                  onclick={() => exportData("json")}
+                >
+                  Export JSON
+                </Button>
               </div>
+              {#if exportStatus}
+                <p
+                  class={exportStatus.ok
+                    ? "text-sm text-green-600"
+                    : "text-sm text-destructive"}
+                  role="status"
+                >
+                  {exportStatus.text}
+                </p>
+              {/if}
               <div class="space-y-1.5">
                 <Input
                   class="h-8 w-24"

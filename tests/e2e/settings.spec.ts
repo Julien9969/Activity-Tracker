@@ -500,3 +500,72 @@ test("a failed save rolls the UI back to the last known-good document", async ({
     "true"
   );
 });
+// --- Roadmap item 14: CSV/JSON export through the native save dialog ---
+
+test("exporting CSV goes through the save dialog and reports the row count", async ({
+  page,
+}) => {
+  await openSettings(page);
+  await updateScenario(page, {
+    "plugin:dialog|save": "C:\\exports\\activity-export.csv",
+    export_activity_csv: 42,
+  });
+
+  await page.getByRole("button", { name: "Export CSV" }).click();
+
+  // The dialog was asked for a dated .csv file …
+  await expect
+    .poll(async () => (await ipcCalls(page)).some((c) => c.cmd === "plugin:dialog|save"))
+    .toBe(true);
+  const saveCall = (await ipcCalls(page)).find((c) => c.cmd === "plugin:dialog|save");
+  const options = (saveCall?.args as { options: Record<string, unknown> })?.options;
+  expect(options?.defaultPath).toMatch(/^activity-export-\d{4}-\d{2}-\d{2}\.csv$/);
+  expect(options?.filters).toEqual([{ name: "CSV", extensions: ["csv"] }]);
+
+  // … and the export command ran with exactly the chosen path, once.
+  await expect
+    .poll(async () => (await ipcCalls(page)).filter((c) => c.cmd === "export_activity_csv").length)
+    .toBe(1);
+  const exportCall = (await ipcCalls(page)).find((c) => c.cmd === "export_activity_csv");
+  expect(exportCall?.args).toEqual({ path: "C:\\exports\\activity-export.csv" });
+  await expect(
+    page.getByText("Exported 42 rows to C:\\exports\\activity-export.csv.")
+  ).toBeVisible();
+});
+
+test("exporting JSON calls the JSON command with the picked path", async ({ page }) => {
+  await openSettings(page);
+  await updateScenario(page, {
+    "plugin:dialog|save": "C:\\exports\\activity-export.json",
+    export_activity_json: 1,
+  });
+
+  await page.getByRole("button", { name: "Export JSON" }).click();
+
+  await expect
+    .poll(async () => (await ipcCalls(page)).filter((c) => c.cmd === "export_activity_json").length)
+    .toBe(1);
+  const exportCall = (await ipcCalls(page)).find((c) => c.cmd === "export_activity_json");
+  expect(exportCall?.args).toEqual({ path: "C:\\exports\\activity-export.json" });
+  expect(
+    (await ipcCalls(page)).filter((c) => c.cmd === "export_activity_csv")
+  ).toHaveLength(0);
+  // Singular count keeps its grammar.
+  await expect(page.getByText("Exported 1 row to C:\\exports\\activity-export.json.")).toBeVisible();
+});
+
+test("cancelling the save dialog performs no export", async ({ page }) => {
+  await openSettings(page);
+  await updateScenario(page, { "plugin:dialog|save": null });
+
+  await page.getByRole("button", { name: "Export CSV" }).click();
+
+  // The dialog really opened (and was cancelled by the null answer) …
+  await expect
+    .poll(async () => (await ipcCalls(page)).some((c) => c.cmd === "plugin:dialog|save"))
+    .toBe(true);
+
+  // … so nothing was exported and no status is shown.
+  expect((await ipcCalls(page)).filter((c) => c.cmd.startsWith("export_activity"))).toHaveLength(0);
+  await expect(page.getByText(/^Exported/)).toHaveCount(0);
+});

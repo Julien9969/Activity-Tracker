@@ -3,6 +3,7 @@ pub mod autostart;
 use tauri::State;
 use tracing::info;
 
+use crate::core::export::{entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{GroupedEntry, IconEntry, Settings};
@@ -109,4 +110,38 @@ pub async fn delete_entries_for_app(
     let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     db.delete_entries_for_app(&app_name)
         .map_err(|e| format!("Error deleting entries for app: {e}"))
+}
+
+/// Roadmap item 14: exports every recorded row as CSV to `path` (the file
+/// the user picked in the native save dialog). Rows are serialized in memory
+/// first, so a serialization problem can never leave a half-written file,
+/// and the database lock is released before touching the file system.
+/// Returns the number of rows written.
+#[tauri::command]
+pub async fn export_activity_csv(db: State<'_, DbState>, path: String) -> Result<usize, String> {
+    let entries = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .all_entries()
+        .map_err(|e| format!("Error reading entries for export: {e}"))?;
+    let csv = entries_to_csv(&entries);
+
+    std::fs::write(&path, csv).map_err(|e| format!("Error writing CSV file: {e}"))?;
+    info!("Exported {} activity rows to {path}", entries.len());
+    Ok(entries.len())
+}
+
+/// Same as [`export_activity_csv`] but as pretty-printed JSON.
+#[tauri::command]
+pub async fn export_activity_json(db: State<'_, DbState>, path: String) -> Result<usize, String> {
+    let entries = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .all_entries()
+        .map_err(|e| format!("Error reading entries for export: {e}"))?;
+    let json = entries_to_json(&entries);
+
+    std::fs::write(&path, json).map_err(|e| format!("Error writing JSON file: {e}"))?;
+    info!("Exported {} activity rows to {path}", entries.len());
+    Ok(entries.len())
 }
