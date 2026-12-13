@@ -1,0 +1,17 @@
+# Build workaround for MSVC 14.5x (VS 18): its STL removed the deprecated
+# `stdext` namespace, but duckdb 1.4.4 vendors fmt 6.1.2, which references
+# stdext::checked_array_iterator under `#ifdef _SECURE_SCL` (the STL always
+# defines that macro), so a fresh libduckdb-sys build fails with error C2653.
+#
+# cc-rs (the build tool libduckdb-sys uses) appends the CXXFLAGS environment
+# variable to every C++ compile; the -FI force-include pulls in a shim that
+# undefines _SECURE_SCL after STL initialisation, so fmt takes its portable
+# branch. See build-support/msvc-secure-scl-shim.h and DECISIONS.md.
+# Only libduckdb-sys compiles C++ in this workspace, so the flag is scoped
+# in effect even though [env] applies to every build.
+#
+# The absolute path is machine-specific by necessity (cl resolves -FI against
+# its working directory, not the config location); update this line if the
+# repository is moved.
+[env]
+CXXFLAGS = "-FIC:\\Users\\69juj\\Desktop\\CODE\\rust\\src-tauri\\build-support\\msvc-secure-scl-shim.h"
