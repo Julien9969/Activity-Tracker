@@ -1,4 +1,4 @@
-use crate::database::database::{get_db};
-use duckdb::{params, Connection, Result};
-use tracing::{debug, info, warn};
-
+//! Timeline queries (activity blocks for a given day).
+//!
+//! Currently empty: the timeline page still renders placeholder data.
+//! Real timeline queries will land here.

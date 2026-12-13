@@ -1,5 +1,5 @@
-use tauri::command;
 use log::info;
+use tauri::command;
 
 #[command]
 pub fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {

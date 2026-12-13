@@ -1,12 +1,12 @@
-use crate::database::database::{get_latest_entry, insert_activity_entry, update_latest_entry};
+use crate::database::DbState;
 use crate::shared::structs::ActivityEntry;
 use active_win_pos_rs::{get_active_window, ActiveWindow};
 use chrono::Utc;
-use tracing::{debug, error, info, trace};
 use system_idle_time::get_idle_time;
 use tokio::time::{interval, Duration};
+use tracing::{debug, error, info, trace};
 
-use tauri::{AppHandle, Emitter, EventTarget};
+use tauri::{AppHandle, Emitter, EventTarget, Manager};
 
 use super::audio::get_audio_playing_apps;
 
@@ -19,6 +19,7 @@ pub fn send_status(app: &AppHandle, status_update: ActivityEntry) {
 }
 
 pub async fn run_collector(app: AppHandle) {
+    let db = app.state::<DbState>();
     let mut ticker = interval(Duration::from_secs(5));
 
     loop {
@@ -40,16 +41,24 @@ pub async fn run_collector(app: AppHandle) {
                 .to_string_lossy()
                 .to_string(),
         );
-        debug!("Audio playing {} : {:?}", audio_playing_apps.len(), audio_playing_apps);
+        debug!(
+            "Audio playing {} : {:?}",
+            audio_playing_apps.len(),
+            audio_playing_apps
+        );
 
-        let entry = match get_latest_entry() {
+        // Scoped so the mutex guard is released before the match arms lock again.
+        let latest = db.lock().unwrap().get_latest_entry();
+        let entry = match latest {
             Ok(Some(mut entry))
                 if entry.app_name == window_infos.app_name
                     && entry.is_idle == is_idle
                     && entry.is_audio_playing == is_audio_playing =>
             {
                 entry.end_time = Utc::now();
-                update_latest_entry(&entry);
+                if let Err(e) = db.lock().unwrap().update_latest_entry(&entry) {
+                    error!("Error updating latest entry: {}", e);
+                }
                 info!("Updated latest entry: {}", entry);
                 entry
             }
@@ -63,7 +72,10 @@ pub async fn run_collector(app: AppHandle) {
                     is_idle,
                     is_audio_playing,
                 };
-                insert_activity_entry(&entry).unwrap();
+                if let Err(e) = db.lock().unwrap().insert_activity_entry(&entry) {
+                    error!("Error inserting activity entry: {}", e);
+                    continue;
+                }
                 info!("Inserted new entry: {}", entry);
                 entry
             }

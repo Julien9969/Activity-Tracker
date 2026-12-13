@@ -15,19 +15,17 @@ pub struct ActivityEntry {
     pub is_audio_playing: bool,
 }
 
-#[derive(Debug)]
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconEntry {
     pub process_path: String,
     pub icon_path: PathBuf,
 }
 
-#[derive(Debug)]
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupedEntry {
-    pub key: String,
+    pub name: String,
     pub total_ms: i64,
 }
 

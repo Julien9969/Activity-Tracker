@@ -10,3 +10,8 @@ vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 activity_records.duckdb
 *duckdb.wal
+
+# Test artifacts
+/test-results/
+/playwright-report/
+/blob-report/
