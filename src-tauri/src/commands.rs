@@ -3,7 +3,7 @@ pub mod autostart;
 use tauri::State;
 use tracing::info;
 
-use crate::core::export::{entries_to_csv, entries_to_json};
+use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{GroupedEntry, IconEntry, Settings};
@@ -144,4 +144,44 @@ pub async fn export_activity_json(db: State<'_, DbState>, path: String) -> Resul
     std::fs::write(&path, json).map_err(|e| format!("Error writing JSON file: {e}"))?;
     info!("Exported {} activity rows to {path}", entries.len());
     Ok(entries.len())
+}
+
+/// Roadmap item 15: copies the live database file to `dest`. The write-ahead
+/// log is checkpointed first (see `Database::backup_to`), so the copy holds
+/// every committed row.
+#[tauri::command]
+pub async fn backup_database(db: State<'_, DbState>, dest: String) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .backup_to(std::path::Path::new(&dest))
+        .map_err(|e| format!("Error creating database backup: {e}"))
+}
+
+/// Roadmap item 15: replaces the live database with the backup file at
+/// `src` and reopens it, so the app continues on the restored data.
+#[tauri::command]
+pub async fn restore_database(db: State<'_, DbState>, src: String) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .restore_from(std::path::Path::new(&src))
+        .map_err(|e| format!("Error restoring database backup: {e}"))
+}
+
+/// Roadmap item 15: imports a JSON export (the format written by
+/// `export_activity_json`) into the live database. Returns the number of
+/// imported rows. The file is read and parsed *before* the database lock is
+/// taken, so a missing or malformed file can never touch the database.
+#[tauri::command]
+pub async fn import_activity_json(db: State<'_, DbState>, path: String) -> Result<usize, String> {
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("Error reading JSON export: {e}"))?;
+    let entries = entries_from_json(&text)?;
+
+    let count = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .insert_entries(&entries)
+        .map_err(|e| format!("Error importing JSON export: {e}"))?;
+    info!("Imported {count} activity rows from {path}");
+    Ok(count)
 }

@@ -38,7 +38,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: purge removes rows older than the configured retention and keeps newer ones (temp-DB test); retention is a persisted setting.
 - [x] 14. Export to CSV and JSON
   - Accept: exported content matches DB rows for a fixed dataset in a temp DB (test); export writes through a save dialog (manual check for the dialog itself).
-- [ ] 15. Database backup, restore and import from a JSON export
+- [x] 15. Database backup, restore and import from a JSON export
   - Accept: backup produces a copy that reopens with data intact; restore replaces the live DB (temp paths only in tests); JSON import recreates rows 1:1 (tests).
 
 ## M3. Organization

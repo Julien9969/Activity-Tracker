@@ -17,9 +17,13 @@
 //!   doubled. Booleans are lowercase `true`/`false`.
 //! - JSON is a pretty-printed array of camelCase objects; an empty dataset
 //!   exports as `[]` (CSV as the header row alone).
+//! - [`entries_from_json`] parses that JSON back (roadmap item 15's import):
+//!   anything that is not a valid export document is rejected with a
+//!   descriptive error rather than silently imported.
 
 use crate::shared::structs::ActivityEntry;
 use chrono::{DateTime, SecondsFormat, Utc};
+use std::path::PathBuf;
 
 /// One timestamp rendering for both formats, so a CSV row and its JSON
 /// object can never disagree about how time is written.
@@ -85,6 +89,50 @@ pub fn entries_to_json(entries: &[ActivityEntry]) -> String {
         })
         .collect();
     serde_json::to_string_pretty(&rows).expect("plain activity values always serialize to JSON")
+}
+
+/// One JSON export object. Mirrors [`entries_to_json`]'s camelCase keys;
+/// the two booleans default to `false` so a hand-edited or foreign file
+/// that omits them still imports.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RowDto {
+    start_time: String,
+    end_time: String,
+    title: String,
+    process_path: String,
+    app_name: String,
+    #[serde(default)]
+    is_idle: bool,
+    #[serde(default)]
+    is_audio_playing: bool,
+}
+
+/// Parses a JSON export document (the output of [`entries_to_json`]) back
+/// into rows. Malformed JSON, wrong shapes and invalid timestamps are
+/// rejected with a descriptive error — importing a broken file must fail
+/// loudly instead of half-populating the database.
+pub fn entries_from_json(text: &str) -> Result<Vec<ActivityEntry>, String> {
+    let rows: Vec<RowDto> =
+        serde_json::from_str(text).map_err(|e| format!("Invalid export JSON: {e}"))?;
+    rows.into_iter()
+        .map(|row| {
+            let parse_ts = |value: &str| -> Result<DateTime<Utc>, String> {
+                DateTime::parse_from_rfc3339(value)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|e| format!("Invalid timestamp \"{value}\": {e}"))
+            };
+            Ok(ActivityEntry {
+                start_time: parse_ts(&row.start_time)?,
+                end_time: parse_ts(&row.end_time)?,
+                title: row.title,
+                process_path: PathBuf::from(row.process_path),
+                app_name: row.app_name,
+                is_idle: row.is_idle,
+                is_audio_playing: row.is_audio_playing,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -211,5 +259,66 @@ mod tests {
             "JSON lost the unicode title"
         );
         assert!(json.contains("Appé"));
+    }
+
+    #[test]
+    fn json_round_trips_through_entries_from_json() {
+        let rows = [
+            entry(
+                "2026-01-02T03:04:05.678Z",
+                "2026-01-02T04:05:06Z",
+                "Café 日本",
+                "App",
+                false,
+                true,
+            ),
+            entry(
+                "2026-01-03T00:00:00Z",
+                "2026-01-03T00:00:01Z",
+                "Break",
+                "Other",
+                true,
+                false,
+            ),
+        ];
+        let parsed = entries_from_json(&entries_to_json(&rows)).unwrap();
+        assert_eq!(parsed.len(), rows.len());
+        for (got, want) in parsed.iter().zip(rows.iter()) {
+            assert_eq!(got.start_time, want.start_time);
+            assert_eq!(got.end_time, want.end_time);
+            assert_eq!(got.title, want.title);
+            assert_eq!(got.process_path, want.process_path);
+            assert_eq!(got.app_name, want.app_name);
+            assert_eq!(got.is_idle, want.is_idle);
+            assert_eq!(got.is_audio_playing, want.is_audio_playing);
+        }
+        // An exported empty dataset imports back as zero rows.
+        assert!(entries_from_json("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn entries_from_json_rejects_malformed_documents_loudly() {
+        // Not JSON at all.
+        assert!(entries_from_json("not json").is_err());
+        // Valid JSON, wrong shape (the export is an array of objects).
+        assert!(entries_from_json("{\"startTime\": 1}").is_err());
+        // Right shape, but a timestamp that is not RFC 3339.
+        let bad_ts = r#"[{"startTime":"yesterday","endTime":"2026-01-02T04:05:06Z",
+                        "title":"t","processPath":"p","appName":"a"}]"#;
+        // `.err().unwrap()` rather than `unwrap_err()`: the success type
+        // (`ActivityEntry`) does not implement `Debug`, which
+        // `unwrap_err()` would require.
+        let err = entries_from_json(bad_ts).err().unwrap();
+        assert!(err.contains("Invalid timestamp"), "unexpected error: {err}");
+        // A missing required field is rejected, not defaulted.
+        let missing = r#"[{"startTime":"2026-01-02T03:04:05Z","endTime":"2026-01-02T04:05:06Z",
+                           "title":"t","processPath":"p"}]"#;
+        assert!(entries_from_json(missing).is_err());
+        // The booleans are optional: omitted flags import as false.
+        let minimal = r#"[{"startTime":"2026-01-02T03:04:05Z","endTime":"2026-01-02T04:05:06Z",
+                           "title":"t","processPath":"p","appName":"a"}]"#;
+        let rows = entries_from_json(minimal).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].is_idle && !rows[0].is_audio_playing);
     }
 }
