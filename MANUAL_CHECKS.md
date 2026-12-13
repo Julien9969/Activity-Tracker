@@ -76,6 +76,30 @@ is focused (not even a session extension); recording of other apps resumes
 within one tick (~5 s) of switching back. Removing the exclusion resumes
 recording for that app without a restart.
 
+### Deleting data (roadmap item 12)
+
+> **Warning: deletion is permanent and these steps delete rows from your
+> real database.** Only run them on a database you don't mind emptying — or
+> copy the `activity.db` file aside first so you can restore it.
+
+1. Open Settings → Data Management → "Delete Everything". A red-bordered
+   confirmation banner appears naming the action.
+2. Click **Cancel** → the banner closes and the dashboard/history is
+   untouched (no rows were deleted).
+3. Click "Delete Everything" again → **Confirm Delete** → a "Deleted N
+   rows." message appears and the dashboard/history shows no activity.
+4. Record a couple of sessions (or restore the backup), then use
+   **Delete by App**: type an app name (e.g. `notepad.exe`) → Continue →
+   confirm. → Only that app's rows are gone; other apps remain.
+5. Use **Delete Date Range**: pick yesterday as both dates → Continue →
+   confirm. → Rows that started yesterday are deleted; a session that
+   started days earlier and continued into yesterday is kept, as the UI
+   states.
+→ Expected: every mode requires the explicit confirmation, never deletes
+without it, and the reported row count matches what disappeared. A failed
+delete (e.g. DB locked by an external process) shows an error instead of a
+count.
+
 ### Sleep / hibernate / lock / shutdown (no phantom time)
 1. Note the current time, then suspend the machine (sleep) for ~10 minutes and
    resume.

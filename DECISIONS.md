@@ -395,6 +395,54 @@ without asking, with the reason.
   renders off and writes nothing — the mapping gap that a placeholder-valued
   default would otherwise hide.
 
+## Deleting data (roadmap item 12)
+
+- **Three commands, all parameterized, all returning the row count** —
+  `delete_all_entries`, `delete_entries_between(start, end)` and
+  `delete_entries_for_app(app)` in `commands.rs` over matching `Database`
+  methods. The row count is what the UI reports ("Deleted N rows."), so the
+  user sees exactly what went away. Defensive guards return `Ok(0)` for a
+  degenerate input (inverted or empty range, empty app name) instead of
+  deleting everything or erroring — an empty `app_name` must never be
+  treated as "no filter". App names are trimmed on both sides and matched
+  **case-sensitively**: stored values are the real process names (e.g.
+  `Spotify.exe`), so typing `spotify.exe` deletes 0 rows — a safe failure
+  the UI reports honestly rather than a fuzzy match that could over-delete.
+- **Range semantics: anchored to the row start, both dates inclusive** — a
+  row is deleted when `start_time` falls in `[start_ms, end_ms)`, i.e. start
+  inclusive, end exclusive. The frontend sends the end as *the next local
+  midnight after the chosen end date*, so both chosen calendar days count as
+  deleted. A session that started before the range and continues into it is
+  **kept**: rewriting or splitting historical rows to partially delete them
+  is destructive surgery with no acceptance criterion behind it, and the UI
+  says so ("Sessions that started earlier and continue into the range are
+  kept."). Dates are converted to local midnight with `${date}T00:00:00` and
+  the next day via `setDate(+1)` on a real `Date`, which is DST-robust — no
+  hand-computed offsets.
+- **Two-step inline confirmation, not a dialog** — every mode goes through
+  an explicit confirmation banner naming exactly what will be deleted
+  ("Delete ALL recorded activity?", the chosen date range, or the quoted
+  app name) before any IPC call. The repo has no dialog component (and
+  adding bits-ui's dialog for this was judged heavier than the feature
+  needs), so the confirmation follows the item-10 add-flow pattern: a
+  pending-action state, a destructive banner with "Confirm Delete" /
+  "Cancel", and a `role="status"` result line. Cancelling never issues a
+  command; a failed delete shows the error and keeps the confirmation up so
+  it can be retried.
+- **Tests** — temp-DB acceptance per mode: boundary pinning for the range
+  (row starting exactly at `start` deleted, exactly at `end` kept, spanning
+  row kept, both ends of the day verified against `epoch_ms`), per-app
+  deletes only that app (unknown and empty names → 0 rows), and delete-all
+  empties the table including the "latest entry" read. E2E per mode: the
+  confirmation is required (zero delete calls before "Confirm Delete",
+  zero after "Cancel"), the validation errors (inverted range, missing date,
+  empty app name) issue no IPC at all, the successful call is asserted with
+  its exact arguments — the range's epoch values are computed in the page's
+  own timezone inside the assertion, so the test cannot flake across TZs —
+  and the reported count is shown.
+- **Export Data stays inert** — the button is a placeholder until item 14;
+  this item only ships the delete paths.
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

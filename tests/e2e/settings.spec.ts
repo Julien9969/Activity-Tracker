@@ -198,6 +198,117 @@ test("a persisted off document renders the window-title switch off", async ({ pa
   expect(saves).toHaveLength(0);
 });
 
+test("deleting everything requires an explicit confirmation", async ({ page }) => {
+  await openSettings(page);
+  await updateScenario(page, { delete_all_entries: 3 });
+
+  await page.getByRole("button", { name: "Delete Everything" }).click();
+
+  // The confirmation is shown …
+  await expect(page.getByText("Delete ALL recorded activity?")).toBeVisible();
+  // … but nothing has been deleted yet.
+  expect((await ipcCalls(page)).filter((c) => c.cmd === "delete_all_entries")).toHaveLength(0);
+
+  // Cancel dismisses the confirmation without any IPC call.
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByText("Delete ALL recorded activity?")).toHaveCount(0);
+  expect((await ipcCalls(page)).filter((c) => c.cmd === "delete_all_entries")).toHaveLength(0);
+
+  // Confirming runs the delete exactly once and reports the count.
+  await page.getByRole("button", { name: "Delete Everything" }).click();
+  await page.getByRole("button", { name: "Confirm Delete" }).click();
+  await expect
+    .poll(async () => {
+      return (await ipcCalls(page)).filter((c) => c.cmd === "delete_all_entries").length;
+    })
+    .toBe(1);
+  await expect(page.getByText("Deleted 3 rows.")).toBeVisible();
+});
+
+test("deleting a date range sends local midnight boundaries after confirmation", async ({
+  page,
+}) => {
+  await openSettings(page);
+  await updateScenario(page, { delete_entries_between: 2 });
+
+  await page.getByRole("button", { name: "Delete Date Range" }).click();
+
+  // An incomplete range is rejected before any confirmation or IPC call.
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText("Pick both a start and an end date.")).toBeVisible();
+  expect(
+    (await ipcCalls(page)).filter((c) => c.cmd === "delete_entries_between")
+  ).toHaveLength(0);
+
+  // An inverted range is rejected too.
+  await page.getByLabel("Delete range from").fill("2026-01-07");
+  await page.getByLabel("Delete range to").fill("2026-01-05");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText("The end date must not be before the start date.")).toBeVisible();
+  expect(
+    (await ipcCalls(page)).filter((c) => c.cmd === "delete_entries_between")
+  ).toHaveLength(0);
+
+  // A valid range leads to the confirmation step.
+  await page.getByLabel("Delete range from").fill("2026-01-05");
+  await page.getByLabel("Delete range to").fill("2026-01-07");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText("Delete all activity from 2026-01-05 to 2026-01-07?")).toBeVisible();
+  expect(
+    (await ipcCalls(page)).filter((c) => c.cmd === "delete_entries_between")
+  ).toHaveLength(0);
+
+  await page.getByRole("button", { name: "Confirm Delete" }).click();
+
+  // The command carries local midnight of `from` and of the day after `to`
+  // (computed in the page's own timezone), and nothing else is deleted.
+  await expect
+    .poll(async () => {
+      const calls = (await ipcCalls(page)).filter((c) => c.cmd === "delete_entries_between");
+      if (calls.length !== 1) return false;
+      const args = calls[0].args as { startTimeMs: number; endTimeMs: number };
+      const expected = await page.evaluate(() => ({
+        start: new Date("2026-01-05T00:00:00").getTime(),
+        end: new Date("2026-01-08T00:00:00").getTime(),
+      }));
+      return args.startTimeMs === expected.start && args.endTimeMs === expected.end;
+    })
+    .toBe(true);
+  await expect(page.getByText("Deleted 2 rows.")).toBeVisible();
+});
+
+test("deleting by app requires an explicit confirmation", async ({ page }) => {
+  await openSettings(page);
+  await updateScenario(page, { delete_entries_for_app: 1 });
+
+  await page.getByRole("button", { name: "Delete by App" }).click();
+
+  // An empty app name is rejected before any confirmation or IPC call.
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText("Type the app name to delete.")).toBeVisible();
+  expect(
+    (await ipcCalls(page)).filter((c) => c.cmd === "delete_entries_for_app")
+  ).toHaveLength(0);
+
+  // A named app leads to the confirmation step …
+  await page.getByLabel("App name to delete").fill("Spotify.exe");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText('Delete all activity for "Spotify.exe"?')).toBeVisible();
+
+  // … and confirming deletes exactly that app, reported in the singular.
+  await page.getByRole("button", { name: "Confirm Delete" }).click();
+  await expect
+    .poll(async () => {
+      const calls = (await ipcCalls(page)).filter((c) => c.cmd === "delete_entries_for_app");
+      return (
+        calls.length === 1 &&
+        (calls[0].args as { appName: string }).appName === "Spotify.exe"
+      );
+    })
+    .toBe(true);
+  await expect(page.getByText("Deleted 1 row.")).toBeVisible();
+});
+
 test("removing an excluded app persists the reduced list", async ({ page }) => {
   await openSettings(page);
 
