@@ -127,6 +127,24 @@ pub async fn get_category_sessions(
         .map_err(|e| format!("Error fetching category sessions: {e}"))
 }
 
+/// Roadmap item 29: recorded sessions whose app name or window title
+/// contains `term` — case-insensitive, literal and parameterized, most
+/// recent first, at most `limit` rows. Same session shape as
+/// [`get_trends_sessions`], so the client renders results with the
+/// formatters and contract the detail pages already use. An empty or
+/// whitespace-only `term` matches nothing without scanning the rows.
+#[tauri::command]
+pub async fn search_activity(
+    db: State<'_, DbState>,
+    term: String,
+    limit: i64,
+) -> Result<Vec<TrendSession>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .search_activity(&term, limit)
+        .map_err(|e| format!("Error searching activity: {e}"))
+}
+
 /// Returns icons for apps active in `[start_time, end_time)` (epoch ms).
 /// Callers compute the range from *local* day boundaries (correct across
 /// time zones and DST) and pass plain epoch milliseconds; the backend never

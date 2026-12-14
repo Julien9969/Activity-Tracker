@@ -36,8 +36,13 @@ import {
   refreshCategoryDetail,
   refreshDashboard,
   refreshData,
+  refreshSearch,
   refreshTimeline,
   refreshTrends,
+  SEARCH_RESULT_LIMIT,
+  searchError,
+  searchLoading,
+  searchResults,
   selectedRange,
   timelineError,
   timelineLoading,
@@ -69,6 +74,7 @@ type CategoryDetailArgs = {
   startTime: number;
   endTime: number;
 };
+type SearchArgs = { term: string; limit: number };
 
 function trend(
   appName: string,
@@ -110,6 +116,9 @@ beforeEach(() => {
   categoryDetailSessions.set([]);
   categoryDetailError.set("");
   categoryDetailLoading.set(true);
+  searchResults.set([]);
+  searchError.set("");
+  searchLoading.set(false);
   selectDay(2026, 1, 15);
 });
 
@@ -1319,5 +1328,109 @@ describe("refreshCategoryDetail", () => {
     release([trend("Work", 2, 60_000)]);
     await pending;
     expect(get(categoryDetailSessions)).toEqual([trend("Work", 2, 60_000)]);
+  });
+});
+
+describe("refreshSearch", () => {
+  it("queries search_activity with the term and the default limit", async () => {
+    const calls: Array<{ cmd: string; args: SearchArgs }> = [];
+    const session = trend("Code", new Date(2026, 0, 15, 9, 0).getTime(), 30 * 60_000, "main.rs");
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as SearchArgs });
+      return [session];
+    });
+
+    await refreshSearch("main");
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("search_activity");
+    expect(calls[0].args.term).toBe("main");
+    expect(calls[0].args.limit).toBe(SEARCH_RESULT_LIMIT);
+
+    expect(get(searchResults)).toEqual([session]);
+    expect(get(searchLoading)).toBe(false);
+    expect(get(searchError)).toBe("");
+  });
+
+  it("passes an explicit limit through to the backend", async () => {
+    const calls: Array<{ cmd: string; args: SearchArgs }> = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as SearchArgs });
+      return [];
+    });
+
+    await refreshSearch("code", 10);
+
+    expect(calls[0].args.term).toBe("code");
+    expect(calls[0].args.limit).toBe(10);
+  });
+
+  it("surfaces backend failures in the search error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshSearch("code");
+
+    expect(get(searchError)).toContain("db exploded");
+    expect(get(searchResults)).toEqual([]);
+    expect(get(searchLoading)).toBe(false);
+  });
+
+  it("ignores a stale response when a newer search is in flight", async () => {
+    const fresh = trend("Fresh", 1, 60_000);
+    let resolveStale!: (sessions: TrendSession[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        // The first query stays pending until the test resolves it — a
+        // slow response that lands after a newer one must not win.
+        return new Promise<TrendSession[]>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return [fresh];
+    });
+
+    const first = refreshSearch("stale-term");
+    const second = refreshSearch("fresh-term");
+
+    await second;
+    expect(get(searchResults)).toEqual([fresh]);
+
+    resolveStale([trend("Stale", 2, 60_000)]);
+    await first;
+
+    // The late stale response is dropped instead of overwriting the
+    // newer search's results.
+    expect(get(searchResults)).toEqual([fresh]);
+    expect(get(searchLoading)).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  it("clears the previous term's results when a new request starts", async () => {
+    // Simulates a route change: the module-level store still holds the
+    // previous term's matches when the new search starts loading.
+    searchResults.set([trend("Previous", 1, 60_000)]);
+
+    let release!: (sessions: TrendSession[]) => void;
+    mockIPC(
+      () =>
+        new Promise<TrendSession[]>((resolve) => {
+          release = resolve;
+        })
+    );
+
+    const pending = refreshSearch("code");
+
+    // While the request is in flight the old matches must be gone, or the
+    // page renders another query's results under this one's query.
+    expect(get(searchResults)).toEqual([]);
+    expect(get(searchLoading)).toBe(true);
+
+    release([trend("Code", 2, 60_000)]);
+    await pending;
+    expect(get(searchResults)).toEqual([trend("Code", 2, 60_000)]);
   });
 });

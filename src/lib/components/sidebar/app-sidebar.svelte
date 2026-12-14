@@ -4,6 +4,7 @@
 	import CommandIcon from "@lucide/svelte/icons/command";
 	import GalleryVerticalEndIcon from "@lucide/svelte/icons/gallery-vertical-end";
 	import HouseIcon from "@lucide/svelte/icons/house";
+	import SearchIcon from "@lucide/svelte/icons/search";
 	import Settings2Icon from "@lucide/svelte/icons/settings-2";
 	import TimelineIcon from "@lucide/svelte/icons/timeline";
 	import { page } from "$app/state";
@@ -56,6 +57,11 @@
 				title: "Trends",
 				url: "/trends",
 				icon: ChartLineIcon,
+			},
+			{
+				title: "Search",
+				url: "/search",
+				icon: SearchIcon,
 			},
 			{
 				title: "Settings",

@@ -242,6 +242,35 @@ previous page) and the window label updates.
 no fallback rewrite for unknown paths. If it does not resolve, record it
 here as a confirmed limitation; do not treat it as a data bug.
 
+### Search (item 29)
+The query logic is fully tested (Rust over a temp DB, vitest store
+behaviour, E2E with mocked IPC); real-data search behaviour, result
+ordering at volume and the row layout are not.
+1. `npm run tauri dev`; open Search from the sidebar and type a term that
+   appears in several app names and window titles (e.g. part of a repo
+   name).
+→ Expected: matches appear newest-first, each row shows the app name (a
+link to its detail page), the window title ("(no title)" when none), a
+local timestamp and a duration badge; the count line says how many
+sessions and that they are newest-first, capped at 50.
+2. Search for a term containing `%`, `_` or a backslash (e.g. `100%` from
+   a spreadsheet title).
+→ Expected: those characters match literally; nothing crashes and no
+spurious extra matches appear.
+3. Search for SQL-ish input like `'; DROP TABLE activityRecords; --`.
+→ Expected: "No matches" and the database is untouched (reopen the app /
+other views and the data is intact).
+4. Submit an empty term and watch the network of Tauri calls (or simply
+   the UI).
+→ Expected: the hint stays visible and no search runs.
+5. Copy the URL of a result page and paste it in a fresh session (or use
+   back/forward between two different searches).
+→ Expected: the query comes back from the URL, the input is seeded with
+it and the same results re-run.
+6. Repeat in light/dark/system themes and at a narrow window width.
+→ Expected: rows stay readable (titles truncate, duration badge keeps its
+width) and nothing overflows in every theme.
+
 ### Visual polish / accessibility (items 42, 43)
 1. Tab through every page; check focus rings, labels on icon-only buttons,
    contrast of muted text.

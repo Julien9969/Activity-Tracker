@@ -1426,3 +1426,48 @@ without asking, with the reason.
   trends was documented against would add a third convention for a row
   shape that only hand-edited or corrupted databases produce. Pinned by
   `trends_excludes_rows_with_a_null_is_idle_flag`.
+
+## Search (roadmap item 29)
+- **Literal, case-insensitive substring matching via escaped `%term%`
+  ILIKE** — the term is escaped for LIKE metacharacters (`\`, `%`, `_`,
+  escape char first so `\\` cannot introduce a wildcard) and wrapped in
+  wildcards for "contains" semantics; the whole pattern travels as a bound
+  parameter (`ILIKE ?1 ESCAPE '\'`), so SQL injection is structurally
+  impossible and metacharacters in the term match literally. Pinned by
+  `search_matches_like_metacharacters_literally` and
+  `search_terms_cannot_inject_sql_and_leave_the_database_intact`.
+- **Search only finds recorded (tracked) activity** — the predicate is the
+  same `(is_idle = 0 OR is_audio_playing = 1) AND end_time IS NOT NULL`
+  used by every other analytical surface, so search results can never
+  include idle or still-open rows that no other view counts.
+- **Reuse of `TrendSession`** — search returns the existing
+  `{ appName, title, startMs, durationMs }` shape instead of a new type:
+  the frontend row renders the same fields the timeline and detail pages
+  use, and no new serialization path is needed.
+- **Most-recent-first with an id tie-break, and a bound limit** —
+  `ORDER BY start_time DESC, id DESC` (id breaks ties deterministically),
+  `LIMIT ?2` bound from the client. The frontend caps at
+  `SEARCH_RESULT_LIMIT = 50`; the backend honors whatever limit it is
+  given, and 0 legitimately returns nothing. Pinned by
+  `search_orders_most_recent_first_and_honors_the_limit`.
+- **Empty or whitespace-only terms match nothing** — short-circuited to an
+  empty result in both the backend and the route: there is no
+  "match everything" search, and a blank query shows a hint without ever
+  reaching the backend.
+- **The query lives in the URL (`/search?q=…`)** — results are linkable,
+  and back/forward re-runs them (a `$effect` re-seeds the input from the
+  URL, covering deep links). Typing alone never searches; only submit
+  navigates. Both entry points trim the term (route and backend), so a
+  padded deep link like `?q=%20code%20` searches exactly like the
+  submitted form; re-submitting an unchanged term re-runs the request
+  directly, because `goto()` to an identical URL is a no-op and the
+  error state would otherwise be stuck. A negative limit is clamped to
+  zero in the backend. The route declares `prerender = false` and is
+  served through the static adapter's `200.html` fallback, like the
+  item-28 detail pages.
+- **Search rows show sub-minute precision** — durations below 60s render
+  as seconds ("30s"), minute precision above: a 30-second window would
+  round to "0m"/"1m" at minute precision, which is misleading for short
+  windows.
+- **No new dependencies** — search is one parameterized DuckDB query;
+  nothing else was needed.

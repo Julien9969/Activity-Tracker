@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod details;
+pub mod search;
 pub mod timeline;
 pub mod trends;
 
@@ -4535,6 +4536,371 @@ mod tests {
         // A category id with no rows, and an empty window: nothing.
         assert!(db.get_category_sessions(9, day, next).unwrap().is_empty());
         assert!(db.get_category_sessions(7, next, next).unwrap().is_empty());
+    }
+
+    // ---- Search (roadmap item 29) ----
+    // The search query binds the term as a parameter, escapes the LIKE
+    // metacharacters and declares `ESCAPE '\'`, so a term is matched
+    // literally and case-insensitively and can never reach the SQL text.
+    // Only tracked time is searched, like every analytical surface.
+
+    /// The common case of [`raw_row`]: a tracked row with a custom title
+    /// and no audio (the entry API derives `"{app} title"`, and the
+    /// search tests need real title variety).
+    fn raw_entry(db: &Database, start: &str, end: Option<&str>, title: &str, app: &str, id: i64) {
+        raw_row(db, start, end, title, app, false, false, id);
+    }
+
+    /// A hand-crafted positional INSERT with full control over every
+    /// column. Column order of `activityRecords`: start_time, end_time,
+    /// title, process_path, app_name, is_idle, is_audio_playing,
+    /// category_id, id, manual.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_row(
+        db: &Database,
+        start: &str,
+        end: Option<&str>,
+        title: &str,
+        app: &str,
+        is_idle: bool,
+        is_audio_playing: bool,
+        id: i64,
+    ) {
+        let end_sql = match end {
+            Some(end) => format!("'{end}'"),
+            None => "NULL".to_string(),
+        };
+        let safe_title = title.replace('\'', "''");
+        let sql = format!(
+            "INSERT INTO activityRecords VALUES (
+                '{start}', {end_sql},
+                '{safe_title}', 'C:\\Program Files\\{app}\\{app}.exe', '{app}',
+                {is_idle}, {is_audio_playing}, NULL, {id}, false
+            )",
+        );
+        db.conn.execute(sql.as_str(), params![]).unwrap();
+    }
+
+    /// Runs a search and returns just the titles, most recent first.
+    fn search_titles(db: &Database, term: &str) -> Vec<String> {
+        db.search_activity(term, 50)
+            .unwrap()
+            .into_iter()
+            .map(|session| session.title)
+            .collect()
+    }
+
+    #[test]
+    fn search_matches_app_and_title_case_insensitively_and_nothing_else() {
+        let (_dir, db) = test_db();
+        // App-name match via the entry API (its title "Code title"
+        // contains the term too — one row, one match).
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        // Title-only matches, inserted out of chronological order.
+        raw_entry(
+            &db,
+            "2026-01-01 11:00:00",
+            Some("2026-01-01 11:20:00"),
+            "Meeting Notes - Q3",
+            "Obsidian",
+            100,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 12:00:00",
+            Some("2026-01-01 12:10:00"),
+            "meeting notes",
+            "Obsidian",
+            101,
+        );
+        // Idle without audio that matches the term: not tracked.
+        raw_row(
+            &db,
+            "2026-01-01 13:00:00",
+            Some("2026-01-01 14:00:00"),
+            "code review",
+            "Code",
+            true,
+            false,
+            102,
+        );
+        // No end time: never a completed session.
+        raw_row(
+            &db,
+            "2026-01-01 15:00:00",
+            None,
+            "code open",
+            "Code",
+            false,
+            false,
+            103,
+        );
+        // Idle WITH audio that matches the term: tracked time.
+        raw_row(
+            &db,
+            "2026-01-01 16:00:00",
+            Some("2026-01-01 16:05:00"),
+            "lo-fi code radio",
+            "Spotify",
+            true,
+            true,
+            104,
+        );
+
+        // Case-insensitive on the title; nothing else matches "notes".
+        let sessions = db.search_activity("notes", 50).unwrap();
+        let titles: Vec<&str> = sessions.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["meeting notes", "Meeting Notes - Q3"],
+            "case-insensitive title substring, most recent first"
+        );
+        assert_eq!(sessions[0].duration_ms, 10 * 60 * 1000);
+
+        // An upper-case term matches the app name too; the idle-without-
+        // audio row and the row without an end time never show up.
+        let sessions = db.search_activity("CODE", 50).unwrap();
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(
+            apps,
+            vec!["Spotify", "Code"],
+            "tracked rows only, most recent first"
+        );
+        assert_eq!(sessions[1].start_ms, epoch_ms("2026-01-01T09:00:00Z"));
+
+        // A term that matches nothing anywhere.
+        assert!(db.search_activity("chrome", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_matches_like_metacharacters_literally() {
+        let (_dir, db) = test_db();
+        // Same start time on every row, so the ordering is decided by
+        // the `id DESC` tie-break: 204, 203, 202, 201, 200.
+        raw_entry(
+            &db,
+            "2026-01-01 09:00:00",
+            Some("2026-01-01 09:30:00"),
+            "Revenue 100%",
+            "Sheets",
+            200,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 09:00:00",
+            Some("2026-01-01 09:15:00"),
+            "50% off",
+            "Sheets",
+            201,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 09:00:00",
+            Some("2026-01-01 09:10:00"),
+            "no percent here",
+            "Docs",
+            202,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 09:00:00",
+            Some("2026-01-01 09:20:00"),
+            "file_2026.txt",
+            "Docs",
+            203,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 09:00:00",
+            Some("2026-01-01 09:05:00"),
+            "back\\slash",
+            "Docs",
+            204,
+        );
+
+        assert_eq!(
+            search_titles(&db, "%"),
+            vec!["50% off", "Revenue 100%"],
+            "a bare % is a literal percent sign, not a wildcard"
+        );
+        assert_eq!(
+            search_titles(&db, "_"),
+            vec!["file_2026.txt"],
+            "a bare _ is a literal underscore, not a single-character wildcard"
+        );
+        assert_eq!(search_titles(&db, "100%"), vec!["Revenue 100%"]);
+        assert_eq!(search_titles(&db, "file_2026.txt"), vec!["file_2026.txt"]);
+        assert_eq!(
+            search_titles(&db, "back\\slash"),
+            vec!["back\\slash"],
+            "a backslash in the term is matched literally"
+        );
+        assert_eq!(
+            search_titles(&db, "\\"),
+            vec!["back\\slash"],
+            "a lone backslash is an escaped literal character, not an error"
+        );
+        assert_eq!(
+            search_titles(&db, "no percent"),
+            vec!["no percent here"],
+            "a plain multi-word term matches its substring literally"
+        );
+    }
+
+    #[test]
+    fn search_terms_cannot_inject_sql_and_leave_the_database_intact() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:30:00Z",
+            false,
+        ))
+        .unwrap();
+        raw_entry(
+            &db,
+            "2026-01-01 10:00:00",
+            Some("2026-01-01 10:30:00"),
+            "safe title",
+            "Notepad",
+            300,
+        );
+
+        // Classic injection strings, metacharacter bombs and quote pairs:
+        // every one is a *literal* term, none matches anything, and none
+        // errors — the term never reaches the SQL text.
+        for term in [
+            "'; DROP TABLE activityRecords; --",
+            "\" OR 1=1; --",
+            "' OR '1'='1",
+            "%'; DELETE FROM activityRecords WHERE '1'='1",
+            "100%; _ \\ ''",
+        ] {
+            assert!(
+                db.search_activity(term, 50).unwrap().is_empty(),
+                "term {term:?} must match nothing literally"
+            );
+        }
+
+        // The database is intact: the table still answers queries and
+        // the normal search still works.
+        assert_eq!(search_titles(&db, "safe"), vec!["safe title"]);
+        let sessions = db.search_activity("cod", 50).unwrap();
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(apps, vec!["Code"]);
+        assert_eq!(db.schema_version().unwrap(), 7);
+    }
+
+    #[test]
+    fn search_empty_or_whitespace_term_matches_nothing() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:30:00Z",
+            false,
+        ))
+        .unwrap();
+        assert!(db.search_activity("", 50).unwrap().is_empty(), "empty term");
+        assert!(
+            db.search_activity("   ", 50).unwrap().is_empty(),
+            "whitespace term"
+        );
+        assert!(
+            db.search_activity("\t\n", 50).unwrap().is_empty(),
+            "control-character term"
+        );
+        // The table is untouched and a normal search still works.
+        assert_eq!(search_titles(&db, "cod"), vec!["Code title"]);
+        // The term is trimmed first, so padded input — e.g. a deep link
+        // like /search?q=%20code%20 — behaves exactly like the trimmed
+        // term the submit path sends.
+        assert_eq!(search_titles(&db, "  cod  "), vec!["Code title"]);
+    }
+
+    #[test]
+    fn search_orders_most_recent_first_and_honors_the_limit() {
+        let (_dir, db) = test_db();
+        raw_entry(
+            &db,
+            "2026-01-01 13:00:00",
+            Some("2026-01-01 13:30:00"),
+            "alpha 5",
+            "Proj",
+            401,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 12:00:00",
+            Some("2026-01-01 12:30:00"),
+            "alpha 4",
+            "Proj",
+            402,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 11:00:00",
+            Some("2026-01-01 11:30:00"),
+            "alpha 3",
+            "Proj",
+            403,
+        );
+        let titles: Vec<String> = db
+            .search_activity("alpha", 2)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["alpha 5", "alpha 4"],
+            "most recent first, capped by the limit"
+        );
+
+        // Same start time: the tie breaks on id, descending.
+        raw_entry(
+            &db,
+            "2026-01-01 10:00:00",
+            Some("2026-01-01 10:05:00"),
+            "tie a",
+            "Proj",
+            500,
+        );
+        raw_entry(
+            &db,
+            "2026-01-01 10:00:00",
+            Some("2026-01-01 10:05:00"),
+            "tie b",
+            "Proj",
+            501,
+        );
+        assert_eq!(
+            search_titles(&db, "tie"),
+            vec!["tie b", "tie a"],
+            "equal start times order by id, descending"
+        );
+
+        assert!(
+            db.search_activity("alpha", 0).unwrap().is_empty(),
+            "limit 0 caps the result to nothing"
+        );
+        assert!(
+            db.search_activity("alpha", -5).unwrap().is_empty(),
+            "a negative limit is clamped to zero, not an engine error"
+        );
     }
 
     #[test]
