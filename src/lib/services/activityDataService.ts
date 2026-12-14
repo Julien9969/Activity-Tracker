@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { get, writable } from "svelte/store";
-import { getLocalTimeZone, today, type DateValue } from "@internationalized/date";
+import {
+    CalendarDate,
+    getLocalTimeZone,
+    today,
+    type DateValue,
+} from "@internationalized/date";
 import type { DateRange } from "bits-ui";
 
 export type GroupedEntry = { name: string; totalMs: number };
@@ -171,6 +176,67 @@ export function rangeWindowMs(range: DateRange | undefined): {
     const end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() + 1);
 
     return { startMs: start.getTime(), endMs: end.getTime(), endDay };
+}
+
+export type RangePreset = "day" | "week" | "month" | "year";
+
+/**
+ * The range of the `preset` unit containing `anchor` (roadmap item 26).
+ * Weeks start on Monday, matching the calendar grid. Month and year ranges
+ * span the whole calendar unit — December ends on the 31st and rolls into
+ * the next year, February ends on the 28th or 29th depending on the year.
+ * Everything is built from local calendar getters and `Date` constructor
+ * arithmetic (which resolves day overflow and negatives), so the boundaries
+ * are DST-correct and month/year rollovers work in both directions.
+ */
+export function presetRange(
+    preset: RangePreset,
+    anchor: Date
+): { start: CalendarDate; end: CalendarDate } {
+    const year = anchor.getFullYear();
+    const month = anchor.getMonth();
+    const day = anchor.getDate();
+
+    if (preset === "day") {
+        return {
+            start: new CalendarDate(year, month + 1, day),
+            end: new CalendarDate(year, month + 1, day),
+        };
+    }
+
+    if (preset === "week") {
+        // Monday-first: maps Sunday(0) six days back, Monday(1) to zero.
+        // Negative and overflowing day numbers roll over via the constructor.
+        const mondayOffset = (anchor.getDay() + 6) % 7;
+        const monday = new Date(year, month, day - mondayOffset);
+        const sunday = new Date(year, month, day - mondayOffset + 6);
+        return {
+            start: new CalendarDate(
+                monday.getFullYear(),
+                monday.getMonth() + 1,
+                monday.getDate()
+            ),
+            end: new CalendarDate(
+                sunday.getFullYear(),
+                sunday.getMonth() + 1,
+                sunday.getDate()
+            ),
+        };
+    }
+
+    if (preset === "month") {
+        // Day 0 of the next month is the last day of this one.
+        const daysInMonth = new Date(year, month + 1, 0).getDate();
+        return {
+            start: new CalendarDate(year, month + 1, 1),
+            end: new CalendarDate(year, month + 1, daysInMonth),
+        };
+    }
+
+    return {
+        start: new CalendarDate(year, 1, 1),
+        end: new CalendarDate(year, 12, 31),
+    };
 }
 
 export async function refreshData(): Promise<void> {
