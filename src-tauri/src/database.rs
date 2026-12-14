@@ -1,3 +1,4 @@
+pub mod calendar;
 pub mod timeline;
 
 use crate::core::categorize;
@@ -3957,6 +3958,142 @@ mod tests {
         // The raw insert set id = 1: it travels with the session so the UI
         // can key rows unambiguously.
         assert_eq!(sessions[0].id, 1);
+    }
+
+    // -----------------------------------------------------------------
+    // Calendar daily totals (roadmap item 25)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn daily_totals_clip_sessions_to_each_day_window() {
+        let (_dir, db) = test_db();
+        // Three day windows: Jan 1, Jan 2, Jan 3, the last one ending at
+        // the exclusive Jan 4 boundary.
+        let day_starts = vec![
+            ts("2026-01-01T00:00:00Z").timestamp_millis(),
+            ts("2026-01-02T00:00:00Z").timestamp_millis(),
+            ts("2026-01-03T00:00:00Z").timestamp_millis(),
+        ];
+        let end_ms = ts("2026-01-04T00:00:00Z").timestamp_millis();
+
+        // Straddles the Jan 1 / Jan 2 boundary: 23:00–01:00 contributes one
+        // hour to each side.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T23:00:00Z",
+            "2026-01-02T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Entirely within Jan 1.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        // Straddles the Jan 2 / Jan 3 boundary: 30 minutes on each side.
+        db.insert_activity_entry(&entry(
+            "Chat",
+            "2026-01-02T23:30:00Z",
+            "2026-01-03T00:30:00Z",
+            false,
+        ))
+        .unwrap();
+        // Idle time counts in the day's total, like the dashboard's tile.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-03T12:00:00Z",
+            "2026-01-03T12:15:00Z",
+            true,
+        ))
+        .unwrap();
+
+        let totals = db.get_daily_totals(&day_starts, end_ms).unwrap();
+
+        assert_eq!(totals.len(), 3, "one row per requested day, in order");
+        assert_eq!(totals[0].day_start_ms, day_starts[0]);
+        assert_eq!(
+            totals[0].total_ms,
+            90 * 60 * 1000,
+            "30m in-day + the 23:00–00:00 part of the straddling session"
+        );
+        assert_eq!(totals[1].day_start_ms, day_starts[1]);
+        assert_eq!(
+            totals[1].total_ms,
+            90 * 60 * 1000,
+            "the 00:00–01:00 part + the 23:30–00:00 part of Chat"
+        );
+        assert_eq!(totals[2].day_start_ms, day_starts[2]);
+        assert_eq!(
+            totals[2].total_ms,
+            45 * 60 * 1000,
+            "the 00:00–00:30 part of Chat + 15m idle"
+        );
+    }
+
+    #[test]
+    fn daily_totals_include_days_without_activity_as_zero() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let day_starts = vec![
+            ts("2026-01-01T00:00:00Z").timestamp_millis(),
+            ts("2026-01-02T00:00:00Z").timestamp_millis(),
+            ts("2026-01-03T00:00:00Z").timestamp_millis(),
+        ];
+        let end_ms = ts("2026-01-04T00:00:00Z").timestamp_millis();
+        let totals = db.get_daily_totals(&day_starts, end_ms).unwrap();
+
+        assert_eq!(
+            totals.len(),
+            3,
+            "the LEFT JOIN keeps every requested day, empty ones included"
+        );
+        assert_eq!(totals[0].total_ms, 30 * 60 * 1000);
+        assert_eq!(totals[1].total_ms, 0, "a day with no rows still appears");
+        assert_eq!(totals[2].total_ms, 0);
+    }
+
+    #[test]
+    fn daily_totals_guard_degenerate_inputs_and_count_null_flags() {
+        let (_dir, db) = test_db();
+        // Hand-crafted row with a NULL `is_idle`: recorded time is recorded
+        // time either way, so it lands in the day's total.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:30:00',
+                    'mystery', 'C:\\Program Files\\Mystery\\mystery.exe', 'Mystery', NULL, false, NULL, 1, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let day_starts = vec![ts("2026-01-01T00:00:00Z").timestamp_millis()];
+        let end_ms = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let totals = db.get_daily_totals(&day_starts, end_ms).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total_ms, 30 * 60 * 1000);
+
+        assert!(
+            db.get_daily_totals(&[], end_ms).unwrap().is_empty(),
+            "no days requested yields no rows"
+        );
+        let inverted = db.get_daily_totals(&day_starts, day_starts[0]).unwrap_err();
+        assert!(
+            inverted
+                .to_string()
+                .contains("must be after the last day start"),
+            "unexpected error: {inverted}"
+        );
     }
 
     #[test]

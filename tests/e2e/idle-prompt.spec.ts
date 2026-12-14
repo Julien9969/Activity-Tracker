@@ -72,6 +72,7 @@ test("offers a label prompt on idle→active, never blocks input, and saves the 
   page,
 }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     create_manual_entry: 7,
     get_dashboard_summary: EMPTY_DASHBOARD,
@@ -112,6 +113,7 @@ test("offers a label prompt on idle→active, never blocks input, and saves the 
 
 test("skipping is always possible and creates no entry", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     create_manual_entry: 7,
     get_dashboard_summary: EMPTY_DASHBOARD,
@@ -128,6 +130,7 @@ test("skipping is always possible and creates no entry", async ({ page }) => {
 
 test("never prompts when no idle segment was observed", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: EMPTY_DASHBOARD,
   });
@@ -156,6 +159,7 @@ test("queues a second away segment behind the first instead of replacing it", as
   page,
 }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     create_manual_entry: 7,
     get_dashboard_summary: EMPTY_DASHBOARD,
@@ -207,6 +211,7 @@ test("a failed save keeps the banner open, shows the error, and Skip still works
   page,
 }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     // Failure injection: the command rejects instead of returning a
     // canned value, exercising the save-error path.

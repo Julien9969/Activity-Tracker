@@ -11,11 +11,11 @@ use crate::commands::{
     delete_categorization_rule, delete_category, delete_entries_between, delete_entries_for_app,
     delete_project, delete_tag, export_activity_csv, export_activity_json, get_all_entry_ids,
     get_categories, get_categorization_rules, get_category_projects, get_category_tags,
-    get_dashboard_summary, get_entries_for_tag, get_entry_projects, get_entry_tags,
-    get_grouped_data, get_icons, get_projects, get_settings, get_tags, get_timeline_sessions,
-    import_activity_json, restore_database, set_category_projects, set_category_tags,
-    set_entry_projects, set_entry_tags, set_settings, update_categorization_rule, update_category,
-    update_entry, update_project, update_tag,
+    get_daily_totals, get_dashboard_summary, get_entries_for_tag, get_entry_projects,
+    get_entry_tags, get_grouped_data, get_icons, get_projects, get_settings, get_tags,
+    get_timeline_sessions, import_activity_json, restore_database, set_category_projects,
+    set_category_tags, set_entry_projects, set_entry_tags, set_settings,
+    update_categorization_rule, update_category, update_entry, update_project, update_tag,
 };
 use crate::core::collector::run_collector;
 use crate::core::pause::PauseState;
@@ -64,6 +64,7 @@ pub fn run() {
             greet,
             get_grouped_data,
             get_dashboard_summary,
+            get_daily_totals,
             get_timeline_sessions,
             set_autostart,
             get_autostart_status,
