@@ -86,6 +86,24 @@ pub struct DailyTotal {
     pub total_ms: i64,
 }
 
+/// One tracked session for the trends page (roadmap item 27): a session
+/// that *starts* inside the queried window, is tracked
+/// (`is_idle = 0 OR is_audio_playing = 1`, the predicate the dashboard
+/// and the category breakdown use) and has a recorded end time. Whole
+/// sessions, never clipped: `start_ms` is the real start in epoch
+/// milliseconds and `duration_ms` the full length. The frontend buckets
+/// these by local hour and day of week with the machine's clock — DST
+/// correct by construction — extending the principle that the backend
+/// never derives calendar boundaries to hours and weekdays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrendSession {
+    pub app_name: String,
+    pub title: String,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+}
+
 /// A user-visible category with a display colour (roadmap item 16) and a
 /// productivity level (roadmap item 18). Categories are seeded with sensible
 /// defaults on a fresh database and managed through CRUD commands; `color`

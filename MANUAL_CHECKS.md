@@ -203,6 +203,16 @@ dismissing it does not show it again.
    mode.
 → Expected: charts, tooltips and text stay readable in every theme.
 
+### Trends charts (item 27)
+The trends data path is fully tested (Rust aggregation over synthetic data,
+vitest bucketing, E2E with mocked IPC); the charts' look is not.
+1. `npm run tauri dev`, open Trends with enough real recorded data to fill
+   some bars.
+→ Expected: the 24 hour bars and 7 day-of-week bars are proportional to the
+tracked time, zero buckets show a thin grey stub, hovering or focusing a bar
+shows its tooltip ("09:00 — 2h"), the focus-block list and switch count match
+the recorded data, and everything stays readable in light and dark themes.
+
 ### Visual polish / accessibility (items 42, 43)
 1. Tab through every page; check focus rings, labels on icon-only buttons,
    contrast of muted text.

@@ -68,7 +68,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: the fake calendar card is replaced by a real-data calendar; per-day totals come from a tested query; hover shows the total (E2E).
 - [x] 26. Date range picker: day, week, month, year, custom
   - Accept: range computation is unit-tested (including month/year boundaries); the picker drives `selectedRange` (E2E or unit).
-- [ ] 27. Trends: hours of day, days of week, longest focus blocks, app switching frequency
+- [x] 27. Trends: hours of day, days of week, longest focus blocks, app switching frequency
   - Accept: each trend is a tested aggregation over synthetic data; pages render the results (E2E with mocked IPC).
 - [ ] 28. Per-app and per-category detail pages
   - Accept: detail routes exist and render per-app/per-category breakdowns from tested queries (temp-DB tests + E2E).

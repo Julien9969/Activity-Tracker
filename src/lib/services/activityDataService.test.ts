@@ -4,9 +4,12 @@ import type { DateRange } from "bits-ui";
 import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  bucketByDayOfWeek,
+  bucketByHour,
   calendarError,
   calendarLoading,
   chartData,
+  countAppSwitches,
   dailyTotals,
   dashboard,
   dashboardError,
@@ -20,6 +23,7 @@ import {
   refreshDashboard,
   refreshData,
   refreshTimeline,
+  refreshTrends,
   selectedRange,
   timelineError,
   timelineLoading,
@@ -27,15 +31,31 @@ import {
   todayRange,
   toEndOfDay,
   toStartOfDay,
+  topFocusBlocks,
   totalMinutes,
+  trendsError,
+  trendsLoading,
+  trendsSessions,
+  trendsWindowMs,
   type DashboardSummary,
   type DailyTotal,
+  type TrendSession,
 } from "./activityDataService";
 
 type GroupedDataArgs = { groupBy: string; startTime: number; endTime: number };
 type DashboardArgs = { startTime: number; endTime: number };
 type TimelineArgs = { startTime: number; endTime: number };
 type DailyTotalsArgs = { dayStarts: number[]; endMs: number };
+type TrendsArgs = { startTime: number; endTime: number };
+
+function trend(
+  appName: string,
+  startMs: number,
+  durationMs: number,
+  title = ""
+): TrendSession {
+  return { appName, title, startMs, durationMs };
+}
 
 function selectDay(year: number, month: number, day: number) {
   const day1 = new CalendarDate(year, month, day);
@@ -56,6 +76,9 @@ beforeEach(() => {
   dailyTotals.set(new Map());
   calendarError.set("");
   calendarLoading.set(true);
+  trendsSessions.set([]);
+  trendsError.set("");
+  trendsLoading.set(true);
   selectDay(2026, 1, 15);
 });
 
@@ -650,5 +673,258 @@ describe("refreshCalendar", () => {
     expect(get(dailyTotals).get(1)).toBeUndefined();
     expect(get(calendarLoading)).toBe(false);
     expect(calls).toBe(2);
+  });
+});
+
+// Roadmap item 27: the trends window, the refresh path and the pure
+// bucketing functions the page renders.
+describe("trendsWindowMs", () => {
+  it("spans 30 calendar days ending today, midnight-aligned", () => {
+    const { startMs, endMs } = trendsWindowMs(new Date(2026, 0, 15, 14, 30));
+    const start = new Date(startMs);
+    expect([start.getFullYear(), start.getMonth(), start.getDate()]).toEqual([
+      2025,
+      11,
+      17,
+    ]);
+    expect([start.getHours(), start.getMinutes(), start.getSeconds()]).toEqual(
+      [0, 0, 0]
+    );
+    const end = new Date(endMs);
+    expect([end.getFullYear(), end.getMonth(), end.getDate()]).toEqual([
+      2026,
+      0,
+      16,
+    ]);
+    expect(endMs - startMs).toBe(30 * 24 * 3600_000);
+  });
+
+  it("rolls a January anchor back into the previous year", () => {
+    const { startMs, endMs } = trendsWindowMs(new Date(2026, 0, 5, 9, 0));
+    expect(startMs).toBe(new Date(2025, 11, 7).getTime());
+    expect(endMs).toBe(new Date(2026, 0, 6).getTime());
+  });
+
+  it("is DST-correct: a window containing the fall-back is one real hour longer", () => {
+    // Europe/Paris falls back on 2026-10-25. Anchoring mid-October keeps
+    // that day inside the 30-day span, so the real-time length is 30 days
+    // + 1 h — the window boundaries themselves are still local midnights.
+    const { startMs, endMs } = trendsWindowMs(new Date(2026, 9, 26, 12, 0));
+    expect(endMs - startMs).toBe(30 * 24 * 3600_000 + 3600_000);
+  });
+});
+
+describe("refreshTrends", () => {
+  it("queries the trailing 30-day window and fills the stores", async () => {
+    const calls: Array<{ cmd: string; args: TrendsArgs }> = [];
+    const session = trend("Code", new Date(2026, 0, 15, 9, 0).getTime(), 30 * 60_000, "main.rs");
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as TrendsArgs });
+      return [session];
+    });
+
+    await refreshTrends(new Date(2026, 0, 15, 14, 30));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_trends_sessions");
+    expect(calls[0].args.startTime).toBe(new Date(2025, 11, 17).getTime());
+    expect(calls[0].args.endTime).toBe(new Date(2026, 0, 16).getTime());
+
+    expect(get(trendsSessions)).toEqual([session]);
+    expect(get(trendsLoading)).toBe(false);
+    expect(get(trendsError)).toBe("");
+  });
+
+  it("surfaces backend failures in the trends error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshTrends(new Date(2026, 0, 15, 14, 30));
+
+    expect(get(trendsError)).toContain("db exploded");
+    expect(get(trendsLoading)).toBe(false);
+    expect(get(trendsSessions)).toEqual([]);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    const fresh = trend("Fresh", 1, 60_000);
+    let resolveStale!: (sessions: TrendSession[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        // The first query stays pending until the test resolves it — a
+        // slow response that lands after a newer one must not win.
+        return new Promise<TrendSession[]>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return [fresh];
+    });
+
+    const first = refreshTrends(new Date(2026, 0, 15, 14, 30));
+    const second = refreshTrends(new Date(2026, 1, 15, 14, 30));
+
+    await second;
+    expect(get(trendsSessions)).toEqual([fresh]);
+
+    resolveStale([trend("Stale", 2, 60_000)]);
+    await first;
+
+    // The late stale response is dropped instead of overwriting the fresh
+    // window's sessions.
+    expect(get(trendsSessions)).toEqual([fresh]);
+    expect(get(trendsLoading)).toBe(false);
+    expect(calls).toBe(2);
+  });
+});
+
+describe("bucketByHour", () => {
+  it("returns 24 zeroed buckets and sums whole sessions by local start hour", () => {
+    const buckets = bucketByHour([
+      trend("A", new Date(2026, 0, 15, 9, 30).getTime(), 30 * 60_000),
+      trend("B", new Date(2026, 0, 15, 9, 45).getTime(), 60 * 60_000),
+      trend("C", new Date(2026, 0, 15, 14, 0).getTime(), 15 * 60_000),
+    ]);
+
+    expect(buckets).toHaveLength(24);
+    expect(buckets.map((b) => b.index)).toEqual(Array.from({ length: 24 }, (_, i) => i));
+    expect(buckets[9].totalMs).toBe(90 * 60_000);
+    expect(buckets[14].totalMs).toBe(15 * 60_000);
+    expect(buckets.filter((b) => b.totalMs > 0)).toHaveLength(2);
+  });
+
+  it("attributes a midnight-crossing session whole to its start hour", () => {
+    // Starts 23:30, ends 00:30 the next day: the whole hour belongs to the
+    // session's start — no bucketing by end time anywhere.
+    const buckets = bucketByHour([
+      trend("A", new Date(2026, 0, 15, 23, 30).getTime(), 60 * 60_000),
+    ]);
+
+    expect(buckets[23].totalMs).toBe(60 * 60_000);
+    expect(buckets[0].totalMs).toBe(0);
+  });
+
+  it("is DST-correct on local clock hours (Europe/Paris)", () => {
+    // Spring forward 2026-03-29: local 02:00–03:00 never exists. UTC 00:30
+    // is local 01:30 (CET), UTC 01:30 is local 03:30 (CEST) — hour 2 stays
+    // empty and nothing is shifted by a fixed offset.
+    const buckets = bucketByHour([
+      trend("A", Date.UTC(2026, 2, 29, 0, 30), 30 * 60_000),
+      trend("B", Date.UTC(2026, 2, 29, 1, 30), 30 * 60_000),
+    ]);
+
+    expect(buckets[1].totalMs).toBe(30 * 60_000);
+    expect(buckets[2].totalMs).toBe(0);
+    expect(buckets[3].totalMs).toBe(30 * 60_000);
+  });
+
+  it("sums the repeated 2 o'clock hour on the fall-back day", () => {
+    // Fall back 2026-10-25: local 02:30 exists twice (CET then CEST). Both
+    // occurrences land in bucket 2 — exactly what the chart wants.
+    const buckets = bucketByHour([
+      trend("A", new Date(2026, 9, 25, 2, 30).getTime(), 30 * 60_000),
+      trend("B", new Date(2026, 9, 25, 2, 30).getTime() + 3600_000, 30 * 60_000),
+    ]);
+
+    expect(buckets[2].totalMs).toBe(60 * 60_000);
+  });
+
+  it("answers 24 zeroed buckets for no sessions", () => {
+    const buckets = bucketByHour([]);
+    expect(buckets).toHaveLength(24);
+    expect(buckets.every((b) => b.totalMs === 0)).toBe(true);
+  });
+});
+
+describe("bucketByDayOfWeek", () => {
+  it("returns 7 zeroed buckets and maps Sunday to the last one (ISO Monday-first)", () => {
+    // 2026-01-04 is a Sunday, 2026-01-05 a Monday.
+    const buckets = bucketByDayOfWeek([
+      trend("A", new Date(2026, 0, 4, 10, 0).getTime(), 30 * 60_000), // Sunday
+      trend("B", new Date(2026, 0, 5, 10, 0).getTime(), 45 * 60_000), // Monday
+      trend("C", new Date(2026, 0, 5, 15, 0).getTime(), 15 * 60_000), // Monday
+    ]);
+
+    expect(buckets).toHaveLength(7);
+    expect(buckets.map((b) => b.index)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(buckets[6].totalMs).toBe(30 * 60_000); // Sunday → index 6
+    expect(buckets[0].totalMs).toBe(60 * 60_000); // Monday → index 0
+    expect(buckets.filter((b) => b.totalMs > 0)).toHaveLength(2);
+  });
+
+  it("answers 7 zeroed buckets for no sessions", () => {
+    const buckets = bucketByDayOfWeek([]);
+    expect(buckets).toHaveLength(7);
+    expect(buckets.every((b) => b.totalMs === 0)).toBe(true);
+  });
+});
+
+describe("topFocusBlocks", () => {
+  it("returns the five longest sessions, ties broken by earlier start", () => {
+    const sessions = [
+      trend("Short", new Date(2026, 0, 15, 8, 0).getTime(), 10 * 60_000),
+      trend("Tie-late", new Date(2026, 0, 15, 10, 0).getTime(), 50 * 60_000),
+      trend("Tie-early", new Date(2026, 0, 15, 9, 0).getTime(), 50 * 60_000),
+      trend("Longest", new Date(2026, 0, 15, 7, 0).getTime(), 90 * 60_000),
+      trend("Fourth", new Date(2026, 0, 15, 12, 0).getTime(), 40 * 60_000),
+      trend("Fifth", new Date(2026, 0, 15, 13, 0).getTime(), 30 * 60_000),
+      trend("Sixth", new Date(2026, 0, 15, 14, 0).getTime(), 20 * 60_000),
+    ];
+
+    const blocks = topFocusBlocks(sessions);
+
+    expect(blocks.map((b) => b.appName)).toEqual([
+      "Longest",
+      "Tie-early",
+      "Tie-late",
+      "Fourth",
+      "Fifth",
+    ]);
+    expect(blocks[0].durationMs).toBe(90 * 60_000);
+  });
+
+  it("keeps input order for full ties (stable sort over the backend's (start, id) order)", () => {
+    const start = new Date(2026, 0, 15, 9, 0).getTime();
+    const first = trend("First", start, 60 * 60_000);
+    const second = trend("Second", start, 60 * 60_000);
+
+    expect(topFocusBlocks([first, second], 2)).toEqual([first, second]);
+    expect(topFocusBlocks([second, first], 2)).toEqual([second, first]);
+  });
+
+  it("honours the count limit and never mutates the input", () => {
+    const sessions = [
+      trend("A", 1, 30 * 60_000),
+      trend("B", 2, 60 * 60_000),
+      trend("C", 3, 15 * 60_000),
+    ];
+    const input = [...sessions];
+
+    expect(topFocusBlocks(sessions, 2).map((b) => b.appName)).toEqual(["B", "A"]);
+    expect(sessions).toEqual(input);
+  });
+
+  it("answers an empty list for no sessions", () => {
+    expect(topFocusBlocks([])).toEqual([]);
+  });
+});
+
+describe("countAppSwitches", () => {
+  it("counts adjacent app changes; the first session never counts", () => {
+    expect(
+      countAppSwitches([
+        trend("A", 1, 60_000),
+        trend("A", 2, 60_000), // same app: no switch
+        trend("B", 3, 60_000),
+        trend("C", 4, 60_000),
+      ])
+    ).toBe(2);
+  });
+
+  it("answers zero for none or a single session", () => {
+    expect(countAppSwitches([])).toBe(0);
+    expect(countAppSwitches([trend("A", 1, 60_000)])).toBe(0);
   });
 });

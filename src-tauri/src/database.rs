@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod timeline;
+pub mod trends;
 
 use crate::core::categorize;
 use crate::shared::structs::{
@@ -4093,6 +4094,268 @@ mod tests {
                 .to_string()
                 .contains("must be after the last day start"),
             "unexpected error: {inverted}"
+        );
+    }
+
+    // ---- Trends (roadmap item 27) ----
+    // The trends query is deliberately timezone-free: it returns the
+    // whole tracked sessions of the window and the frontend buckets them
+    // by local hour and day of week with the machine's clock (see
+    // database/trends.rs and DECISIONS.md). Sessions go in through the
+    // entry API (UTC `DateTime<Utc>` stored as naive timestamps, which
+    // `epoch_ms` reads back as UTC instants — the convention every
+    // aggregate test relies on), and windows are client-computed epoch
+    // milliseconds, like every other aggregate.
+
+    #[test]
+    fn trends_sessions_are_whole_ordered_and_window_bounded() {
+        let (_dir, db) = test_db();
+        // Inserted out of chronological order on purpose: the query must
+        // return them ordered by start time, not by row id.
+        db.insert_activity_entry(&entry(
+            "Late",
+            "2026-01-01T15:00:00Z",
+            "2026-01-01T15:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Early",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:10:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Middle",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T12:20:00Z",
+            false,
+        ))
+        .unwrap();
+        // Half-open window bounds: a session starting exactly at the
+        // window's start is in, one starting exactly at its end is out.
+        db.insert_activity_entry(&entry(
+            "AtStart",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "AtEnd",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:30:00Z",
+            false,
+        ))
+        .unwrap();
+        // A tracked session starting *before* the window is left to the
+        // timeline/calendar, which clip; trends only count starts inside.
+        db.insert_activity_entry(&entry(
+            "Straddler",
+            "2025-12-31T23:00:00Z",
+            "2026-01-01T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // A session starting inside but ending after the window keeps
+        // its full length — trends never clip.
+        db.insert_activity_entry(&entry(
+            "Overnight",
+            "2026-01-01T23:50:00Z",
+            "2026-01-02T00:20:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let sessions = db
+            .get_trends_sessions(
+                epoch_ms("2026-01-01T00:00:00Z"),
+                epoch_ms("2026-01-02T00:00:00Z"),
+            )
+            .unwrap();
+
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(
+            apps,
+            vec!["AtStart", "Early", "Middle", "Late", "Overnight"],
+            "ordered by start time; window bounds and pre-window starts excluded"
+        );
+        assert_eq!(sessions[0].start_ms, epoch_ms("2026-01-01T00:00:00Z"));
+        assert_eq!(sessions[0].duration_ms, 5 * 60 * 1000);
+        assert_eq!(sessions[4].duration_ms, 30 * 60 * 1000, "never clipped");
+        assert_eq!(sessions[4].title, "Overnight title");
+    }
+
+    #[test]
+    fn trends_breaks_start_time_ties_by_id() {
+        let (_dir, db) = test_db();
+        // Hand-crafted rows sharing one start time, inserted in an order
+        // *opposite* to their ids: a scan that returned rows in insertion
+        // order would put "LateId" first, so only a real `ORDER BY
+        // start_time, id` tiebreak yields "EarlyId" before "LateId". This
+        // is the half of the ordering contract the frontend's deterministic
+        // focus-block and switch-chain ordering rests on.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 09:00:00', '2026-01-01 09:10:00',
+                    'tie', 'C:\\Program Files\\Tie\\tie.exe', 'LateId', false, false, NULL, 5, false
+                )",
+                params![],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 09:00:00', '2026-01-01 09:10:00',
+                    'tie', 'C:\\Program Files\\Tie\\tie.exe', 'EarlyId', false, false, NULL, 3, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let sessions = db
+            .get_trends_sessions(
+                epoch_ms("2026-01-01T00:00:00Z"),
+                epoch_ms("2026-01-02T00:00:00Z"),
+            )
+            .unwrap();
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(
+            apps,
+            vec!["EarlyId", "LateId"],
+            "equal start times are ordered by id, not insertion order"
+        );
+    }
+
+    #[test]
+    fn trends_only_count_tracked_sessions() {
+        let (_dir, db) = test_db();
+        // Active: counts.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:10:00Z",
+            false,
+        ))
+        .unwrap();
+        // Idle without audio: not tracked, excluded everywhere.
+        db.insert_activity_entry(&entry(
+            "Lock",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T11:00:00Z",
+            true,
+        ))
+        .unwrap();
+        // Idle *with* audio: the audio predicate makes it tracked.
+        let mut audio = entry(
+            "Music",
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T12:30:00Z",
+            true,
+        );
+        audio.is_audio_playing = true;
+        db.insert_activity_entry(&audio).unwrap();
+        // A row with no end time can never be a session — excluded even
+        // though it starts in the window (hand-crafted: the entry API
+        // always has an end; a distinct id keeps it out of the way).
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 14:00:00', NULL,
+                    'open', 'C:\\Program Files\\Open\\open.exe', 'OpenApp', false, false, NULL, 100, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let sessions = db
+            .get_trends_sessions(
+                epoch_ms("2026-01-01T00:00:00Z"),
+                epoch_ms("2026-01-02T00:00:00Z"),
+            )
+            .unwrap();
+
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(
+            apps,
+            vec!["Code", "Music"],
+            "idle-without-audio and end-less rows leak in nowhere"
+        );
+        assert_eq!(sessions[1].duration_ms, 30 * 60 * 1000);
+    }
+
+    #[test]
+    fn trends_excludes_rows_with_a_null_is_idle_flag() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:10:00Z",
+            false,
+        ))
+        .unwrap();
+        // Hand-crafted row with a NULL idle flag (the entry API always sets
+        // it): the raw predicate `(is_idle = 0 OR is_audio_playing = 1)`
+        // evaluates to NULL for it, so it is excluded — the documented
+        // divergence from the timeline/dashboard-split COALESCE choice,
+        // see database/trends.rs.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:30:00',
+                    'null-flag', 'C:\\Program Files\\Null\\null.exe', 'NullFlag', NULL, false, NULL, 200, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let sessions = db
+            .get_trends_sessions(
+                epoch_ms("2026-01-01T00:00:00Z"),
+                epoch_ms("2026-01-02T00:00:00Z"),
+            )
+            .unwrap();
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(
+            apps,
+            vec!["Code"],
+            "a NULL idle flag matches neither side of the raw predicate"
+        );
+    }
+
+    #[test]
+    fn trends_sessions_empty_or_inverted_window_is_empty() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "App",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        let day = epoch_ms("2026-01-01T00:00:00Z");
+        let next = epoch_ms("2026-01-02T00:00:00Z");
+
+        // Empty window, inverted window and a window that simply holds no
+        // rows: the SQL predicate covers all three, nothing matches.
+        assert!(
+            db.get_trends_sessions(next, next).unwrap().is_empty(),
+            "an empty window matches nothing"
+        );
+        assert!(
+            db.get_trends_sessions(next, day).unwrap().is_empty(),
+            "an inverted window matches nothing"
+        );
+        assert!(
+            db.get_trends_sessions(
+                epoch_ms("2026-02-01T00:00:00Z"),
+                epoch_ms("2026-02-02T00:00:00Z"),
+            )
+            .unwrap()
+            .is_empty(),
+            "a window without rows matches nothing"
         );
     }
 
