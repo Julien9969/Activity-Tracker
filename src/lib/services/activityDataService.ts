@@ -627,6 +627,19 @@ export const categoryDetailSessions = writable<TrendSession[]>([]);
 export const categoryDetailLoading = writable(true);
 export const categoryDetailError = writable("");
 
+// Search across app names and window titles (roadmap item 29): the query
+// lives in the URL (/search?q=...) so results are linkable and back /
+// forward re-runs them; the results reuse the trends session shape and
+// the same store-clearing discipline as the detail pages, and the
+// backend caps the result set with a bound limit so a broad term cannot
+// stream the whole table into the page.
+export const searchResults = writable<TrendSession[]>([]);
+export const searchLoading = writable(false);
+export const searchError = writable("");
+
+/** How many matching sessions one search shows at most (backend-bound). */
+export const SEARCH_RESULT_LIMIT = 50;
+
 /**
  * The local midnights the detail pages bucket by: 30 consecutive days
  * ending today, oldest first. Same Date-constructor arithmetic as
@@ -697,6 +710,7 @@ export function topGroups(
 let appDetailRequestId = 0;
 let categoryDetailRequestId = 0;
 let categoriesRequestId = 0;
+let searchRequestId = 0;
 
 export async function refreshCategories(): Promise<void> {
     if (typeof window === "undefined") return;
@@ -790,5 +804,44 @@ export async function refreshCategoryDetail(
         categoryDetailError.set(String(err));
     } finally {
         if (requestId === categoryDetailRequestId) categoryDetailLoading.set(false);
+    }
+}
+
+/**
+ * Runs a search across app names and window titles (roadmap item 29).
+ * The term is matched literally and case-insensitively by the backend,
+ * which searches tracked time only and returns the newest matching
+ * sessions first, capped at `limit` (bound as a query parameter there).
+ * An empty or whitespace-only term still goes through the backend's
+ * short-circuit — there is no "match everything" search — though the
+ * page skips the call entirely and shows its hint instead.
+ */
+export async function refreshSearch(
+    term: string,
+    limit: number = SEARCH_RESULT_LIMIT
+): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const requestId = ++searchRequestId;
+    searchLoading.set(true);
+    searchError.set("");
+    // Same reasoning as the detail pages: the store is module-level and
+    // survives route changes within the document, so drop the previous
+    // term's results now or the page renders another query's matches
+    // under this one's header while the request is in flight.
+    searchResults.set([]);
+
+    try {
+        const sessions = await invoke<TrendSession[]>("search_activity", {
+            term,
+            limit,
+        });
+        if (requestId !== searchRequestId) return;
+        searchResults.set(sessions);
+    } catch (err) {
+        if (requestId !== searchRequestId) return;
+        searchError.set(String(err));
+    } finally {
+        if (requestId === searchRequestId) searchLoading.set(false);
     }
 }
