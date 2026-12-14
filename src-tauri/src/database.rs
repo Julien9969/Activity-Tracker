@@ -1,4 +1,5 @@
 pub mod calendar;
+pub mod details;
 pub mod timeline;
 pub mod trends;
 
@@ -709,6 +710,12 @@ impl Database {
     ) -> std::result::Result<Category, Box<dyn std::error::Error>> {
         validate_productivity_level(productivity_level)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        // "Uncategorized" is the virtual bucket for category-less rows
+        // (COALESCE fallback). A real category with the same name would
+        // merge with it in every grouped query, so the name is reserved.
+        if name == "Uncategorized" {
+            return Err("\"Uncategorized\" is a reserved category name".into());
+        }
         let taken: bool = self.conn.query_row(
             "SELECT COUNT(*) > 0 FROM categories WHERE name = ?1",
             params![name],
@@ -754,6 +761,11 @@ impl Database {
         validate_productivity_level(productivity_level)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         self.require_category(id)?;
+        // Same reservation as create_category: renaming onto the virtual
+        // bucket's name would merge the category with it everywhere.
+        if name == "Uncategorized" {
+            return Err("\"Uncategorized\" is a reserved category name".into());
+        }
         let taken: bool = self.conn.query_row(
             "SELECT COUNT(*) > 0 FROM categories WHERE name = ?1 AND id != ?2",
             params![name, id],
@@ -4359,6 +4371,172 @@ mod tests {
         );
     }
 
+    // ---- Per-app and per-category details (roadmap item 28) ----
+    // Both detail queries share the trends session contract (whole,
+    // tracked, timezone-free, ordered by (start_time, id)) narrowed to
+    // one app or one category id; the client buckets by local day.
+
+    #[test]
+    fn app_sessions_are_filtered_whole_and_ordered() {
+        let (_dir, db) = test_db();
+        // Interleaved apps, inserted out of chronological order.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T15:00:00Z",
+            "2026-01-01T15:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T16:00:00Z",
+            "2026-01-01T16:10:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:20:00Z",
+            false,
+        ))
+        .unwrap();
+        // Idle without audio for the requested app: not tracked.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T12:00:00Z",
+            true,
+        ))
+        .unwrap();
+        // Starts before the window: trends-style exclusion, no clipping.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2025-12-31T23:00:00Z",
+            "2026-01-01T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Starts inside but ends after the window: full duration kept.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T23:50:00Z",
+            "2026-01-02T00:30:00Z",
+            false,
+        ))
+        .unwrap();
+        // Starts exactly at the window end: the half-open upper bound
+        // (start_time < ?2) excludes it.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:20:00Z",
+            false,
+        ))
+        .unwrap();
+        // NULL is_idle: matches neither branch of the tracked predicate
+        // (is_idle = 0 OR is_audio_playing = 1), so it is excluded.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:30:00',
+                    'null-idle', 'C:\\Code\\code.exe', 'Code', NULL, false, NULL, 20, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let sessions = db
+            .get_app_sessions(
+                "Code",
+                epoch_ms("2026-01-01T00:00:00Z"),
+                epoch_ms("2026-01-02T00:00:00Z"),
+            )
+            .unwrap();
+
+        let durations_ms: Vec<i64> = sessions.iter().map(|s| s.duration_ms).collect();
+        assert_eq!(
+            durations_ms,
+            vec![20 * 60 * 1000, 30 * 60 * 1000, 40 * 60 * 1000],
+            "only the requested app's tracked sessions inside the half-open window, ordered by start, never clipped"
+        );
+        assert!(
+            sessions.iter().all(|s| s.app_name == "Code"),
+            "no other app's row leaks in"
+        );
+
+        // The shared window contract applies too: an empty or inverted
+        // window matches nothing.
+        let next = epoch_ms("2026-01-02T00:00:00Z");
+        assert!(db.get_app_sessions("Code", next, next).unwrap().is_empty());
+        assert!(db
+            .get_app_sessions("Code", next, epoch_ms("2026-01-01T00:00:00Z"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn category_sessions_filter_by_id_and_exclude_null_category() {
+        let (_dir, db) = test_db();
+        // Entry-API rows carry no category (category_id stays NULL).
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:30:00Z",
+            false,
+        ))
+        .unwrap();
+        // Hand-crafted rows in two categories (the entry API does not set
+        // category_id), plus one idle-without-audio row in category 7.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 12:00:00', '2026-01-01 12:20:00',
+                    'cat-work', 'C:\\Program Files\\Work\\work.exe', 'WorkApp', false, false, 7, 10, false
+                )",
+                params![],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 12:30:00', '2026-01-01 12:40:00',
+                    'cat-work-idle', 'C:\\Program Files\\Work\\work.exe', 'WorkApp', true, false, 7, 11, false
+                )",
+                params![],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 13:00:00', '2026-01-01 13:15:00',
+                    'cat-other', 'C:\\Program Files\\Other\\other.exe', 'OtherApp', false, false, 8, 12, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let day = epoch_ms("2026-01-01T00:00:00Z");
+        let next = epoch_ms("2026-01-02T00:00:00Z");
+
+        let sessions = db.get_category_sessions(7, day, next).unwrap();
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(
+            apps,
+            vec!["WorkApp"],
+            "only category 7's tracked rows — no NULL-category rows, no other category, no idle-without-audio"
+        );
+        assert_eq!(sessions[0].duration_ms, 20 * 60 * 1000);
+
+        let sessions = db.get_category_sessions(8, day, next).unwrap();
+        let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
+        assert_eq!(apps, vec!["OtherApp"], "category 8 sees only its own rows");
+
+        // A category id with no rows, and an empty window: nothing.
+        assert!(db.get_category_sessions(9, day, next).unwrap().is_empty());
+        assert!(db.get_category_sessions(7, next, next).unwrap().is_empty());
+    }
+
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
@@ -4983,6 +5161,25 @@ mod tests {
         assert!(
             dup.to_string().contains("already in use"),
             "unexpected error: {dup}"
+        );
+
+        // Reserved name: "Uncategorized" is the virtual bucket for
+        // category-less rows (COALESCE fallback), so creating or renaming
+        // onto it is rejected by the pre-check — a real category sharing
+        // the name would merge with the bucket in every grouped query.
+        let reserved = db
+            .create_category("Uncategorized", "#65a30d", "neutral")
+            .unwrap_err();
+        assert!(
+            reserved.to_string().contains("reserved"),
+            "unexpected error: {reserved}"
+        );
+        let reserved = db
+            .update_category(7, "Uncategorized", "#00ff00", "productive")
+            .unwrap_err();
+        assert!(
+            reserved.to_string().contains("reserved"),
+            "unexpected error: {reserved}"
         );
         assert_eq!(db.list_categories().unwrap().len(), 7);
 

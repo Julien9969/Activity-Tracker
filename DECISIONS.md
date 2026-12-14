@@ -1267,6 +1267,80 @@ without asking, with the reason.
   the same calendar arithmetic (the browser shares the machine time zone).
 - **No new dependencies.**
 
+## Detail pages (roadmap item 28)
+
+- **Categories are routed by name, resolved through `get_categories`** —
+  the dashboard's category breakdown carries names only (no ids), so
+  `/categories/[name]` looks the name up in the category list the page
+  loads itself and then queries sessions by the resolved id. A name that
+  never resolves renders a not-found state and the session query is never
+  sent (the not-found gate runs before the detail gates, so a stuck
+  "Loading…" is impossible). Routes are keyed by name because category
+  ids are recycled by `MAX(id)+1` after a delete (item 19) — an id-based
+  URL could silently point at a different category over time, while a
+  name-based URL plus the unique-name constraint (item 16) cannot.
+- **"Uncategorized" is a virtual bucket and is never a link** — rows with
+  `category_id IS NULL` are grouped under it by `COALESCE`, but it has no
+  id and no row in `categories`, so the dashboard renders it as plain
+  text and the category page's not-found gate covers manual navigation to
+  `/categories/Uncategorized`. Linking it would promise a page that
+  cannot exist without inventing a pseudo-id. The exact name is also
+  **reserved**: `create_category`/`update_category` reject it with a
+  friendly pre-check error (temp-DB test), because a real category
+  sharing the bucket's name would merge with it in every grouped query
+  and break the dashboard's plain-text rendering.
+- **The same timezone-free session contract as trends** — both pages get
+  *whole tracked sessions* of the trailing 30 days from
+  `get_app_sessions(app, start, end)` / `get_category_sessions(id, start,
+  end)` (epoch-ms window, `(is_idle = 0 OR is_audio_playing = 1)`, ordered
+  by `(start_time, id)`) and bucket everything client-side with
+  `dayStartsInWindow`/`bucketByDay`/`topGroups`. Rationale is the item-27
+  entry: DuckDB's `AT TIME ZONE` needs ICU, which the bundled build does
+  not link and must not download at runtime. Per-app filtering is exact
+  string equality on `app_name`; per-category filtering is `category_id =
+  ?`, which excludes NULL-category rows by SQL semantics (pinned by a
+  temp-DB test alongside whole-session, window-boundary and
+  midnight-crossing cases).
+- **Dynamic routes are client-only via the static adapter's fallback** —
+  `svelte.config.js` sets `adapter({ fallback: "200.html" })` and each
+  dynamic route's `+page.ts` exports `prerender = false`, so the build
+  emits one shell (`build/200.html`) that serves `/apps/*` and
+  `/categories/*` and lets SvelteKit route client-side. The E2E suite runs
+  against the Vite dev server, which serves dynamic routes natively; the
+  build output was checked to contain no prerendered `apps/`/`categories/`
+  directories. SvelteKit percent-decodes route params at the client
+  runtime (verified: `decode_params` in the generated client), so pages
+  read `page.params` directly (`page` from `$app/state`, the rune-style
+  reactive object — not the `$`-prefixed store syntax, which svelte-check
+  rejects for it), and every link that builds a detail URL uses
+  `encodeURIComponent`; an E2E test pins the round trip with "Code & Co".
+- **Param-reactive loading uses `$effect`, not `onMount`** — navigating
+  back/forward between two detail pages reuses the component instance, so
+  the load is keyed on the route param inside an `$effect` (which also
+  runs client-side only, keeping the build-date-free window label
+  invariant). Stale-response guards follow the service's existing request
+  counter pattern.
+- **Detail sessions are cleared at request start, not only guarded** —
+  the sessions stores are module-level and survive route changes within
+  the document, so they can still hold the *previous* entity's data when
+  a new detail page mounts (dashboard → app A → dashboard → app B reuses
+  the same stores even though the component remounted). `refreshAppDetail`
+  / `refreshCategoryDetail` therefore empty their store the moment a
+  request starts: the page shows "Loading…" (or the error) instead of
+  rendering another app's or category's totals under the new header —
+  including on the error path, where stale data would otherwise persist
+  indefinitely with no error. The request-counter guards still drop late
+  responses. Pinned by one unit test per function and by E2E tests that
+  go dashboard → entity A → back → entity B with B's request failing.
+- **Deep links / hard reloads to `/apps/*` and `/categories/*` in the
+  packaged app are an accepted limitation** — the Tauri webview resolves
+  routes against the bundled static files, which have no fallback
+  rewrite for unknown paths, so only client-side navigation (links,
+  back/forward) is guaranteed to reach the dynamic pages; every detail
+  page is reachable from the dashboard. Recorded in MANUAL_CHECKS.md as
+  something to verify by hand in the packaged app, never claimed working.
+- **No new dependencies.**
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

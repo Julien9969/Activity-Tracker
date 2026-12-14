@@ -597,3 +597,198 @@ export async function refreshTrends(now: Date = new Date()): Promise<void> {
         if (requestId === trendsRequestId) trendsLoading.set(false);
     }
 }
+
+/**
+ * Mirrors the Rust `Category` (camelCase over IPC). The category detail
+ * page resolves the route's name to an id and color with {@link get_categories}
+ * (roadmap item 28) — the dashboard's category breakdown only carries
+ * names, no ids.
+ */
+export type Category = {
+    id: number;
+    name: string;
+    color: string;
+    productivityLevel: string;
+};
+
+export const categories = writable<Category[]>([]);
+export const categoriesLoading = writable(true);
+export const categoriesError = writable("");
+
+// Per-app and per-category detail pages (roadmap item 28) are fixed to
+// the same trailing 30 calendar days window as trends and reuse its
+// session shape; each page keeps its own stores and failure mode, like
+// every other fixed-range view.
+export const appDetailSessions = writable<TrendSession[]>([]);
+export const appDetailLoading = writable(true);
+export const appDetailError = writable("");
+
+export const categoryDetailSessions = writable<TrendSession[]>([]);
+export const categoryDetailLoading = writable(true);
+export const categoryDetailError = writable("");
+
+/**
+ * The local midnights the detail pages bucket by: 30 consecutive days
+ * ending today, oldest first. Same Date-constructor arithmetic as
+ * {@link trendsWindowMs}, so `dayStarts[0]` is exactly that function's
+ * `startMs` and the day after the last entry is its `endMs` — DST-correct.
+ */
+export function dayStartsInWindow(now: Date): number[] {
+    const year = now.getFullYear();
+    const month = now.getMonth();
+    const day = now.getDate();
+
+    return Array.from({ length: 30 }, (_, index) =>
+        new Date(year, month, day - 29 + index).getTime()
+    );
+}
+
+/**
+ * Per-day totals for the detail pages' day bars (roadmap item 28): keyed
+ * by each entry of `dayStarts`, zero for days without activity. Sessions
+ * always start inside the window their query used, so every key is one of
+ * `dayStarts`; the `has` guard just keeps a stray session from inventing
+ * a bucket if that ever changes.
+ */
+export function bucketByDay(
+    sessions: TrendSession[],
+    dayStarts: number[]
+): Map<number, number> {
+    const totals = new Map<number, number>(dayStarts.map((day) => [day, 0]));
+
+    for (const session of sessions) {
+        const key = toStartOfDay(new Date(session.startMs)).getTime();
+        if (!totals.has(key)) continue;
+        totals.set(key, (totals.get(key) ?? 0) + session.durationMs);
+    }
+
+    return totals;
+}
+
+/**
+ * Top groups over a detail page's sessions (roadmap item 28): sums
+ * durations per key and returns the `count` biggest, sorted by total
+ * descending and ties by name ascending so the order is deterministic —
+ * the backend's `(start_time, id)` ordering says nothing about totals.
+ */
+export function topGroups(
+    sessions: TrendSession[],
+    count: number,
+    key: "appName" | "title"
+): GroupedEntry[] {
+    const totals = new Map<string, number>();
+
+    for (const session of sessions) {
+        const name = session[key];
+        totals.set(name, (totals.get(name) ?? 0) + session.durationMs);
+    }
+
+    return [...totals.entries()]
+        .map(([name, totalMs]) => ({ name, totalMs }))
+        .sort(
+            (a, b) =>
+                b.totalMs - a.totalMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+        )
+        .slice(0, count);
+}
+
+// Same stale-response guards as the rest of the service: a late response
+// from an older request must not overwrite the newer one's data.
+let appDetailRequestId = 0;
+let categoryDetailRequestId = 0;
+let categoriesRequestId = 0;
+
+export async function refreshCategories(): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const requestId = ++categoriesRequestId;
+    categoriesLoading.set(true);
+    categoriesError.set("");
+
+    try {
+        const all = await invoke<Category[]>("get_categories");
+        if (requestId !== categoriesRequestId) return;
+        categories.set(all);
+    } catch (err) {
+        if (requestId !== categoriesRequestId) return;
+        categoriesError.set(String(err));
+    } finally {
+        if (requestId === categoriesRequestId) categoriesLoading.set(false);
+    }
+}
+
+/**
+ * Loads the tracked sessions behind one app's detail page (roadmap item
+ * 28) for the trailing 30 calendar days. Like trends, the window is
+ * day-aligned, so the page refreshes on mount only.
+ */
+export async function refreshAppDetail(
+    appName: string,
+    now: Date = new Date()
+): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const { startMs, endMs } = trendsWindowMs(now);
+
+    const requestId = ++appDetailRequestId;
+    appDetailLoading.set(true);
+    appDetailError.set("");
+    // The store is module-level and survives route changes within the
+    // document, so it can still hold the *previous* app's sessions. Drop
+    // them now or the page renders another entity's data under this app's
+    // header (and the error/loading gates, which wait for empty sessions,
+    // never fire).
+    appDetailSessions.set([]);
+
+    try {
+        const sessions = await invoke<TrendSession[]>("get_app_sessions", {
+            appName,
+            startTime: startMs,
+            endTime: endMs,
+        });
+        if (requestId !== appDetailRequestId) return;
+        appDetailSessions.set(sessions);
+    } catch (err) {
+        if (requestId !== appDetailRequestId) return;
+        appDetailError.set(String(err));
+    } finally {
+        if (requestId === appDetailRequestId) appDetailLoading.set(false);
+    }
+}
+
+/**
+ * Loads the tracked sessions behind one category's detail page (roadmap
+ * item 28) for the trailing 30 calendar days. Like trends, the page
+ * refreshes on mount only.
+ */
+export async function refreshCategoryDetail(
+    categoryId: number,
+    now: Date = new Date()
+): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const { startMs, endMs } = trendsWindowMs(now);
+
+    const requestId = ++categoryDetailRequestId;
+    categoryDetailLoading.set(true);
+    categoryDetailError.set("");
+    // Same reasoning as refreshAppDetail: drop the previous category's
+    // sessions at request start so the page never renders another entity's
+    // data under this one's header.
+    categoryDetailSessions.set([]);
+
+    try {
+        const sessions = await invoke<TrendSession[]>("get_category_sessions", {
+            categoryId,
+            startTime: startMs,
+            endTime: endMs,
+        });
+        if (requestId !== categoryDetailRequestId) return;
+        categoryDetailSessions.set(sessions);
+    } catch (err) {
+        if (requestId !== categoryDetailRequestId) return;
+        categoryDetailError.set(String(err));
+    } finally {
+        if (requestId === categoryDetailRequestId) categoryDetailLoading.set(false);
+    }
+}

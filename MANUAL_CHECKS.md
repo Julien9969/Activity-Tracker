@@ -213,6 +213,35 @@ tracked time, zero buckets show a thin grey stub, hovering or focusing a bar
 shows its tooltip ("09:00 — 2h"), the focus-block list and switch count match
 the recorded data, and everything stays readable in light and dark themes.
 
+### App/category detail pages (item 28)
+The data path is fully tested (Rust session queries over a temp DB, vitest
+bucketing, E2E with mocked IPC); the pages' look and the dashboard links
+in a real session are not.
+1. `npm run tauri dev`; open the dashboard with enough real recorded data
+   to fill the top-apps and top-categories lists, then click an app and a
+   category name.
+→ Expected: both navigate to their detail page; the page title shows the
+app/category name (the category with its colour dot); the 30-day bar chart
+is proportional to the recorded time, zero days show a thin grey stub, and
+hovering or focusing a bar shows its tooltip ("Dec 14 — 2h 45m", "— no
+time" for empty days); the stat tiles and the top-titles/top-apps lists
+match the recorded data; "Uncategorized" on the dashboard is plain text,
+not a link.
+2. Use the browser/OS back button between two detail pages (e.g. app →
+   category → back → app).
+→ Expected: each page reloads its own data (no stale sessions from the
+previous page) and the window label updates.
+3. Repeat in light/dark/system themes.
+→ Expected: bars, tooltips and text stay readable in every theme.
+4. Packaged-app deep link / hard reload: build the installer
+   (`npm run tauri build`), reach a detail page by clicking, then force a
+   fresh load of that URL (restart the app).
+→ Expected: a known limitation, not a promise — client-side navigation
+(links, back/forward) must reach the page, but a fresh load of
+/apps/* or /categories/* may not resolve, since the bundled assets have
+no fallback rewrite for unknown paths. If it does not resolve, record it
+here as a confirmed limitation; do not treat it as a data bug.
+
 ### Visual polish / accessibility (items 42, 43)
 1. Tab through every page; check focus rings, labels on icon-only buttons,
    contrast of muted text.

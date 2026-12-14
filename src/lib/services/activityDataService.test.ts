@@ -4,22 +4,36 @@ import type { DateRange } from "bits-ui";
 import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  appDetailError,
+  appDetailLoading,
+  appDetailSessions,
+  bucketByDay,
   bucketByDayOfWeek,
   bucketByHour,
   calendarError,
   calendarLoading,
+  categories,
+  categoriesError,
+  categoriesLoading,
+  categoryDetailError,
+  categoryDetailLoading,
+  categoryDetailSessions,
   chartData,
   countAppSwitches,
   dailyTotals,
   dashboard,
   dashboardError,
   dashboardLoading,
+  dayStartsInWindow,
   error,
   isLoading,
   monthWindowMs,
   presetRange,
   rangeWindowMs,
+  refreshAppDetail,
   refreshCalendar,
+  refreshCategories,
+  refreshCategoryDetail,
   refreshDashboard,
   refreshData,
   refreshTimeline,
@@ -32,11 +46,13 @@ import {
   toEndOfDay,
   toStartOfDay,
   topFocusBlocks,
+  topGroups,
   totalMinutes,
   trendsError,
   trendsLoading,
   trendsSessions,
   trendsWindowMs,
+  type Category,
   type DashboardSummary,
   type DailyTotal,
   type TrendSession,
@@ -47,6 +63,12 @@ type DashboardArgs = { startTime: number; endTime: number };
 type TimelineArgs = { startTime: number; endTime: number };
 type DailyTotalsArgs = { dayStarts: number[]; endMs: number };
 type TrendsArgs = { startTime: number; endTime: number };
+type AppDetailArgs = { appName: string; startTime: number; endTime: number };
+type CategoryDetailArgs = {
+  categoryId: number;
+  startTime: number;
+  endTime: number;
+};
 
 function trend(
   appName: string,
@@ -79,6 +101,15 @@ beforeEach(() => {
   trendsSessions.set([]);
   trendsError.set("");
   trendsLoading.set(true);
+  categories.set([]);
+  categoriesError.set("");
+  categoriesLoading.set(true);
+  appDetailSessions.set([]);
+  appDetailError.set("");
+  appDetailLoading.set(true);
+  categoryDetailSessions.set([]);
+  categoryDetailError.set("");
+  categoryDetailLoading.set(true);
   selectDay(2026, 1, 15);
 });
 
@@ -926,5 +957,367 @@ describe("countAppSwitches", () => {
   it("answers zero for none or a single session", () => {
     expect(countAppSwitches([])).toBe(0);
     expect(countAppSwitches([trend("A", 1, 60_000)])).toBe(0);
+  });
+});
+
+// Roadmap item 28: the per-app and per-category detail pages share the
+// trends window and session shape; these cover the day bucketing, the
+// top-groups ranking and the two refresh paths.
+describe("dayStartsInWindow", () => {
+  it("returns 30 local midnights ending today, aligned with the trends window", () => {
+    const now = new Date(2026, 0, 15, 14, 30);
+    const dayStarts = dayStartsInWindow(now);
+
+    expect(dayStarts).toHaveLength(30);
+    const { startMs, endMs } = trendsWindowMs(now);
+    expect(dayStarts[0]).toBe(startMs);
+    // The last entry is today's midnight and the day after it is exactly
+    // the window's exclusive end (an ordinary day: 24 h).
+    expect(dayStarts[29]).toBe(new Date(2026, 0, 15).getTime());
+    expect(endMs - dayStarts[29]).toBe(24 * 3_600_000);
+    for (const ms of dayStarts) {
+      const d = new Date(ms);
+      expect([d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()]).toEqual([
+        0,
+        0,
+        0,
+        0,
+      ]);
+    }
+  });
+
+  it("is DST-correct: consecutive entries differ by the real day length", () => {
+    const HOUR = 3_600_000;
+    // Europe/Paris falls back on 2026-10-25; anchoring mid-October keeps
+    // that day inside the span, so one pair of consecutive midnights is
+    // 25 h apart while all others are 24 h.
+    const dayStarts = dayStartsInWindow(new Date(2026, 9, 26, 12, 0));
+    const lengths = dayStarts
+      .slice(1)
+      .map((ms, i) => (ms - dayStarts[i]) / HOUR);
+    expect(lengths.filter((h) => h === 25)).toHaveLength(1);
+    expect(lengths.filter((h) => h === 24)).toHaveLength(28);
+  });
+});
+
+describe("bucketByDay", () => {
+  const dayStarts = dayStartsInWindow(new Date(2026, 0, 15, 12, 0));
+
+  it("keys every day with zero and sums sessions by their local start day", () => {
+    const totals = bucketByDay(
+      [
+        trend("A", new Date(2026, 0, 15, 9, 0).getTime(), 30 * 60_000),
+        trend("B", new Date(2026, 0, 15, 18, 0).getTime(), 60 * 60_000),
+        trend("C", new Date(2026, 0, 10, 8, 0).getTime(), 15 * 60_000),
+      ],
+      dayStarts
+    );
+
+    expect(totals.size).toBe(30);
+    expect(totals.get(new Date(2026, 0, 15).getTime())).toBe(90 * 60_000);
+    expect(totals.get(new Date(2026, 0, 10).getTime())).toBe(15 * 60_000);
+    // Days without activity stay as zeros, not missing keys.
+    expect(totals.get(new Date(2026, 0, 14).getTime())).toBe(0);
+  });
+
+  it("attributes a midnight-crossing session whole to its start day", () => {
+    // Starts 23:30 on the 14th, ends 00:30 on the 15th: the whole hour
+    // belongs to the start day — no bucketing by end time anywhere.
+    const totals = bucketByDay(
+      [trend("A", new Date(2026, 0, 14, 23, 30).getTime(), 60 * 60_000)],
+      dayStarts
+    );
+
+    expect(totals.get(new Date(2026, 0, 14).getTime())).toBe(60 * 60_000);
+    expect(totals.get(new Date(2026, 0, 15).getTime())).toBe(0);
+  });
+
+  it("ignores a session that starts outside the day starts (defensive)", () => {
+    const totals = bucketByDay(
+      [trend("A", new Date(2025, 11, 1, 9, 0).getTime(), 30 * 60_000)],
+      dayStarts
+    );
+
+    expect(totals.size).toBe(30);
+    expect([...totals.values()].every((ms) => ms === 0)).toBe(true);
+  });
+
+  it("answers all zeros for no sessions", () => {
+    const totals = bucketByDay([], dayStarts);
+
+    expect(totals.size).toBe(30);
+    expect([...totals.values()].every((ms) => ms === 0)).toBe(true);
+  });
+});
+
+describe("topGroups", () => {
+  it("sums per key and sorts by total descending, ties by name ascending", () => {
+    const groups = topGroups(
+      [
+        trend("Code", 1, 30 * 60_000, "main.rs"),
+        trend("Code", 2, 30 * 60_000, "lib.rs"),
+        trend("Firefox", 3, 90 * 60_000, ""),
+        trend("Code", 4, 30 * 60_000, "main.rs"),
+      ],
+      5,
+      "title"
+    );
+
+    // main.rs: 60m, lib.rs: 30m, "" (Firefox): 90m → sorted by total,
+    // then name ascending on ties.
+    expect(groups).toEqual([
+      { name: "", totalMs: 90 * 60_000 },
+      { name: "main.rs", totalMs: 60 * 60_000 },
+      { name: "lib.rs", totalMs: 30 * 60_000 },
+    ]);
+  });
+
+  it("breaks total ties by name ascending, not input order", () => {
+    const groups = topGroups(
+      [
+        trend("A", 1, 60_000, "zeta"),
+        trend("B", 2, 60_000, "alpha"),
+        trend("C", 3, 60_000, "mid"),
+      ],
+      5,
+      "title"
+    );
+
+    expect(groups.map((g) => g.name)).toEqual(["alpha", "mid", "zeta"]);
+  });
+
+  it("honours the count limit, groups by appName and never mutates the input", () => {
+    const sessions = [
+      trend("Code", 1, 30 * 60_000, "t"),
+      trend("Firefox", 2, 60 * 60_000, "t"),
+      trend("Code", 3, 15 * 60_000, "t"),
+    ];
+    const input = [...sessions];
+
+    expect(topGroups(sessions, 1, "appName")).toEqual([
+      { name: "Firefox", totalMs: 60 * 60_000 },
+    ]);
+    expect(sessions).toEqual(input);
+  });
+
+  it("answers an empty list for no sessions", () => {
+    expect(topGroups([], 5, "title")).toEqual([]);
+  });
+});
+
+describe("refreshCategories", () => {
+  const work: Category = {
+    id: 7,
+    name: "Work",
+    color: "#3b82f6",
+    productivityLevel: "productive",
+  };
+
+  it("loads every category and fills the store", async () => {
+    const calls: string[] = [];
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      return [work];
+    });
+
+    await refreshCategories();
+
+    expect(calls).toEqual(["get_categories"]);
+    expect(get(categories)).toEqual([work]);
+    expect(get(categoriesLoading)).toBe(false);
+    expect(get(categoriesError)).toBe("");
+  });
+
+  it("surfaces backend failures in the categories error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshCategories();
+
+    expect(get(categoriesError)).toContain("db exploded");
+    expect(get(categories)).toEqual([]);
+    expect(get(categoriesLoading)).toBe(false);
+  });
+});
+
+describe("refreshAppDetail", () => {
+  it("queries the app's sessions over the trailing 30-day window", async () => {
+    const calls: Array<{ cmd: string; args: AppDetailArgs }> = [];
+    const session = trend("Code", new Date(2026, 0, 15, 9, 0).getTime(), 30 * 60_000, "main.rs");
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as AppDetailArgs });
+      return [session];
+    });
+
+    await refreshAppDetail("Code", new Date(2026, 0, 15, 14, 30));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_app_sessions");
+    expect(calls[0].args.appName).toBe("Code");
+    // Same window as trends: 30 calendar days ending today.
+    expect(calls[0].args.startTime).toBe(new Date(2025, 11, 17).getTime());
+    expect(calls[0].args.endTime).toBe(new Date(2026, 0, 16).getTime());
+
+    expect(get(appDetailSessions)).toEqual([session]);
+    expect(get(appDetailLoading)).toBe(false);
+    expect(get(appDetailError)).toBe("");
+  });
+
+  it("surfaces backend failures in the app-detail error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshAppDetail("Code", new Date(2026, 0, 15, 14, 30));
+
+    expect(get(appDetailError)).toContain("db exploded");
+    expect(get(appDetailSessions)).toEqual([]);
+    expect(get(appDetailLoading)).toBe(false);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    const fresh = trend("Fresh", 1, 60_000);
+    let resolveStale!: (sessions: TrendSession[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        // The first query stays pending until the test resolves it — a
+        // slow response that lands after a newer one must not win.
+        return new Promise<TrendSession[]>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return [fresh];
+    });
+
+    const first = refreshAppDetail("Code", new Date(2026, 0, 15, 14, 30));
+    const second = refreshAppDetail("Code", new Date(2026, 1, 15, 14, 30));
+
+    await second;
+    expect(get(appDetailSessions)).toEqual([fresh]);
+
+    resolveStale([trend("Stale", 2, 60_000)]);
+    await first;
+
+    // The late stale response is dropped instead of overwriting the fresh
+    // app's sessions.
+    expect(get(appDetailSessions)).toEqual([fresh]);
+    expect(get(appDetailLoading)).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  it("clears the previous app's sessions when a new request starts", async () => {
+    // Simulates a route change: the module-level store still holds the
+    // previous app's sessions when the new page starts loading.
+    appDetailSessions.set([trend("Previous", 1, 60_000)]);
+
+    let release!: (sessions: TrendSession[]) => void;
+    mockIPC(
+      () =>
+        new Promise<TrendSession[]>((resolve) => {
+          release = resolve;
+        })
+    );
+
+    const pending = refreshAppDetail("Code", new Date(2026, 0, 15, 14, 30));
+
+    // While the request is in flight the old sessions must be gone, or the
+    // page renders another app's totals under this app's header.
+    expect(get(appDetailSessions)).toEqual([]);
+    expect(get(appDetailLoading)).toBe(true);
+
+    release([trend("Code", 2, 60_000)]);
+    await pending;
+    expect(get(appDetailSessions)).toEqual([trend("Code", 2, 60_000)]);
+  });
+});
+
+describe("refreshCategoryDetail", () => {
+  it("queries the category's sessions over the trailing 30-day window", async () => {
+    const calls: Array<{ cmd: string; args: CategoryDetailArgs }> = [];
+    const session = trend("Code", new Date(2026, 0, 15, 9, 0).getTime(), 45 * 60_000, "main.rs");
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as CategoryDetailArgs });
+      return [session];
+    });
+
+    await refreshCategoryDetail(7, new Date(2026, 0, 15, 14, 30));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_category_sessions");
+    expect(calls[0].args.categoryId).toBe(7);
+    expect(calls[0].args.startTime).toBe(new Date(2025, 11, 17).getTime());
+    expect(calls[0].args.endTime).toBe(new Date(2026, 0, 16).getTime());
+
+    expect(get(categoryDetailSessions)).toEqual([session]);
+    expect(get(categoryDetailLoading)).toBe(false);
+    expect(get(categoryDetailError)).toBe("");
+  });
+
+  it("surfaces backend failures in the category-detail error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshCategoryDetail(7, new Date(2026, 0, 15, 14, 30));
+
+    expect(get(categoryDetailError)).toContain("db exploded");
+    expect(get(categoryDetailSessions)).toEqual([]);
+    expect(get(categoryDetailLoading)).toBe(false);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    const fresh = trend("Fresh", 1, 60_000);
+    let resolveStale!: (sessions: TrendSession[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        // The first query stays pending until the test resolves it — a
+        // slow response that lands after a newer one must not win.
+        return new Promise<TrendSession[]>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return [fresh];
+    });
+
+    const first = refreshCategoryDetail(7, new Date(2026, 0, 15, 14, 30));
+    const second = refreshCategoryDetail(8, new Date(2026, 1, 15, 14, 30));
+
+    await second;
+    expect(get(categoryDetailSessions)).toEqual([fresh]);
+
+    resolveStale([trend("Stale", 2, 60_000)]);
+    await first;
+
+    // The late stale response is dropped instead of overwriting the fresh
+    // category's sessions.
+    expect(get(categoryDetailSessions)).toEqual([fresh]);
+    expect(get(categoryDetailLoading)).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  it("clears the previous category's sessions when a new request starts", async () => {
+    categoryDetailSessions.set([trend("Previous", 1, 60_000)]);
+
+    let release!: (sessions: TrendSession[]) => void;
+    mockIPC(
+      () =>
+        new Promise<TrendSession[]>((resolve) => {
+          release = resolve;
+        })
+    );
+
+    const pending = refreshCategoryDetail(7, new Date(2026, 0, 15, 14, 30));
+
+    expect(get(categoryDetailSessions)).toEqual([]);
+    expect(get(categoryDetailLoading)).toBe(true);
+
+    release([trend("Work", 2, 60_000)]);
+    await pending;
+    expect(get(categoryDetailSessions)).toEqual([trend("Work", 2, 60_000)]);
   });
 });
