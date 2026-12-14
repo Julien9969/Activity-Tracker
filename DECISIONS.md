@@ -1229,6 +1229,44 @@ without asking, with the reason.
   is deleted and the E2E suite asserts its text never renders.
 - **No new dependencies.**
 
+## Range picker (roadmap item 26)
+
+- **Pure `presetRange(preset, anchor)` in the service layer** — the
+  day/week/month/year computation lives in `activityDataService.ts` as a
+  pure function returning `{ start, end }` `CalendarDate`s, so the
+  boundaries are unit-tested without a component or a DOM (including the
+  month/year boundaries the acceptance criteria call out: Dec → Jan week
+  rollover, 28- vs 29-day Februaries, 30- vs 31-day months). Weeks are
+  Monday-first, matching the calendar grid. Everything is built from local
+  `Date` getters and constructor arithmetic (which resolves day overflow
+  and negatives), so DST and month/year rollovers are handled by the
+  platform in both directions.
+- **Presets are anchored on today, not on the current range** — the
+  simplest reasonable option and the one that matches the app's "now"
+  defaults (the dashboard is fixed to today, the calendar to the current
+  month). It also makes the buttons order-independent: "Week" always means
+  the current week whatever the selected range was before, and clicking
+  the same preset twice is a no-op (`setRange` dedupes via `rangesEqual`).
+  Navigation to arbitrary days stays with the existing day picker.
+- **Command-style component** — `RangePicker.svelte` keeps its own `mode`
+  state for the highlight; external range changes (sidebar picker, day
+  picker) do not move it, and the next preset click re-applies from today.
+  Presets apply immediately; only "Custom" needs a second step.
+- **Custom uses two native `<input type="date">` fields plus Apply** — no
+  popover calendar (the day picker already has one), and native inputs
+  need no new dependency. Apply is disabled until both fields parse and
+  are ordered (an inverted range can never reach `setRange`); the strings
+  are parsed with a strict `YYYY-MM-DD` regex and handed to `CalendarDate`
+  per field (never `Date.parse`, which would read them as UTC). The panel
+  pre-fills the current range when opened and closes on a preset click.
+- **Applied ranges flow through `setRange`** — the same store the sidebar
+  and day picker use, so the timeline reloads (its `$effect` on
+  `$selectedRange`) and `rangeWindowMs` produces the half-open query
+  window unchanged. The E2E asserts the exact `get_timeline_sessions`
+  window for each preset and for a custom range, computed in Node with
+  the same calendar arithmetic (the browser shares the machine time zone).
+- **No new dependencies.**
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

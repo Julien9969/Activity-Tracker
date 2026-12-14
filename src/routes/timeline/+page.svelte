@@ -4,6 +4,7 @@
   import * as Card from "$lib/components/ui/card";
   import { AppWindow, Clock, Moon, ZoomIn, ZoomOut } from "@lucide/svelte";
   import CalendarInput from "$lib/components/Calendar-input.svelte";
+  import RangePicker from "$lib/components/RangePicker.svelte";
   import {
     refreshTimeline,
     selectedRange,
@@ -99,7 +100,13 @@
           Track the blocks of focus, research, and breaks across your day.
         </p>
       </div>
-      <CalendarInput />
+      <!-- Roadmap item 26: presets widen the range (anchored on today);
+           the day picker next to it narrows or navigates one day at a
+           time. Both drive the same selectedRange store. -->
+      <div class="flex flex-wrap items-start justify-end gap-2">
+        <RangePicker />
+        <CalendarInput />
+      </div>
     </header>
 
     <div class="flex flex-wrap items-center gap-2">

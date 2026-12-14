@@ -14,6 +14,7 @@ import {
   error,
   isLoading,
   monthWindowMs,
+  presetRange,
   rangeWindowMs,
   refreshCalendar,
   refreshDashboard,
@@ -348,6 +349,94 @@ describe("rangeWindowMs", () => {
     expect(
       rangeWindowMs({ start: undefined, end: undefined } as unknown as DateRange)
     ).toBeNull();
+  });
+});
+
+describe("presetRange", () => {
+  it("day preset returns the anchor day", () => {
+    const { start, end } = presetRange("day", new Date(2026, 0, 15));
+    expect(start.toString()).toBe("2026-01-15");
+    expect(end.toString()).toBe("2026-01-15");
+  });
+
+  it("week preset is Monday-first", () => {
+    // 2026-01-15 is a Thursday → Mon Jan 12 – Sun Jan 18.
+    const thursday = presetRange("week", new Date(2026, 0, 15));
+    expect(thursday.start.toString()).toBe("2026-01-12");
+    expect(thursday.end.toString()).toBe("2026-01-18");
+
+    // A Sunday anchor stays in the week that ends on it.
+    const sunday = presetRange("week", new Date(2026, 0, 18));
+    expect(sunday.start.toString()).toBe("2026-01-12");
+    expect(sunday.end.toString()).toBe("2026-01-18");
+
+    // A Monday anchor starts its own week.
+    const monday = presetRange("week", new Date(2026, 0, 12));
+    expect(monday.start.toString()).toBe("2026-01-12");
+    expect(monday.end.toString()).toBe("2026-01-18");
+  });
+
+  it("week preset rolls month and year boundaries in both directions", () => {
+    // 2026-03-01 is a Sunday → the week reaches back into February.
+    const marchFirst = presetRange("week", new Date(2026, 2, 1));
+    expect(marchFirst.start.toString()).toBe("2026-02-23");
+    expect(marchFirst.end.toString()).toBe("2026-03-01");
+
+    // 2026-12-30 is a Wednesday → the week reaches into January 2027.
+    const yearEnd = presetRange("week", new Date(2026, 11, 30));
+    expect(yearEnd.start.toString()).toBe("2026-12-28");
+    expect(yearEnd.end.toString()).toBe("2027-01-03");
+  });
+
+  it("month preset spans the whole calendar month", () => {
+    // A mid-month anchor still gets day 1 through the last day.
+    const december = presetRange("month", new Date(2026, 11, 15));
+    expect(december.start.toString()).toBe("2026-12-01");
+    expect(december.end.toString()).toBe("2026-12-31");
+
+    // 28- vs 29-day Februaries and 30- vs 31-day months.
+    expect(presetRange("month", new Date(2026, 1, 10)).end.toString()).toBe(
+      "2026-02-28"
+    );
+    expect(presetRange("month", new Date(2028, 1, 10)).end.toString()).toBe(
+      "2028-02-29"
+    );
+    expect(presetRange("month", new Date(2026, 3, 5)).end.toString()).toBe(
+      "2026-04-30"
+    );
+    expect(presetRange("month", new Date(2026, 6, 5)).end.toString()).toBe(
+      "2026-07-31"
+    );
+  });
+
+  it("year preset spans January 1 through December 31", () => {
+    const { start, end } = presetRange("year", new Date(2026, 6, 4));
+    expect(start.toString()).toBe("2026-01-01");
+    expect(end.toString()).toBe("2026-12-31");
+  });
+
+  it("preset windows are gap-free and DST-correct via rangeWindowMs", () => {
+    const HOUR = 3_600_000;
+
+    // The week containing 2026-03-29 (spring forward): Mon Mar 23 – Sun
+    // Mar 29, window ends Mon Mar 30 00:00 → six 24 h days plus one 23 h.
+    const springWeek = rangeWindowMs(presetRange("week", new Date(2026, 2, 27)));
+    expect(springWeek).not.toBeNull();
+    if (springWeek) {
+      expect(springWeek.endMs - springWeek.startMs).toBe(6 * 24 * HOUR + 23 * HOUR);
+    }
+
+    // Full years crossing both DST transitions net out to exact day counts.
+    const year2026 = rangeWindowMs(presetRange("year", new Date(2026, 5, 1)));
+    expect(year2026).not.toBeNull();
+    if (year2026) {
+      expect(year2026.endMs - year2026.startMs).toBe(365 * 24 * HOUR);
+    }
+    const leap2028 = rangeWindowMs(presetRange("year", new Date(2028, 5, 1)));
+    expect(leap2028).not.toBeNull();
+    if (leap2028) {
+      expect(leap2028.endMs - leap2028.startMs).toBe(366 * 24 * HOUR);
+    }
   });
 });
 
