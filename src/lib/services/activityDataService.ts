@@ -21,6 +21,22 @@ export type DashboardSummary = {
     topCategories: GroupedEntry[];
 };
 
+/**
+ * Mirrors the Rust `TimelineSession` (camelCase over IPC): one recorded
+ * session clipped to the queried window `[startMs, endMs)`. Idle rows are
+ * included (styled apart client-side); `category` is the joined category
+ * name with an "Uncategorized" fallback.
+ */
+export type TimelineSession = {
+    id: number;
+    startMs: number;
+    endMs: number;
+    appName: string;
+    title: string;
+    isIdle: boolean;
+    category: string;
+};
+
 // TODO should assign per apps (maybe generate using app name hash)
 const CHART_COLORS = [
     "var(--chart-1)",
@@ -49,6 +65,12 @@ export const rangeLabel = writable("");
 export const dashboard = writable<DashboardSummary | null>(null);
 export const dashboardLoading = writable(true);
 export const dashboardError = writable("");
+
+// Timeline (roadmap item 24) tracks the selected range, so it shares the
+// sidebar's range picker but keeps its own stores and failure mode.
+export const timelineSessions = writable<TimelineSession[]>([]);
+export const timelineLoading = writable(true);
+export const timelineError = writable("");
 
 /**
  * First millisecond of `date`'s local day. Built from local calendar getters,
@@ -110,28 +132,45 @@ export function setRange(range: DateRange | undefined): void {
     void refreshData();
 }
 
-export async function refreshData(): Promise<void> {
-    if (typeof window === "undefined") return;
-
-    const range = get(selectedRange);
-    if (!range?.start) return;
+/**
+ * The half-open window `[startMs, endMs)` of a selected range in epoch
+ * milliseconds: local midnight of the start day up to the first millisecond
+ * of the day *after* the end day, so no session time falls into a gap
+ * between 23:59:59.999 and the next midnight. DST-correct via
+ * {@link toStartOfDay}. Returns `null` when the range has no start day.
+ */
+export function rangeWindowMs(range: DateRange | undefined): {
+    startMs: number;
+    endMs: number;
+    /** The local end day itself (not the exclusive boundary), for labels. */
+    endDay: Date;
+} | null {
+    if (!range?.start) return null;
 
     const start = toStartOfDay(toLocalDate(range.start));
     const endDay = toLocalDate(range.end ?? range.start);
-    // The backend window is half-open [start, end): pass the first
-    // millisecond of the day *after* the end day, so no session time falls
-    // into a gap between 23:59:59.999 and the next midnight.
     const end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() + 1);
 
-    rangeLabel.set(formatRangeLabel(start, endDay));
+    return { startMs: start.getTime(), endMs: end.getTime(), endDay };
+}
+
+export async function refreshData(): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    // Not named `window`: a local `const window` would shadow the global in
+    // the `typeof window` guard above via the temporal dead zone.
+    const bounds = rangeWindowMs(get(selectedRange));
+    if (!bounds) return;
+
+    rangeLabel.set(formatRangeLabel(new Date(bounds.startMs), bounds.endDay));
     isLoading.set(true);
     error.set("");
 
     try {
         const entries = await invoke<GroupedEntry[]>("get_grouped_data", {
             groupBy: "app_name",
-            startTime: start.getTime(),
-            endTime: end.getTime(),
+            startTime: bounds.startMs,
+            endTime: bounds.endMs,
         });
 
         const top = entries.slice(0, 7);
@@ -227,4 +266,42 @@ export function stopDashboardAutoRefresh(): void {
 
     clearInterval(dashboardRefreshTimer);
     dashboardRefreshTimer = null;
+}
+
+/**
+ * Loads the sessions behind the timeline page for the currently selected
+ * range (roadmap item 24). Only the window goes to the backend — filters
+ * (app, idle inclusion) are applied client-side over the loaded sessions.
+ * The page re-calls this whenever {@link selectedRange} changes, so sidebar
+ * range changes and the page's own day picker both reload it.
+ */
+// Guards against overlapping reloads: if the range changes twice quickly, a
+// late response from the older request must not overwrite the newer one's
+// sessions or clear its loading state.
+let timelineRequestId = 0;
+
+export async function refreshTimeline(): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    // Not named `window`: same shadowing trap as in refreshData.
+    const bounds = rangeWindowMs(get(selectedRange));
+    if (!bounds) return;
+
+    const requestId = ++timelineRequestId;
+    timelineLoading.set(true);
+    timelineError.set("");
+
+    try {
+        const sessions = await invoke<TimelineSession[]>("get_timeline_sessions", {
+            startTime: bounds.startMs,
+            endTime: bounds.endMs,
+        });
+        if (requestId !== timelineRequestId) return;
+        timelineSessions.set(sessions);
+    } catch (err) {
+        if (requestId !== timelineRequestId) return;
+        timelineError.set(String(err));
+    } finally {
+        if (requestId === timelineRequestId) timelineLoading.set(false);
+    }
 }

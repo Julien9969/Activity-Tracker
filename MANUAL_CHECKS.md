@@ -11,7 +11,7 @@ Format: what to check → steps → expected result.
 
 ### Real window tracking
 1. `npm run tauri dev`, open a few different apps and switch between them.
-2. Wait ~10 s, open the Timeline/dashboard (once wired to real data).
+2. Wait ~10 s, open the Timeline/dashboard (both render real recorded data).
 → Expected: the active window (app + title) is recorded; switching apps starts a
 new session; no rows appear for windows you never opened.
 
@@ -235,9 +235,12 @@ as title, app you returned to) in the recorded data.
 ## Icon extraction
 
 ### PowerShell icon extraction (Windows)
-1. Open apps whose icons are extracted (dashboard/timeline once wired).
-→ Expected: real app icons appear next to app names; missing icons fall back
-gracefully (no crash, no blank broken image loops).
+1. Open apps in the Timeline/dashboard. Note: both views are wired to real
+   data but still show generic lucide icons — per-app icon extraction is not
+   implemented in the UI yet (see DECISIONS.md), so there are no real app
+   icons to verify until that lands.
+→ Expected (once icons are wired): real app icons appear next to app names;
+missing icons fall back gracefully (no crash, no blank broken image loops).
 
 ### Non-Windows extraction (item 45)
 1. On Linux/macOS builds, verify icons are stored/copied by the fallback path.

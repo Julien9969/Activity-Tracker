@@ -49,6 +49,28 @@ pub struct DashboardSummary {
     pub top_categories: Vec<GroupedEntry>,
 }
 
+/// One recorded session clipped to the queried window (roadmap item 24):
+/// what the timeline page renders as a block. `id` is the row's primary key
+/// (0 when a hand-written row has no id), so the UI can key rows
+/// unambiguously even when two sessions are identical. `start_ms`/`end_ms`
+/// are the clipped bounds in epoch ms (half-open `[start, end)`), so a
+/// session spanning a window boundary shows only its part inside the window.
+/// Idle rows are included — the timeline styles them apart rather than
+/// hiding them; a NULL `is_idle` flag (possible outside the app's write
+/// path) counts as active, matching the dashboard partition. `category` is
+/// the row's category name, or `"Uncategorized"` when none is set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineSession {
+    pub id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub app_name: String,
+    pub title: String,
+    pub is_idle: bool,
+    pub category: String,
+}
+
 /// A user-visible category with a display colour (roadmap item 16) and a
 /// productivity level (roadmap item 18). Categories are seeded with sensible
 /// defaults on a fresh database and managed through CRUD commands; `color`

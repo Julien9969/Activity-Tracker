@@ -2,9 +2,11 @@
   import { CalendarIcon, ChevronLeft, ChevronRight } from "@lucide/svelte";
   import { getLocalTimeZone, today, type DateValue } from "@internationalized/date";
   import { untrack } from "svelte";
+  import { get } from "svelte/store";
   import Calendar from "$lib/components/ui/calendar/calendar.svelte";
   import * as Popover from "$lib/components/ui/popover/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
+  import { selectedRange, setRange } from "$lib/services/activityDataService";
 
   function formatDate(date: DateValue | undefined) {
     if (!date) return "";
@@ -15,17 +17,34 @@
     });
   }
 
+  // Every interaction funnels through the shared range (roadmap item 24),
+  // so the timeline page reloads and the sidebar picker stays in sync.
   function dayStep(step: number) {
     if (!value) return;
     value = value.add({ days: step });
     inputValue = formatDate(value);
+    setRange({ start: value, end: value });
   }
 
   const id = $props.id();
 
-  let value = $state<DateValue | undefined>(today(getLocalTimeZone()));
+  let value = $state<DateValue | undefined>(
+    get(selectedRange).start ?? today(getLocalTimeZone())
+  );
   let open = $state(false);
   let inputValue = $state(untrack(() => formatDate(value)));
+
+  // One-way sync with the shared range: store changes (from the sidebar or
+  // another page) land here, so this picker never shows a day the timeline
+  // isn't rendering. The sidebar's Calendar-range keeps its own local state
+  // and does not mirror the store back — it re-syncs on remount. A multi-day
+  // range displays its start day; the next interaction narrows to that day.
+  $effect(() => {
+    const start = $selectedRange.start;
+    if (!start) return;
+    value = start;
+    inputValue = untrack(() => formatDate(value));
+  });
 </script>
 
 <div
@@ -75,6 +94,7 @@
             onValueChange={(v) => {
               inputValue = formatDate(v);
               open = false;
+              if (v) setRange({ start: v, end: v });
             }}
           />
         </Popover.Content>

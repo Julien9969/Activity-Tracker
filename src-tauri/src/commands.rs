@@ -9,7 +9,7 @@ use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
     ActivityEntry, CategorizationRule, Category, DashboardSummary, GroupedEntry, IconEntry,
-    Project, Settings, Tag,
+    Project, Settings, Tag, TimelineSession,
 };
 
 #[tauri::command]
@@ -40,6 +40,22 @@ pub async fn get_dashboard_summary(
         .map_err(|e| format!("Database lock error: {e}"))?
         .get_dashboard_summary(start_time, end_time)
         .map_err(|e| format!("Error fetching dashboard summary: {e}"))
+}
+
+/// Roadmap item 24: the recorded sessions behind the timeline page for one
+/// window, each clipped to `[start_time, end_time)` and ordered by clipped
+/// start. Callers compute the range from *local* day boundaries and pass
+/// epoch milliseconds, like [`get_grouped_data`].
+#[tauri::command]
+pub async fn get_timeline_sessions(
+    db: State<'_, DbState>,
+    start_time: i64,
+    end_time: i64,
+) -> Result<Vec<TimelineSession>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_timeline_sessions(start_time, end_time)
+        .map_err(|e| format!("Error fetching timeline sessions: {e}"))
 }
 
 /// Returns icons for apps active in `[start_time, end_time)` (epoch ms).
