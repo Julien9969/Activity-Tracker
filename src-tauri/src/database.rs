@@ -3781,6 +3781,185 @@ mod tests {
     }
 
     #[test]
+    fn timeline_sessions_are_clipped_sorted_and_categorized() {
+        let (_dir, db) = test_db();
+        // "Focus", not "Work": the initial schema seeds a default "Work"
+        // category, and names are unique.
+        let focus = db
+            .create_category("Focus", "#16a34a", "productive")
+            .unwrap();
+        db.create_categorization_rule(1, "Code", "", "", focus.id)
+            .unwrap();
+
+        // Three sessions inside one day window, inserted out of order on
+        // purpose — the query sorts, not the insert order.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T13:00:00Z",
+            "2026-01-01T13:20:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T10:45:00Z",
+            false,
+        ))
+        .unwrap();
+        // An idle session is part of the timeline (styled apart, not hidden).
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-01T11:00:00Z",
+            "2026-01-01T11:45:00Z",
+            true,
+        ))
+        .unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let sessions = db.get_timeline_sessions(start, end).unwrap();
+
+        assert_eq!(sessions.len(), 3);
+        // Ordered by clipped start, regardless of insert order.
+        assert_eq!(sessions[0].app_name, "Code");
+        assert_eq!(
+            sessions[0].start_ms,
+            ts("2026-01-01T09:00:00Z").timestamp_millis()
+        );
+        assert_eq!(
+            sessions[0].end_ms,
+            ts("2026-01-01T10:45:00Z").timestamp_millis()
+        );
+        assert_eq!(sessions[0].title, "Code title");
+        assert!(!sessions[0].is_idle);
+        assert_eq!(
+            sessions[0].category, "Focus",
+            "matched by the categorization rule"
+        );
+        assert_eq!(sessions[1].app_name, "Firefox");
+        assert!(sessions[1].is_idle, "idle rows are included, not filtered");
+        assert_eq!(
+            sessions[1].category, "Uncategorized",
+            "no rule matches Firefox"
+        );
+        assert_eq!(sessions[2].app_name, "Firefox");
+        assert!(!sessions[2].is_idle);
+    }
+
+    #[test]
+    fn timeline_sessions_straddling_a_window_boundary_are_clipped() {
+        let (_dir, db) = test_db();
+        // 23:00 → 01:00 straddles the window start: only the 00:00–01:00
+        // part belongs to this window.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2025-12-31T23:00:00Z",
+            "2026-01-01T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // A session ending exactly at the window start touches the boundary
+        // without overlapping: it must drop out.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2025-12-31T22:00:00Z",
+            "2026-01-01T00:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // 23:00 → 01:00 the next day straddles the window END: only the
+        // 23:00–00:00 part belongs to this window, and the clipped end is
+        // the window end, not the session's real end.
+        db.insert_activity_entry(&entry(
+            "Chat",
+            "2026-01-01T23:00:00Z",
+            "2026-01-02T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let sessions = db.get_timeline_sessions(start, end).unwrap();
+
+        assert_eq!(
+            sessions.len(),
+            2,
+            "both straddling rows appear once; boundary-touching rows drop out"
+        );
+        assert_eq!(sessions[0].app_name, "Code");
+        assert_eq!(sessions[0].start_ms, start, "clipped to the window start");
+        assert_eq!(
+            sessions[0].end_ms,
+            ts("2026-01-01T01:00:00Z").timestamp_millis()
+        );
+        assert_eq!(sessions[1].app_name, "Chat");
+        assert_eq!(
+            sessions[1].start_ms,
+            ts("2026-01-01T23:00:00Z").timestamp_millis()
+        );
+        assert_eq!(
+            sessions[1].end_ms, end,
+            "clipped to the window end, not the session's real end"
+        );
+    }
+
+    #[test]
+    fn timeline_sessions_empty_or_inverted_range_is_empty() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        assert!(
+            db.get_timeline_sessions(start, start).unwrap().is_empty(),
+            "empty range"
+        );
+        assert!(
+            db.get_timeline_sessions(end, start).unwrap().is_empty(),
+            "inverted range"
+        );
+    }
+
+    #[test]
+    fn timeline_sessions_treat_a_null_is_idle_flag_as_active() {
+        let (_dir, db) = test_db();
+        // Hand-crafted row with a NULL `is_idle` flag, as in the dashboard
+        // partition test: outside the app's write path the column can hold
+        // NULL, and the timeline must not crash or guess.
+        db.conn
+            .execute(
+                "INSERT INTO activityRecords VALUES (
+                    '2026-01-01 10:00:00', '2026-01-01 10:30:00',
+                    'mystery', 'C:\\Program Files\\Mystery\\mystery.exe', 'Mystery', NULL, false, NULL, 1, false
+                )",
+                params![],
+            )
+            .unwrap();
+
+        let start = ts("2026-01-01T00:00:00Z").timestamp_millis();
+        let end = ts("2026-01-02T00:00:00Z").timestamp_millis();
+        let sessions = db.get_timeline_sessions(start, end).unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert!(
+            !sessions[0].is_idle,
+            "NULL counts as active, like the dashboard partition"
+        );
+        assert_eq!(sessions[0].category, "Uncategorized");
+        // The raw insert set id = 1: it travels with the session so the UI
+        // can key rows unambiguously.
+        assert_eq!(sessions[0].id, 1);
+    }
+
+    #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
         assert_eq!(db.schema_version().unwrap(), 7);

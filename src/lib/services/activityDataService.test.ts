@@ -1,5 +1,6 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { CalendarDate } from "@internationalized/date";
+import type { DateRange } from "bits-ui";
 import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -9,9 +10,14 @@ import {
   dashboardLoading,
   error,
   isLoading,
+  rangeWindowMs,
   refreshDashboard,
   refreshData,
+  refreshTimeline,
   selectedRange,
+  timelineError,
+  timelineLoading,
+  timelineSessions,
   todayRange,
   toEndOfDay,
   toStartOfDay,
@@ -21,6 +27,7 @@ import {
 
 type GroupedDataArgs = { groupBy: string; startTime: number; endTime: number };
 type DashboardArgs = { startTime: number; endTime: number };
+type TimelineArgs = { startTime: number; endTime: number };
 
 function selectDay(year: number, month: number, day: number) {
   const day1 = new CalendarDate(year, month, day);
@@ -35,6 +42,9 @@ beforeEach(() => {
   dashboard.set(null);
   dashboardError.set("");
   dashboardLoading.set(true);
+  timelineSessions.set([]);
+  timelineError.set("");
+  timelineLoading.set(true);
   selectDay(2026, 1, 15);
 });
 
@@ -257,5 +267,166 @@ describe("todayRange", () => {
     expect(toStartOfDay(new Date(2025, 2, 31)).getTime() - startMs).toBe(
       23 * HOUR
     );
+  });
+});
+
+// Roadmap item 24: the selected range's half-open window, shared by the
+// donut and the timeline queries.
+describe("rangeWindowMs", () => {
+  const HOUR = 3_600_000;
+
+  it("spans a single day from local midnight to the next midnight", () => {
+    const day = new CalendarDate(2026, 1, 15);
+    const window = rangeWindowMs({ start: day, end: day });
+
+    expect(window).not.toBeNull();
+    if (!window) return;
+    const start = new Date(window.startMs);
+    expect([start.getFullYear(), start.getMonth(), start.getDate()]).toEqual([
+      2026,
+      0,
+      15,
+    ]);
+    expect([start.getHours(), start.getMinutes(), start.getSeconds()]).toEqual(
+      [0, 0, 0]
+    );
+    expect(window.endMs - window.startMs).toBe(24 * HOUR);
+    // The inclusive end day, for display labels.
+    expect([
+      window.endDay.getFullYear(),
+      window.endDay.getMonth(),
+      window.endDay.getDate(),
+    ]).toEqual([2026, 0, 15]);
+  });
+
+  it("spans a multi-day range through the day after the last day", () => {
+    const window = rangeWindowMs({
+      start: new CalendarDate(2026, 1, 10),
+      end: new CalendarDate(2026, 1, 12),
+    });
+
+    expect(window).not.toBeNull();
+    if (!window) return;
+    expect(window.endMs - window.startMs).toBe(3 * 24 * HOUR);
+    expect(window.endDay.getDate()).toBe(12);
+  });
+
+  it("uses real DST-correct day spans", () => {
+    const fallBack = rangeWindowMs({
+      start: new CalendarDate(2025, 10, 26),
+      end: new CalendarDate(2025, 10, 26),
+    });
+    expect(fallBack).not.toBeNull();
+    if (fallBack) {
+      expect(fallBack.endMs - fallBack.startMs).toBe(25 * HOUR);
+    }
+
+    const springForward = rangeWindowMs({
+      start: new CalendarDate(2025, 3, 30),
+      end: new CalendarDate(2025, 3, 30),
+    });
+    expect(springForward).not.toBeNull();
+    if (springForward) {
+      expect(springForward.endMs - springForward.startMs).toBe(23 * HOUR);
+    }
+  });
+
+  it("returns null without a start day", () => {
+    expect(rangeWindowMs(undefined)).toBeNull();
+    // Defensive cast: bits-ui types forbid a missing start, but the guard
+    // covers it at runtime anyway.
+    expect(
+      rangeWindowMs({ start: undefined, end: undefined } as unknown as DateRange)
+    ).toBeNull();
+  });
+});
+
+describe("refreshTimeline", () => {
+  it("queries the selected day's window and fills the stores", async () => {
+    const calls: Array<{ cmd: string; args: TimelineArgs }> = [];
+    const session = {
+      id: 1,
+      startMs: 0,
+      endMs: 1,
+      appName: "Code",
+      title: "main.rs",
+      isIdle: false,
+      category: "Focus",
+    };
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as TimelineArgs });
+      return [session];
+    });
+
+    selectDay(2026, 1, 15);
+    await refreshTimeline();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_timeline_sessions");
+    const start = new Date(calls[0].args.startTime);
+    expect([start.getFullYear(), start.getMonth(), start.getDate()]).toEqual([
+      2026,
+      0,
+      15,
+    ]);
+    expect(calls[0].args.endTime - calls[0].args.startTime).toBe(24 * 3600_000);
+
+    expect(get(timelineSessions)).toEqual([session]);
+    expect(get(timelineLoading)).toBe(false);
+    expect(get(timelineError)).toBe("");
+  });
+
+  it("surfaces backend failures in the timeline error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshTimeline();
+
+    expect(get(timelineError)).toContain("db exploded");
+    expect(get(timelineLoading)).toBe(false);
+    expect(get(timelineSessions)).toEqual([]);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    const stale = {
+      id: 1,
+      startMs: 0,
+      endMs: 1,
+      appName: "Stale",
+      title: "",
+      isIdle: false,
+      category: "",
+    };
+    const fresh = { ...stale, id: 2, appName: "Fresh" };
+    // The first query stays pending until the test resolves it — a slow
+    // response that lands after a newer one must not win.
+    let resolveStale!: (sessions: typeof stale[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return [fresh];
+    });
+
+    selectDay(2026, 1, 15);
+    const first = refreshTimeline();
+    selectDay(2026, 1, 16);
+    const second = refreshTimeline();
+
+    await second;
+    expect(get(timelineSessions)).toEqual([fresh]);
+
+    resolveStale([stale]);
+    await first;
+
+    // The late stale response is dropped instead of overwriting the fresh day.
+    expect(get(timelineSessions)).toEqual([fresh]);
+    expect(get(timelineLoading)).toBe(false);
+    expect(calls).toBe(2);
   });
 });

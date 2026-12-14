@@ -1118,6 +1118,67 @@ without asking, with the reason.
   simpler than the away-prompt's seconds-precision formatter.
 - **No new dependencies.**
 
+## Timeline (roadmap item 24)
+
+- **The backend query owns the window** — `get_timeline_sessions(start, end)`
+  clips every raw session with `GREATEST/LEAST` to `[start, end)`, drops rows
+  that only touch a boundary, sorts by `(clipped_start, end)`, and joins
+  categories with `LEFT JOIN` + `COALESCE(c.name, 'Uncategorized')`.
+  `COALESCE(is_idle, FALSE)` treats a NULL idle flag as active. Rows entirely
+  outside the window return empty; `start >= end` returns empty rather than
+  erroring.
+- **Filters are client-side over one query per range** — the app filter and
+  the idle toggle re-derive the visible list from the already-loaded sessions,
+  so toggling never round-trips the database. The range (not the filters)
+  triggers a reload.
+- **Zoom keeps the card list, scaling row height** — zoom is clamped to
+  [100, 300] in steps of 25; each row's `min-height` is
+  `Math.max(88px, durationMinutes × 0.75px × zoom/100)` so long sessions read
+  taller without clipping their text and short ones keep a usable floor. The
+  floor is resolved in JS with `Math.max`, not a CSS `max(a, b)`: a CSS
+  `max()` inside the interpolated `style` attribute does not survive Svelte's
+  style handling (it arrives as `calc(88px)`).
+- **Details are a click-to-expand panel** — clicking a session card toggles a
+  `<dl>` with start/end/duration/category/title. A single `expandedKey` keeps
+  one row open at a time; clicking the same card again collapses it.
+- **CalendarInput is wired to `selectedRange` both ways** — its day picker and
+  Next/Previous buttons funnel through `setRange`, and an effect mirrors
+  `selectedRange.start` back into the input so the sidebar picker keeps it
+  honest. Displaying a multi-day range shows its start day; any interaction
+  narrows to a single day. Unlike the sidebar's CalendarRange, the input does
+  NOT restrict future dates — picking tomorrow simply shows the empty state
+  (the donut's restriction exists to keep its labels meaningful, not as a
+  data rule).
+- **The page reloads via an `$effect` on `$selectedRange`** — the same store
+  the donut uses drives the timeline; a range change also resets the app
+  filter and the expanded row. `rangeWindowMs(range)` is shared between
+  `refreshData` and `refreshTimeline` so both compute the same midnight-based
+  window (including DST-safe day boundaries).
+- **No fake demo data remains** — the old hardcoded session list is gone; the
+  E2E suite asserts the fake app names and titles never render.
+- **E2E app-name assertions are role-scoped** — `getByText("Code")` matches
+  both the card span and the `<option value="Code">` in the filter select, so
+  the spec matches card buttons via `getByRole("button", { name: /^Code / })`.
+- **Rows are keyed by their database id** — `sessionKey` includes the row
+  `id`, so two identical sessions (the editing UI allows duplicate manual
+  entries) expand independently instead of sharing one panel.
+- **Overlapping timeline reloads are ordered** — `refreshTimeline` keeps a
+  request counter; a response whose request is no longer the latest is
+  dropped, so a slow query for yesterday cannot overwrite today's sessions.
+- **A failed reload keeps the last rendered sessions** — the error banner
+  only shows when nothing is rendered; a transient failure while the list is
+  on screen does not flicker the view away. Deliberate: visible data beats a
+  warning overlay, and the next successful reload replaces it.
+- **Picker sync is one-way (store → CalendarInput)** — the sidebar's
+  Calendar-range keeps its own local state and re-syncs on remount rather
+  than mirroring the store. Mirroring was rejected because the timeline's
+  day picker allows future days while the sidebar calendar disables them,
+  and pushing a future start into it would set a disabled value.
+- **Icon assets deferred** — the session cards use lucide components; a
+  per-app icon cache would need the asset protocol and is noted in
+  MANUAL_CHECKS.md as "once wired" rather than guessed at here.
+- **No new dependencies.**
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component
