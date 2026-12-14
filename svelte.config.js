@@ -8,7 +8,12 @@ import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 const config = {
   preprocess: vitePreprocess(),
   kit: {
-    adapter: adapter(),
+    // `fallback` makes the static build serve a generated shell (200.html)
+    // for routes that were not prerendered — the dynamic detail pages
+    // (roadmap item 28) declare `prerender = false` because their route
+    // params are unknown at build time, and SvelteKit renders them in the
+    // browser instead.
+    adapter: adapter({ fallback: "200.html" }),
   },
 };
 

@@ -116,7 +116,14 @@
           <ul class="mt-2 space-y-1">
             {#each topApps as app (app.name)}
               <li class="flex items-center justify-between gap-2 text-sm">
-                <span class="truncate">{app.name}</span>
+                <!-- Roadmap item 28: every app name opens its detail page. -->
+                <a
+                  class="truncate hover:underline"
+                  href="/apps/{encodeURIComponent(app.name)}"
+                  data-top-app-link={app.name}
+                >
+                  {app.name}
+                </a>
                 <span class="font-mono tabular-nums text-muted-foreground">
                   {formatDuration(app.totalMs)}
                 </span>
@@ -129,7 +136,19 @@
           <ul class="mt-2 space-y-1">
             {#each topCategories as category (category.name)}
               <li class="flex items-center justify-between gap-2 text-sm">
-                <span class="truncate">{category.name}</span>
+                {#if category.name === "Uncategorized"}
+                  <!-- The virtual bucket has no category id, so it has no
+                  detail page — plain text, not a link. -->
+                  <span class="truncate">{category.name}</span>
+                {:else}
+                  <a
+                    class="truncate hover:underline"
+                    href="/categories/{encodeURIComponent(category.name)}"
+                    data-top-category-link={category.name}
+                  >
+                    {category.name}
+                  </a>
+                {/if}
                 <span class="font-mono tabular-nums text-muted-foreground">
                   {formatDuration(category.totalMs)}
                 </span>

@@ -93,6 +93,40 @@ pub async fn get_trends_sessions(
         .map_err(|e| format!("Error fetching trends sessions: {e}"))
 }
 
+/// Roadmap item 28: the whole tracked sessions of **one app** starting in
+/// `[start_time, end_time)`, for the per-app detail page. Same contract
+/// as [`get_trends_sessions`] narrowed to one app: whole, never clipped,
+/// ordered by `(start_time, id)`; the client buckets them by local day.
+#[tauri::command]
+pub async fn get_app_sessions(
+    db: State<'_, DbState>,
+    app_name: String,
+    start_time: i64,
+    end_time: i64,
+) -> Result<Vec<TrendSession>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_app_sessions(&app_name, start_time, end_time)
+        .map_err(|e| format!("Error fetching app sessions: {e}"))
+}
+
+/// Roadmap item 28: the whole tracked sessions of **one category** (by
+/// id) starting in `[start_time, end_time)`, for the per-category detail
+/// page. Same contract as [`get_app_sessions`]; rows without a category
+/// never match an id.
+#[tauri::command]
+pub async fn get_category_sessions(
+    db: State<'_, DbState>,
+    category_id: i64,
+    start_time: i64,
+    end_time: i64,
+) -> Result<Vec<TrendSession>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_category_sessions(category_id, start_time, end_time)
+        .map_err(|e| format!("Error fetching category sessions: {e}"))
+}
+
 /// Returns icons for apps active in `[start_time, end_time)` (epoch ms).
 /// Callers compute the range from *local* day boundaries (correct across
 /// time zones and DST) and pass plain epoch milliseconds; the backend never
