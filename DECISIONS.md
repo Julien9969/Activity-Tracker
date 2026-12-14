@@ -1179,6 +1179,56 @@ without asking, with the reason.
   MANUAL_CHECKS.md as "once wired" rather than guessed at here.
 - **No new dependencies.**
 
+## Calendar (roadmap item 25)
+
+- **The client owns the calendar days, the backend owns the clipping** —
+  `monthWindowMs(now)` builds the local midnights of every day of the month
+  plus the exclusive end (the first midnight of the next month) from local
+  `Date` getters, so DST is handled by the platform (a 23 h spring-forward
+  day and a 25 h fall-back day simply appear as shorter/longer spans). The
+  backend query only clips sessions to the windows it is handed; it never
+  derives calendar days itself. One parameterized query covers the whole
+  month: a `(?, ?)` `VALUES` table joined `LEFT JOIN` to `activityRecords`.
+- **The `LEFT JOIN` keeps zero-days** — every requested day appears in the
+  result (`SUM` of no rows is NULL → `COALESCE(..., 0)`), so the grid can
+  distinguish "no time recorded" from "day not queried".
+- **DuckDB's NULL-skipping `LEAST/GREATEST` needed an explicit guard** —
+  unlike strict SQL, DuckDB's `LEAST`/`GREATEST` skip NULLs, so an unmatched
+  join row would clip to `[day_start, day_end)` and charge the FULL day
+  window to it. The `SUM` argument is wrapped in
+  `CASE WHEN r.end_time IS NULL THEN 0 ELSE ... END` (`r.end_time` is NULL
+  exactly when the join found no row); a temp-DB test pins this behaviour.
+- **Per-day totals count ALL recorded time, idle included** — the same
+  definition as the dashboard's "today total" tile, so the calendar can
+  never disagree with the dashboard about how much time a day holds.
+- **Current month only, no month navigation** — the simplest reasonable
+  option for "calendar using real data": the card always shows the month
+  containing now and refreshes on a 60 s timer like the dashboard. Month
+  navigation can come with the range picker (item 26) if wanted.
+- **A month rollover rebuilds the grid, not just the data** — the timer
+  computes grid and query window from the same instant (`syncMonth` +
+  `refreshCalendar(now)`), so an always-on page left open across a month
+  boundary follows into the new month instead of silently rendering an
+  empty grid under a stale label. Rebuild happens only when the month key
+  actually changes.
+- **Monday-first grid, leading blanks computed from the first day's
+  weekday** — `(getDay() + 6) % 7` blanks before day 1; blanks are
+  `aria-hidden` spans, day cells are buttons carrying `data-day-start-ms`
+  so E2E can target a day without locale-dependent accessible-name matching.
+- **The tooltip shows on hover AND keyboard focus** — one `activeDay`
+  state (keyed by `dayStartMs`) drives a `role="tooltip"` span; days with
+  time also carry a small dot indicator. Empty-day tooltip text is
+  "No time recorded", distinct from the dashboard's "No activity recorded
+  today." and the card's own "No activity recorded this month." so no
+  strict-mode locator can collide.
+- **Anti-flicker error policy, same as the timeline** — a failed refresh
+  keeps the previously rendered totals and only shows the error when
+  nothing is rendered yet; overlapping refreshes are ordered by a request
+  counter so a stale response can never overwrite a newer month's totals.
+- **No fake data remains** — the hardcoded "Upcoming (fake) entries" list
+  is deleted and the E2E suite asserts its text never renders.
+- **No new dependencies.**
+
 ## Frontend testing
 
 - **Vitest covers TypeScript only** (services, utilities) in `jsdom`; component

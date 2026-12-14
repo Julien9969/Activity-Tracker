@@ -37,6 +37,18 @@ export type TimelineSession = {
     category: string;
 };
 
+/**
+ * Mirrors the Rust `DailyTotal` (camelCase over IPC): one calendar day's
+ * recorded total. `dayStartMs` is the local midnight the day begins at
+ * (the same value the query was asked about); `totalMs` counts all
+ * recorded time, idle rows included, matching the dashboard's "today
+ * total". Days without activity arrive as `totalMs === 0`.
+ */
+export type DailyTotal = {
+    dayStartMs: number;
+    totalMs: number;
+};
+
 // TODO should assign per apps (maybe generate using app name hash)
 const CHART_COLORS = [
     "var(--chart-1)",
@@ -71,6 +83,13 @@ export const dashboardError = writable("");
 export const timelineSessions = writable<TimelineSession[]>([]);
 export const timelineLoading = writable(true);
 export const timelineError = writable("");
+
+// Calendar (roadmap item 25): per-day totals for the month, keyed by the
+// local midnight each day starts at. Like the dashboard it is fixed to
+// "now" and keeps its own stores and failure mode.
+export const dailyTotals = writable<Map<number, number>>(new Map());
+export const calendarLoading = writable(true);
+export const calendarError = writable("");
 
 /**
  * First millisecond of `date`'s local day. Built from local calendar getters,
@@ -303,5 +322,72 @@ export async function refreshTimeline(): Promise<void> {
         timelineError.set(String(err));
     } finally {
         if (requestId === timelineRequestId) timelineLoading.set(false);
+    }
+}
+
+/**
+ * The local day windows of the month containing `anchor` (roadmap item
+ * 25): the local midnight of every day of the month plus the exclusive
+ * end of the last one (the first midnight of the next month). Built from
+ * local calendar getters, so it is DST-correct — on a spring-forward day
+ * consecutive entries of `dayStarts` differ by 23 h, on a fall-back day
+ * by 25 h. The backend never derives calendar days itself; it only clips
+ * sessions to the windows handed to it.
+ */
+export function monthWindowMs(anchor: Date): {
+    startMs: number;
+    endMs: number;
+    dayStarts: number[];
+} {
+    const year = anchor.getFullYear();
+    const month = anchor.getMonth();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+    const dayStarts: number[] = [];
+    for (let day = 1; day <= daysInMonth; day++) {
+        dayStarts.push(new Date(year, month, day).getTime());
+    }
+
+    return {
+        startMs: dayStarts[0],
+        // Day 0 of the next month: month overflow (December → January) is
+        // handled by the Date constructor itself.
+        endMs: new Date(year, month + 1, 1).getTime(),
+        dayStarts,
+    };
+}
+
+// Same stale-response guard as the timeline: two quick reloads (e.g. the
+// month rolls over between two refreshes) must not let the older response
+// overwrite the newer one's totals.
+let calendarRequestId = 0;
+
+/**
+ * Loads the per-day totals behind the dashboard's calendar card for the
+ * month containing `now` (roadmap item 25). The card re-calls this on
+ * mount and on its refresh timer; a failure keeps the previous totals
+ * rendered (anti-flicker, same policy as the timeline).
+ */
+export async function refreshCalendar(now: Date = new Date()): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const { dayStarts, endMs } = monthWindowMs(now);
+
+    const requestId = ++calendarRequestId;
+    calendarLoading.set(true);
+    calendarError.set("");
+
+    try {
+        const totals = await invoke<DailyTotal[]>("get_daily_totals", {
+            dayStarts,
+            endMs,
+        });
+        if (requestId !== calendarRequestId) return;
+        dailyTotals.set(new Map(totals.map((day) => [day.dayStartMs, day.totalMs])));
+    } catch (err) {
+        if (requestId !== calendarRequestId) return;
+        calendarError.set(String(err));
+    } finally {
+        if (requestId === calendarRequestId) calendarLoading.set(false);
     }
 }

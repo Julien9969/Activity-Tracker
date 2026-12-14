@@ -4,13 +4,18 @@ import type { DateRange } from "bits-ui";
 import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  calendarError,
+  calendarLoading,
   chartData,
+  dailyTotals,
   dashboard,
   dashboardError,
   dashboardLoading,
   error,
   isLoading,
+  monthWindowMs,
   rangeWindowMs,
+  refreshCalendar,
   refreshDashboard,
   refreshData,
   refreshTimeline,
@@ -23,11 +28,13 @@ import {
   toStartOfDay,
   totalMinutes,
   type DashboardSummary,
+  type DailyTotal,
 } from "./activityDataService";
 
 type GroupedDataArgs = { groupBy: string; startTime: number; endTime: number };
 type DashboardArgs = { startTime: number; endTime: number };
 type TimelineArgs = { startTime: number; endTime: number };
+type DailyTotalsArgs = { dayStarts: number[]; endMs: number };
 
 function selectDay(year: number, month: number, day: number) {
   const day1 = new CalendarDate(year, month, day);
@@ -45,6 +52,9 @@ beforeEach(() => {
   timelineSessions.set([]);
   timelineError.set("");
   timelineLoading.set(true);
+  dailyTotals.set(new Map());
+  calendarError.set("");
+  calendarLoading.set(true);
   selectDay(2026, 1, 15);
 });
 
@@ -427,6 +437,129 @@ describe("refreshTimeline", () => {
     // The late stale response is dropped instead of overwriting the fresh day.
     expect(get(timelineSessions)).toEqual([fresh]);
     expect(get(timelineLoading)).toBe(false);
+    expect(calls).toBe(2);
+  });
+});
+
+// Roadmap item 25: the calendar's month window and per-day totals.
+describe("monthWindowMs", () => {
+  it("spans a 31-day month from the first local midnight to the next month's first", () => {
+    const { startMs, endMs, dayStarts } = monthWindowMs(new Date(2026, 0, 15, 14, 30));
+    expect(dayStarts).toHaveLength(31);
+    expect(startMs).toBe(new Date(2026, 0, 1).getTime());
+    expect(endMs).toBe(new Date(2026, 1, 1).getTime());
+    // Every entry is a local midnight.
+    for (const ms of dayStarts) {
+      const d = new Date(ms);
+      expect([d.getHours(), d.getMinutes(), d.getSeconds()]).toEqual([0, 0, 0]);
+    }
+  });
+
+  it("handles 30-day, common and leap Februarys", () => {
+    expect(monthWindowMs(new Date(2026, 3, 10)).dayStarts).toHaveLength(30);
+    expect(monthWindowMs(new Date(2026, 1, 10)).dayStarts).toHaveLength(28);
+    expect(monthWindowMs(new Date(2028, 1, 10)).dayStarts).toHaveLength(29);
+  });
+
+  it("rolls December over to January", () => {
+    const { dayStarts, endMs } = monthWindowMs(new Date(2026, 11, 15));
+    expect(dayStarts).toHaveLength(31);
+    expect(endMs).toBe(new Date(2027, 0, 1).getTime());
+  });
+
+  it("uses real DST-correct day lengths (Europe/Paris)", () => {
+    const HOUR = 3_600_000;
+    // dayStarts[i] is the midnight of day i + 1, so day D spans
+    // dayStarts[D] - dayStarts[D - 1].
+    // Spring forward: March 29, 2026 has 23 h.
+    const march = monthWindowMs(new Date(2026, 2, 29, 12, 0));
+    expect(march.dayStarts[29] - march.dayStarts[28]).toBe(23 * HOUR);
+    // Fall back: October 25, 2026 has 25 h.
+    const october = monthWindowMs(new Date(2026, 9, 25, 12, 0));
+    expect(october.dayStarts[25] - october.dayStarts[24]).toBe(25 * HOUR);
+  });
+});
+
+describe("refreshCalendar", () => {
+  it("queries the month's day windows and fills the totals map", async () => {
+    const calls: Array<{ cmd: string; args: DailyTotalsArgs }> = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as DailyTotalsArgs });
+      return [
+        { dayStartMs: new Date(2026, 0, 1).getTime(), totalMs: 90 * 60_000 },
+        { dayStartMs: new Date(2026, 0, 2).getTime(), totalMs: 0 },
+      ];
+    });
+
+    await refreshCalendar(new Date(2026, 0, 15, 14, 30));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_daily_totals");
+    expect(calls[0].args.dayStarts).toHaveLength(31);
+    expect(calls[0].args.dayStarts[0]).toBe(new Date(2026, 0, 1).getTime());
+    expect(calls[0].args.endMs).toBe(new Date(2026, 1, 1).getTime());
+
+    // The map is keyed by dayStartMs so the grid can look days up by their
+    // local midnight; zero-total days are kept as zeros.
+    const totals = get(dailyTotals);
+    expect(totals.size).toBe(2);
+    expect(totals.get(new Date(2026, 0, 1).getTime())).toBe(90 * 60_000);
+    expect(totals.get(new Date(2026, 0, 2).getTime())).toBe(0);
+    expect(get(calendarLoading)).toBe(false);
+    expect(get(calendarError)).toBe("");
+  });
+
+  it("surfaces backend failures but keeps the previous totals", async () => {
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        return [{ dayStartMs: 1, totalMs: 5 }];
+      }
+      throw new Error("db exploded");
+    });
+
+    await refreshCalendar(new Date(2026, 0, 15));
+    expect(get(dailyTotals).get(1)).toBe(5);
+
+    await refreshCalendar(new Date(2026, 0, 15));
+
+    expect(get(calendarError)).toContain("db exploded");
+    // Anti-flicker: a failed refresh must not wipe the totals already
+    // rendered — the grid keeps showing the last good data.
+    expect(get(dailyTotals).get(1)).toBe(5);
+    expect(get(calendarLoading)).toBe(false);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    let resolveStale!: (totals: DailyTotal[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        // The first query stays pending until the test resolves it — a
+        // slow response that lands after a newer one must not win.
+        return new Promise<DailyTotal[]>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return [{ dayStartMs: 2, totalMs: 20 }];
+    });
+
+    const first = refreshCalendar(new Date(2026, 0, 15));
+    const second = refreshCalendar(new Date(2026, 1, 15));
+
+    await second;
+    expect(get(dailyTotals).get(2)).toBe(20);
+
+    resolveStale([{ dayStartMs: 1, totalMs: 10 }]);
+    await first;
+
+    // The late stale response is dropped instead of overwriting the fresh
+    // month's totals.
+    expect(get(dailyTotals).size).toBe(1);
+    expect(get(dailyTotals).get(1)).toBeUndefined();
+    expect(get(calendarLoading)).toBe(false);
     expect(calls).toBe(2);
   });
 });

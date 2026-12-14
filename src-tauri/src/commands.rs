@@ -8,8 +8,8 @@ use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DashboardSummary, GroupedEntry, IconEntry,
-    Project, Settings, Tag, TimelineSession,
+    ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, GroupedEntry,
+    IconEntry, Project, Settings, Tag, TimelineSession,
 };
 
 #[tauri::command]
@@ -40,6 +40,24 @@ pub async fn get_dashboard_summary(
         .map_err(|e| format!("Database lock error: {e}"))?
         .get_dashboard_summary(start_time, end_time)
         .map_err(|e| format!("Error fetching dashboard summary: {e}"))
+}
+
+/// Roadmap item 25: the per-day recorded totals behind the dashboard's
+/// calendar card. `day_starts` holds the local midnight of every day to
+/// report on and `end_ms` the exclusive end of the last one (the start of
+/// the next month); the backend never derives calendar days itself, exactly
+/// like [`get_grouped_data`]. Every requested day appears in the result,
+/// days without activity carrying `total_ms == 0`.
+#[tauri::command]
+pub async fn get_daily_totals(
+    db: State<'_, DbState>,
+    day_starts: Vec<i64>,
+    end_ms: i64,
+) -> Result<Vec<DailyTotal>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_daily_totals(&day_starts, end_ms)
+        .map_err(|e| format!("Error fetching daily totals: {e}"))
 }
 
 /// Roadmap item 24: the recorded sessions behind the timeline page for one

@@ -3,6 +3,7 @@ import { EMPTY_DASHBOARD, emitEvent, mockTauriIPC } from "./helpers";
 
 test("dashboard renders aggregated chart data from the backend", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [
       { name: "Code", totalMs: 10 * 60 * 1000 },
       { name: "Firefox", totalMs: 3 * 60 * 1000 },
@@ -21,6 +22,7 @@ test("dashboard renders aggregated chart data from the backend", async ({ page }
 
 test("dashboard shows the empty-state message when there is no data", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: EMPTY_DASHBOARD,
   });
@@ -32,6 +34,7 @@ test("dashboard shows the empty-state message when there is no data", async ({ p
 
 test("activity status card reacts to status-update events", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: EMPTY_DASHBOARD,
   });
@@ -64,6 +67,7 @@ test("activity status card reacts to status-update events", async ({ page }) => 
 
 test("greet form shows the backend response", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: EMPTY_DASHBOARD,
     greet: "Hello, Autopilot! You've been greeted from Rust!",
@@ -81,6 +85,7 @@ test("dashboard stats show the total, active/idle split, comparison and top list
   page,
 }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: {
       totalMs: (3 * 60 + 30) * 60_000, // 3h 30m
@@ -129,6 +134,7 @@ test("dashboard stats show the total, active/idle split, comparison and top list
 
 test("dashboard stats show an empty state when nothing was recorded today", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: EMPTY_DASHBOARD,
   });
@@ -141,6 +147,7 @@ test("dashboard stats show an empty state when nothing was recorded today", asyn
 
 test("dashboard stats surface backend failures", async ({ page }) => {
   await mockTauriIPC(page, {
+    get_daily_totals: [],
     get_grouped_data: [],
     get_dashboard_summary: { __throws: "dashboard exploded" },
   });

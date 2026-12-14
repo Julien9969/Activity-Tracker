@@ -71,6 +71,21 @@ pub struct TimelineSession {
     pub category: String,
 }
 
+/// One calendar day's recorded total (roadmap item 25), for the dashboard's
+/// per-day calendar. `day_start_ms` is the local midnight the day begins
+/// at — computed by the caller from *local* day boundaries and passed
+/// straight through, exactly like the timeline windows — and `total_ms` is
+/// every recorded row clipped to `[day_start_ms, next window boundary)`,
+/// idle rows included, matching the dashboard's "today total" definition.
+/// Days without activity come back with `total_ms == 0`, so the UI can
+/// render a complete month from one list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTotal {
+    pub day_start_ms: i64,
+    pub total_ms: i64,
+}
+
 /// A user-visible category with a display colour (roadmap item 16) and a
 /// productivity level (roadmap item 18). Categories are seeded with sensible
 /// defaults on a fresh database and managed through CRUD commands; `color`
