@@ -1,6 +1,6 @@
 <script lang="ts">
 	import AudioWaveformIcon from "@lucide/svelte/icons/audio-waveform";
-	import BookOpenIcon from "@lucide/svelte/icons/book-open";
+	import ChartLineIcon from "@lucide/svelte/icons/chart-line";
 	import CommandIcon from "@lucide/svelte/icons/command";
 	import GalleryVerticalEndIcon from "@lucide/svelte/icons/gallery-vertical-end";
 	import HouseIcon from "@lucide/svelte/icons/house";
@@ -53,9 +53,9 @@
 				icon: TimelineIcon,
 			},
 			{
-				title: "Unused",
-				url: "#",
-				icon: BookOpenIcon,
+				title: "Trends",
+				url: "/trends",
+				icon: ChartLineIcon,
 			},
 			{
 				title: "Settings",

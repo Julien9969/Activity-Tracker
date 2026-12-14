@@ -9,7 +9,7 @@ use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
     ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, GroupedEntry,
-    IconEntry, Project, Settings, Tag, TimelineSession,
+    IconEntry, Project, Settings, Tag, TimelineSession, TrendSession,
 };
 
 #[tauri::command]
@@ -74,6 +74,23 @@ pub async fn get_timeline_sessions(
         .map_err(|e| format!("Database lock error: {e}"))?
         .get_timeline_sessions(start_time, end_time)
         .map_err(|e| format!("Error fetching timeline sessions: {e}"))
+}
+
+/// Roadmap item 27: the tracked sessions of one window for the trends
+/// page — the client buckets them by local hour and day of week, picks
+/// the longest focus blocks and counts app switches. The window comes
+/// from client-computed local boundaries like every other aggregate; the
+/// query itself is timezone-free (see `database/trends.rs`).
+#[tauri::command]
+pub async fn get_trends_sessions(
+    db: State<'_, DbState>,
+    start_time: i64,
+    end_time: i64,
+) -> Result<Vec<TrendSession>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_trends_sessions(start_time, end_time)
+        .map_err(|e| format!("Error fetching trends sessions: {e}"))
 }
 
 /// Returns icons for apps active in `[start_time, end_time)` (epoch ms).

@@ -1318,3 +1318,37 @@ without asking, with the reason.
   (forbidden during automated runs), so the recorded procedure plus the
   automatable parts of the acceptance criteria satisfy the item; the manual
   step stays for the user to perform and confirm.
+
+## Trends (roadmap item 27)
+
+- **Client-side bucketing instead of SQL time zones** — the trends page
+  (hours of day, days of week, longest focus blocks, app switching) gets
+  *whole tracked sessions* from a timezone-free query (`get_trends_sessions`,
+  epoch-ms window only) and buckets them in the frontend with `new Date()`
+  on the machine's clock. Why: bucketing by local hour/weekday in DuckDB
+  requires `AT TIME ZONE`, which needs the ICU extension — and the bundled
+  `duckdb` 1.4.4 static build does not link ICU (libduckdb-sys's build.rs
+  links only the core functions, and neither crate exposes an ICU feature).
+  With autoloading enabled, DuckDB would **download a ~46 MB extension at
+  runtime**, which violates the "no connections outside the machine" hard
+  rule and breaks on fresh/offline machines. Rejected alternatives: bundling
+  `icu.duckdb_extension` as a Tauri resource with `INSTALL FROM` a local path
+  (46 MB artifact, version-pinned ABI, path-resolution machinery, fragile in
+  tests); disabling autoloading and requiring a preinstalled extension
+  (breaks fresh machines); a fixed client-computed UTC offset in SQL (wrong
+  by an hour for half the year across DST). Client-side bucketing is DST
+  correct by construction, needs no data, and extends the existing principle
+  that the backend never derives calendar boundaries (calendar days were
+  already client-computed for item 25). Sessions are never clipped: a
+  session that starts inside the window keeps its full duration and is
+  attributed whole to its start hour/weekday.
+- **NULL `is_idle` rows stay excluded from trends** — the trends predicate
+  is the raw `(is_idle = 0 OR is_audio_playing = 1)` shared with
+  `get_grouped_entry` and the dashboard's top lists, under which a NULL
+  flag matches neither side. The timeline and the dashboard's
+  active/idle split deliberately `COALESCE(is_idle, FALSE)` (NULL counts
+  as active); trends keeps the raw sibling predicate instead, because the
+  app's write paths always set the flag and diverging from the two queries
+  trends was documented against would add a third convention for a row
+  shape that only hand-edited or corrupted databases produce. Pinned by
+  `trends_excludes_rows_with_a_null_is_idle_flag`.

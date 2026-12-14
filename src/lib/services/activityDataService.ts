@@ -457,3 +457,143 @@ export async function refreshCalendar(now: Date = new Date()): Promise<void> {
         if (requestId === calendarRequestId) calendarLoading.set(false);
     }
 }
+
+/**
+ * Mirrors the Rust `TrendSession` (camelCase over IPC): one tracked
+ * session that *starts* inside the queried window, whole and never
+ * clipped. The backend query is timezone-free; every bucketing below runs
+ * on this machine's clock (see DECISIONS.md for why).
+ */
+export type TrendSession = {
+    appName: string;
+    title: string;
+    startMs: number;
+    durationMs: number;
+};
+
+/**
+ * One aggregation cell: `index` is the hour (0–23) or the day of week
+ * (Monday 0 … Sunday 6, Monday first).
+ */
+export type TrendBucket = { index: number; totalMs: number };
+
+// Trends (roadmap item 27) is fixed to the trailing 30 calendar days and
+// keeps its own stores and failure mode, like the dashboard and calendar.
+export const trendsSessions = writable<TrendSession[]>([]);
+export const trendsLoading = writable(true);
+export const trendsError = writable("");
+
+/**
+ * The trends window: 30 calendar days ending today, half-open — local
+ * midnight 29 days ago up to tomorrow's midnight. Midnight-aligned so the
+ * window only changes when the day does (no flicker between refreshes),
+ * DST-correct via the Date constructor, and computed from `now` so tests
+ * can pin it.
+ */
+export function trendsWindowMs(now: Date): { startMs: number; endMs: number } {
+    const year = now.getFullYear();
+    const month = now.getMonth();
+    const day = now.getDate();
+
+    return {
+        startMs: new Date(year, month, day - 29).getTime(),
+        endMs: new Date(year, month, day + 1).getTime(),
+    };
+}
+
+/**
+ * Hours-of-day totals (roadmap item 27). Bucketed with `Date#getHours` on
+ * the machine's clock, so a DST day simply has a 23 h or 25 h distribution
+ * — no timezone table needed (see DECISIONS.md).
+ */
+export function bucketByHour(sessions: TrendSession[]): TrendBucket[] {
+    const buckets: TrendBucket[] = Array.from({ length: 24 }, (_, index) => ({
+        index,
+        totalMs: 0,
+    }));
+
+    for (const session of sessions) {
+        buckets[new Date(session.startMs).getHours()].totalMs += session.durationMs;
+    }
+
+    return buckets;
+}
+
+/**
+ * Days-of-week totals (roadmap item 27), indexed Monday 0 … Sunday 6 —
+ * Monday first, matching the labels the trends page draws. `getDay()`
+ * returns 0 for Sunday, which maps to index 6.
+ */
+export function bucketByDayOfWeek(sessions: TrendSession[]): TrendBucket[] {
+    const buckets: TrendBucket[] = Array.from({ length: 7 }, (_, index) => ({
+        index,
+        totalMs: 0,
+    }));
+
+    for (const session of sessions) {
+        const day = new Date(session.startMs).getDay();
+        buckets[(day === 0 ? 7 : day) - 1].totalMs += session.durationMs;
+    }
+
+    return buckets;
+}
+
+/**
+ * The `count` longest tracked sessions (roadmap item 27): sorted by
+ * duration descending, ties by earlier start. `Array.prototype.sort` is
+ * stable (ES2019), so sessions equal on both keys keep the input order —
+ * the backend returns them ordered by `(start_time, id)`, which makes the
+ * result deterministic.
+ */
+export function topFocusBlocks(sessions: TrendSession[], count = 5): TrendSession[] {
+    return [...sessions]
+        .sort((a, b) => b.durationMs - a.durationMs || a.startMs - b.startMs)
+        .slice(0, count);
+}
+
+/**
+ * App switches (roadmap item 27): adjacent pairs of tracked sessions whose
+ * app differs. The first session never counts — there is nothing before it
+ * to switch *from* — and sessions are the ones the backend returned,
+ * already filtered to tracked and ordered by start.
+ */
+export function countAppSwitches(sessions: TrendSession[]): number {
+    let switches = 0;
+    for (let i = 1; i < sessions.length; i++) {
+        if (sessions[i].appName !== sessions[i - 1].appName) switches++;
+    }
+    return switches;
+}
+
+// Same stale-response guard as the timeline and calendar: a late response
+// from an older request must not overwrite the newer one's sessions.
+let trendsRequestId = 0;
+
+/**
+ * Loads the tracked sessions behind the trends page (roadmap item 27) for
+ * the trailing 30 calendar days. The page calls this on mount only — the
+ * window is day-aligned, so there is nothing to auto-refresh on a timer.
+ */
+export async function refreshTrends(now: Date = new Date()): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const { startMs, endMs } = trendsWindowMs(now);
+
+    const requestId = ++trendsRequestId;
+    trendsLoading.set(true);
+    trendsError.set("");
+
+    try {
+        const sessions = await invoke<TrendSession[]>("get_trends_sessions", {
+            startTime: startMs,
+            endTime: endMs,
+        });
+        if (requestId !== trendsRequestId) return;
+        trendsSessions.set(sessions);
+    } catch (err) {
+        if (requestId !== trendsRequestId) return;
+        trendsError.set(String(err));
+    } finally {
+        if (requestId === trendsRequestId) trendsLoading.set(false);
+    }
+}
