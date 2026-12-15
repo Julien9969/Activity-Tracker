@@ -87,7 +87,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: progress computation and streak counting are unit-tested against synthetic data, including edge cases (missed days, resets).
 - [x] 34. Native notifications when a goal is reached or a limit is exceeded
   - Accept: trigger logic is unit-tested; notification delivery is in `MANUAL_CHECKS.md`.
-- [ ] 35. Break reminders after continuous activity
+- [x] 35. Break reminders after continuous activity
   - Accept: continuous-activity/break scheduling logic is unit-tested; reminder delivery is in `MANUAL_CHECKS.md`.
 - [ ] 36. Focus sessions and Pomodoro timer, with a warning when a distracting app is opened
   - Accept: session/timer state machine is unit-tested; the distracting-app warning fires per category productivity level (test); UI is E2E-tested with mocked IPC.

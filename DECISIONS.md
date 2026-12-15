@@ -1762,3 +1762,58 @@ without asking, with the reason.
   the guard drops, and the collector is the only claim writer) and the
   workload is small for a single-user desktop app — but a heavy goal set
   would delay other DB users; revisit only if real data shows it.
+
+## Item 35: break reminders after continuous activity (M5)
+
+- **"Continuous activity" reuses the house session definition**: one
+  session row — same app, same idle/audio state, gaps within
+  `SESSION_GAP_TOLERANCE` (15 s). App switch, idle flip, sleep/lock, or a
+  pause longer than the tolerance starts a new row and resets the run.
+  The reminder hangs off the entry `collect_tick` already persists, so
+  there is no second activity source and no new DB read.
+- **Threshold is a hardcoded constant** (`BREAK_REMINDER_AFTER = 60 min`
+  in `collector.rs`). The acceptance criterion asks for tested
+  scheduling logic, not configurability, and `Settings` has no
+  break-related field — adding one would drag the settings UI and
+  validation along for no criterion. Precedent: `SESSION_GAP_TOLERANCE`
+  is a constant too. A manual check can temporarily lower it in a dev
+  build (MANUAL_CHECKS.md says so explicitly, because the clock-forward
+  trick does *not* work: a forward step > tolerance starts a new
+  session, a backwards step gives negative elapsed — both quiet by
+  design).
+- **Run key is `ActivityEntry.start_time`**: rows never tie on it (the
+  `next_session_start` guarantee), so it uniquely identifies a run. The
+  extend path preserves `start_time` (elapsed measures the whole run);
+  the new-session path starts at `now` (elapsed ~0, never fires).
+- **Dedup is an in-memory key in `run_collector`**
+  (`break_reminded_for`), not a table: at most one toast per run per app
+  lifetime, and no explicit reset — a new session simply presents a
+  different key. Deliberately not persisted: an app restart mid-run may
+  remind once more, which is the acceptable outcome for a health nudge;
+  persisting it would mean a schema change and retention rules for a
+  cosmetic edge case. (Item 34 needed a table because its dedup key
+  spans calendar periods and must survive restarts; this one doesn't.)
+- **Idle rows never fire** (`break_reminder_due` gate): idle time *is* the break,
+  and idle samples split sessions anyway. Audio/fullscreen rescue keeps
+  a run "active" per item 8 — the reminder follows the same activity
+  definition the dashboard uses.
+- **Backwards clock steps stay quiet**: negative elapsed is below any
+  positive threshold; a future-start fixture pins this in the tests.
+- **Tracking off means no reminders**: `collect_tick` returns `None`
+  when tracking is disabled, so the check never sees an entry —
+  inherent, since "continuous activity" is unknown without tracking.
+  (Goal notifications keep working with tracking off; break reminders
+  cannot.)
+- **Pause = break**: ticks are skipped while paused; a pause longer than
+  the gap tolerance starts a new session on resume, resetting the run.
+  A pause shorter than the tolerance continues the run and the pending
+  reminder state rides along.
+- **Quiet hours deferred to item 37**, consistent with the item-34
+  record: item 37 adds the suppression window and will apply it to the
+  break reminder and the daily summary. MANUAL_CHECKS.md flags a
+  time-of-day-suppressed toast at this stage as a bug.
+- **Delivery mirrors item 34**: native channel via the registered
+  plugin, Rust-side `show()` (no capability entry needed), failures
+  logged and never retried, and the show call runs outside the DB lock
+  (the entry is owned before the send). Success log line:
+  `Sent break notification for the run starting <ts>: <title> — <body>`.

@@ -217,10 +217,56 @@ minimum goal after an hour of tracked usage).
    Quiet hours do **not** exist in item 34 (item 37 owns them) — a toast
    suppressed by time-of-day at this stage is a bug.
 
-### Break reminder and daily summary notifications (items 35, 37)
-1. Trigger the respective condition (break due, daily summary).
-→ Expected: a native Windows notification appears; quiet hours (item 37)
-suppress it.
+### Break reminder (item 35)
+The reminder fires when one tracked session (same app, same active/idle
+state, gaps ≤ 15 s) reaches **60 minutes** of continuous activity — the
+threshold is the constant `BREAK_REMINDER_AFTER` in
+`src-tauri/src/core/collector.rs`. Tracking off means no reminder (the
+collector writes nothing to measure); a pause longer than 15 s counts as
+the break. The trigger logic is unit-tested (five tests in
+`core/collector.rs`: threshold edges, idle/clock gates, the at-most-once
+key, wording, and the `collect_tick` wiring); the native toast
+itself is not, so verify it here.
+
+1. Run `npm run tauri dev`, leave tracking unpaused, and stay active in
+   one app.
+   - Fast path: temporarily lower `BREAK_REMINDER_AFTER` to e.g.
+     `TimeDelta::minutes(2)`, rebuild, and restore it afterwards. Do
+     **not** try the clock-forward trick: a forward step larger than the
+     gap tolerance starts a new session, and a step backwards gives
+     negative elapsed — both keep the reminder quiet by design.
+   - Honest path: stay active for one hour.
+→ Expected: within one 5 s tick of crossing the threshold, a native
+Windows toast appears — title "Time for a break", body like `You've been
+active for 1 h without a break — step away for a few minutes.` with the
+real run duration.
+2. Keep working in the same app for many ticks.
+→ Expected: exactly one toast per run — it must not re-fire every tick.
+The at-most-once key (the session's start time) lives in memory.
+3. Break the run: switch to another app, idle past the idle threshold
+   (default 5 min), sleep/lock (gap > 15 s), or pause recording.
+→ Expected: the run resets; after the next 60 continuous minutes a new
+toast may fire.
+4. Restart the app while a run is already past the threshold.
+→ Expected: the toast may fire once more after the restart — the
+in-memory key does not survive restarts (documented approximation,
+DECISIONS.md).
+5. If no toast appears, read the log at `<exe dir>/logs/activity-watch.log.<date>`
+   (dev builds: `src-tauri/target/debug/logs/`):
+   - `Sent break notification for the run starting <ts>: <title> — <body>`
+     → the send path ran; if Windows still showed nothing, check Focus
+     assist / notification settings for the app (dev-build AUMID quirks
+     can swallow toasts that a packaged build would show).
+   - `Error showing break notification: <e>` → the native call failed;
+     record the error text here.
+   Quiet hours do **not** exist in item 35 (item 37 owns them) — a toast
+   suppressed by time-of-day at this stage is a bug.
+
+### Daily summary notification and quiet hours (item 37)
+1. Trigger the daily-summary condition, then cover its time with a quiet
+   window.
+→ Expected: the summary toast appears outside quiet hours and is
+suppressed inside them.
 
 ### Global shortcut (item 41)
 1. Press the configured pause/resume hotkey while the app is in the background.
