@@ -1515,3 +1515,28 @@ without asking, with the reason.
   dashboard applies on the weekly page.
 - **No new dependencies** — the page reuses the Card/Button components,
   the trends bar pattern and the settings export flow verbatim.
+
+## Donut center label and stable colors (roadmap item 31)
+
+- **The center label is "tracked"** — the donut's data comes from
+  `get_grouped_data`, which excludes idle-without-audio rows, so the center
+  number is tracked time, not the all-recorded total the dashboard tile
+  shows. The label says what the number counts instead of the old
+  "TODO ?" placeholder; the big number above it stays the range total.
+- **Colors hash per app name (FNV-1a, 32-bit) onto the five chart tokens**
+  (`appColor` in activityDataService). The previous index-based assignment
+  repainted every app whenever ranks shifted between refreshes or ranges —
+  color followed the slot, not the entity. Hashing makes the color a pure
+  function of the app name: stable across refreshes, range changes and rank
+  shifts, and deterministic across machines (integer arithmetic only, no
+  locale involvement).
+- **Collisions are accepted** — five palette slots cannot guarantee unique
+  colors for arbitrary app names; the tooltip and legend name every slice,
+  so identity never rests on color alone. "Other" hashes as a name like any
+  other and therefore also keeps a fixed color.
+- **The tests pin the algorithm, not just its outputs** — a reference FNV-1a
+  implementation inside the test file recomputes the expected palette slot,
+  so both the assignment function and the `refreshData` mapping are checked
+  against an independent copy of the rule (determinism, palette membership,
+  rank-order independence, non-constant spread).
+- **No new dependencies** — the hash is ~6 lines of `Math.imul`.

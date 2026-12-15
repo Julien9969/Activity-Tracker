@@ -16,6 +16,11 @@ test("dashboard renders aggregated chart data from the backend", async ({ page }
   await expect(page.getByText("App Usage")).toBeVisible();
   // 10 min + 3 min = 13 min total, rendered in the donut center.
   await expect(page.getByText("13m")).toBeVisible();
+  // Roadmap item 31: the center label names what the number counts — the
+  // donut excludes idle-without-audio rows, so it is "tracked" time — and
+  // the old "TODO ?" placeholder is gone.
+  await expect(page.getByText("tracked", { exact: true })).toBeVisible();
+  await expect(page.getByText("TODO ?")).toHaveCount(0);
   // The loading state must be gone once data arrives.
   await expect(page.getByText("Loading…")).toHaveCount(0);
 });
