@@ -555,3 +555,15 @@ missing icons fall back gracefully (no crash, no blank broken image loops).
 ### Non-Windows extraction (item 45)
 1. On Linux/macOS builds, verify icons are stored/copied by the fallback path.
 → Expected: no crashes; icons appear where the platform supports it.
+### Theme toggle (item 39)
+The toggle button and its persistence are E2E-tested; the visual appearance
+of every page in each theme is not.
+1. Click the sun/moon icon in the title bar to toggle between light and dark.
+→ Expected: the entire app switches theme immediately; the icon changes
+between sun (light) and moon (dark); the choice persists across restarts.
+2. Set the OS theme to "system" (if supported) and toggle the app.
+→ Expected: the app follows the OS preference when in system mode.
+3. Visit every page (dashboard, timeline, trends, weekly, categories, focus,
+   search, settings) in both light and dark themes.
+→ Expected: all text, icons, charts, and UI elements remain readable with
+sufficient contrast; no broken colors or invisible text.
