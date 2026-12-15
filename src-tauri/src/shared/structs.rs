@@ -180,6 +180,38 @@ pub struct CategorizationRule {
     pub category_id: i64,
 }
 
+/// A daily or weekly time goal (roadmap item 32). `kind` is one of
+/// [`GOAL_KINDS`] — `"min"` (spend at least this much) or `"max"` (spend
+/// at most this much) — `period` is one of [`GOAL_PERIODS`], and the scope
+/// selects what the goal counts time for: `scope_type` is one of
+/// [`GOAL_SCOPE_TYPES`]. With `"app"`, `scope_value` is the exact app name
+/// (trimmed); with `"category"`, it is the category id in decimal text —
+/// ids survive renames, names do not. `target_minutes` is the goal size in
+/// minutes and is always positive. One goal per `(kind, scope_type,
+/// scope_value, period)` tuple.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Goal {
+    pub id: i64,
+    pub kind: String,
+    pub scope_type: String,
+    pub scope_value: String,
+    pub period: String,
+    pub target_minutes: i64,
+}
+
+/// The only allowed `Goal::kind` values (roadmap item 32): a floor to
+/// reach or a ceiling not to exceed.
+pub const GOAL_KINDS: [&str; 2] = ["min", "max"];
+
+/// The only allowed `Goal::period` values (roadmap item 32): counted per
+/// calendar day or per week.
+pub const GOAL_PERIODS: [&str; 2] = ["day", "week"];
+
+/// The only allowed `Goal::scope_type` values (roadmap item 32): the goal
+/// counts time for one app (by name) or one category (by id).
+pub const GOAL_SCOPE_TYPES: [&str; 2] = ["app", "category"];
+
 /// A project entries and categories can be grouped under (roadmap item 19).
 /// Projects are plain user-created containers: no colour, no defaults —
 /// the user decides what a project means. Linking is many-to-many through
