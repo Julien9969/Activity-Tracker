@@ -102,7 +102,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: theme toggle persists and applies (E2E); visual appearance in all themes is in `MANUAL_CHECKS.md`.
 - [x] 40. Tray shows today's total and tracking state
   - Accept: tray tooltip/menu text is generated from a tested function; actual tray rendering is in `MANUAL_CHECKS.md`.
-- [ ] 41. Remove duplicated calendar from main page keeping the one from side bar
+- [x] 41. Remove duplicated calendar from main page keeping the one from side bar
 
 - [ ] 42. Accessibility: keyboard navigation, labels, contrast
   - Accept: interactive elements are reachable and labelled (E2E keyboard-navigation checks); contrast/visual audit is in `MANUAL_CHECKS.md`.

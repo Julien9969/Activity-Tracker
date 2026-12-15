@@ -387,10 +387,6 @@ reappears in `daily_summaries`.
    - `Daily summary for day start <ms> already claimed` (debug level) → the
      claim worked and the absence of a toast is correct.
 
-### Global shortcut (item 41)
-1. Press the configured pause/resume hotkey while the app is in the background.
-→ Expected: tracking pauses/resumes and the tray state updates.
-
 ### Installer (item 46)
 1. Build the installer (`npm run tauri build`), run it on a clean machine/VM.
 → Expected: install, first run, autostart registration and uninstall all behave.
@@ -412,6 +408,14 @@ both fitting inside the donut hole without clipping or colliding in both
 themes; an app keeps the same slice color when ranks shift between refreshes
 or when the range changes; the tooltip names every slice, so shared colors
 (a five-slot palette can collide) never leave identity ambiguous.
+2. Item 41 removed the month calendar that used to sit beside the donut, so
+   the card now carries its own height (fixed ≈320 px) instead of being
+   stretched by the layout row.
+→ Expected: the chart fits inside the card without clipping and without
+   overlapping the status card or greeting card below it; the card keeps
+   the same height in the loading, empty and error states (no layout jump
+   when data arrives). E2E pins that the chart container has non-zero
+   height; the actual look is not machine-checkable.
 
 ### Trends charts (item 27)
 The trends data path is fully tested (Rust aggregation over synthetic data,
