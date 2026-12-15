@@ -7,8 +7,8 @@ pub mod trends;
 
 use crate::core::categorize;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DashboardSummary, GroupedEntry, Project, Settings,
-    Tag, PRODUCTIVITY_LEVELS,
+    ActivityEntry, CategorizationRule, Category, DashboardSummary, Goal, GroupedEntry, Project,
+    Settings, Tag, GOAL_KINDS, GOAL_PERIODS, GOAL_SCOPE_TYPES, PRODUCTIVITY_LEVELS,
 };
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
@@ -72,6 +72,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 7,
         apply: migrate_v7,
+    },
+    Migration {
+        version: 8,
+        apply: migrate_v8,
     },
 ];
 
@@ -342,6 +346,39 @@ fn migrate_v7(conn: &Connection) -> Result<()> {
         params![],
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (7)", params![])?;
+    Ok(())
+}
+
+/// v8 adds the `goals` table (roadmap item 32): daily or weekly minimum/
+/// maximum time targets scoped to one app or one category. Like every table
+/// here it has **no foreign keys and no CHECK constraints** — a
+/// constraint-violating statement poisons a DuckDB connection (item 16's
+/// lesson, documented on [`migrate_v4`]) — so `kind`/`period`/`scope_type`
+/// are validated against the [`GOAL_KINDS`]/[`GOAL_PERIODS`]/
+/// [`GOAL_SCOPE_TYPES`] constants and the scoped category's existence is
+/// COUNT-pre-checked in code ([`Database::validate_goal`]).
+///
+/// `scope_value` is TEXT for both scope kinds: an app goal stores the app
+/// name, a category goal the category id in decimal text — ids survive
+/// renames, and one column keeps the duplicate pre-check a simple equality
+/// test. The composite UNIQUE is the safety net the API cannot reach (the
+/// pre-check runs first), exactly like `categories.name`. Idempotent and
+/// crash-retry safe: the table creation is `IF NOT EXISTS` and the
+/// bookkeeping row lands last.
+fn migrate_v8(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS goals (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            scope_type TEXT NOT NULL,
+            scope_value TEXT NOT NULL,
+            period TEXT NOT NULL,
+            target_minutes INTEGER NOT NULL,
+            UNIQUE (kind, scope_type, scope_value, period)
+        )",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (8)", params![])?;
     Ok(())
 }
 
@@ -793,7 +830,9 @@ impl Database {
     /// would let the next backfill or insert silently re-assign the
     /// dangling id (which a later `MAX(id)+1` create could even reuse for a
     /// different category). The project and tag links (roadmap item 19)
-    /// die with it for the same reason. Fails with
+    /// die with it for the same reason, as do the goals scoped to it
+    /// (roadmap item 32): a dangling goal would silently start counting
+    /// time for whichever category later reuses the id. Fails with
     /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist.
     pub fn delete_category(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.require_category(id)?;
@@ -808,6 +847,10 @@ impl Database {
         self.conn.execute(
             "DELETE FROM category_tags WHERE category_id = ?1",
             params![id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM goals WHERE scope_type = 'category' AND scope_value = ?1",
+            params![id.to_string()],
         )?;
         self.conn
             .execute("DELETE FROM categories WHERE id = ?1", params![id])?;
@@ -988,6 +1031,254 @@ impl Database {
             params![id],
             |_| Ok(()),
         )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Goals (roadmap item 32)
+    // -----------------------------------------------------------------
+
+    /// All goals in id order.
+    pub fn list_goals(&self) -> Result<Vec<Goal>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, scope_type, scope_value, period, target_minutes
+             FROM goals ORDER BY id",
+        )?;
+        let mut goals = Vec::new();
+        for row in stmt.query_map([], |row| {
+            Ok(Goal {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                scope_type: row.get(2)?,
+                scope_value: row.get(3)?,
+                period: row.get(4)?,
+                target_minutes: row.get(5)?,
+            })
+        })? {
+            goals.push(row?);
+        }
+        Ok(goals)
+    }
+
+    /// The human-readable scope of a goal, for duplicate errors:
+    /// `app "Firefox"` or `category 4`.
+    fn goal_scope_label(scope_type: &str, scope_value: &str) -> String {
+        if scope_type == "app" {
+            format!("app \"{scope_value}\"")
+        } else {
+            format!("category {scope_value}")
+        }
+    }
+
+    /// Canonicalizes a goal's scope value on the way in: trims surrounding
+    /// whitespace and, for category scope, re-renders the id in canonical
+    /// decimal form. Without the re-render, `" +2 "` or `"002"` would pass
+    /// the COUNT pre-check (Rust's parser accepts both) but be stored
+    /// verbatim — escaping the string-equality duplicate pre-check (they
+    /// would not equal `"2"`) and left dangling forever after
+    /// [`Self::delete_category`], which deletes with the canonical
+    /// `id.to_string()`. An unknown scope type falls through to trimming
+    /// only; [`Self::validate_goal`] then rejects it.
+    fn normalize_scope_value(
+        scope_type: &str,
+        scope_value: &str,
+    ) -> std::result::Result<String, Box<dyn std::error::Error>> {
+        let trimmed = scope_value.trim();
+        if scope_type == "category" {
+            let id: i64 = trimmed.parse().map_err(|_| {
+                format!("Invalid category goal scope \"{trimmed}\": expected a category id")
+            })?;
+            return Ok(id.to_string());
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Validates a goal's shape — the enums against the shared constants,
+    /// the target positive, and the scope's referent — returning a friendly
+    /// boxed error when any of it is wrong. Every check is a pre-check,
+    /// never a DB-level failure: see [`migrate_v4`] for why a
+    /// constraint-violating statement would poison the connection.
+    ///
+    /// `scope_value` is expected canonical (create/update run
+    /// [`Self::normalize_scope_value`] first): an app goal's value is the
+    /// app name and must be non-empty; a category goal's value is the
+    /// category id in canonical decimal text, which must parse (a
+    /// defensive re-check after normalization) **and** name an existing
+    /// category — the same COUNT pre-check [`Self::validate_rule`] uses.
+    fn validate_goal(
+        &self,
+        kind: &str,
+        scope_type: &str,
+        scope_value: &str,
+        period: &str,
+        target_minutes: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if !GOAL_KINDS.contains(&kind) {
+            return Err(format!("Invalid goal kind \"{kind}\": expected min or max").into());
+        }
+        if !GOAL_PERIODS.contains(&period) {
+            return Err(format!("Invalid goal period \"{period}\": expected day or week").into());
+        }
+        if !GOAL_SCOPE_TYPES.contains(&scope_type) {
+            return Err(
+                format!("Invalid goal scope \"{scope_type}\": expected app or category").into(),
+            );
+        }
+        if target_minutes <= 0 {
+            return Err("Goal target must be a positive number of minutes".into());
+        }
+        if scope_type == "app" {
+            if scope_value.is_empty() {
+                return Err("An app goal needs a non-empty app name".into());
+            }
+        } else {
+            // scope_type == "category"
+            let id: i64 = scope_value.parse().map_err(|_| {
+                format!("Invalid category goal scope \"{scope_value}\": expected a category id")
+            })?;
+            let exists: bool = self.conn.query_row(
+                "SELECT COUNT(*) > 0 FROM categories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(format!("Category {id} does not exist").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a goal with the same `(kind, scope_type, scope_value,
+    /// period)` tuple already exists. `exclude_id` lets an update compare
+    /// against every goal **except** itself; 0 excludes nothing because ids
+    /// start at 1. The composite UNIQUE in the schema is the safety net
+    /// this pre-check makes unreachable — and a DB-level violation there
+    /// would poison the connection, so the pre-check is the gate.
+    fn goal_exists(
+        &self,
+        kind: &str,
+        scope_type: &str,
+        scope_value: &str,
+        period: &str,
+        exclude_id: i64,
+    ) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM goals
+             WHERE kind = ?1 AND scope_type = ?2 AND scope_value = ?3
+               AND period = ?4 AND (?5 = 0 OR id != ?5)",
+            params![kind, scope_type, scope_value, period, exclude_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// Creates a goal and returns it. Same id strategy as
+    /// [`Self::create_category`]: `MAX(id) + 1` under the single database
+    /// mutex. Validation runs first, then the duplicate pre-check, so no
+    /// invalid or duplicate goal is ever stored.
+    pub fn create_goal(
+        &self,
+        kind: &str,
+        scope_type: &str,
+        scope_value: &str,
+        period: &str,
+        target_minutes: i64,
+    ) -> std::result::Result<Goal, Box<dyn std::error::Error>> {
+        // Canonicalize before validating so a padded or zero-padded category
+        // id ("  +2 ") is stored as "2" and cannot escape the duplicate
+        // pre-check or the delete_category cleanup.
+        let scope_value = Self::normalize_scope_value(scope_type, scope_value)?;
+        self.validate_goal(kind, scope_type, &scope_value, period, target_minutes)?;
+        if self.goal_exists(kind, scope_type, &scope_value, period, 0)? {
+            return Err(format!(
+                "A {kind} {period} goal for {} already exists",
+                Self::goal_scope_label(scope_type, &scope_value)
+            )
+            .into());
+        }
+        let next_id: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM goals", [], |row| {
+                    row.get(0)
+                })?;
+        self.conn.execute(
+            "INSERT INTO goals (id, kind, scope_type, scope_value, period, target_minutes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                next_id,
+                kind,
+                scope_type,
+                scope_value,
+                period,
+                target_minutes
+            ],
+        )?;
+        info!(
+            "Created goal {next_id} ({kind} {period} for {}, {target_minutes} min)",
+            Self::goal_scope_label(scope_type, &scope_value)
+        );
+        Ok(Goal {
+            id: next_id,
+            kind: kind.to_string(),
+            scope_type: scope_type.to_string(),
+            scope_value,
+            period: period.to_string(),
+            target_minutes,
+        })
+    }
+
+    /// Updates a goal in place. Fails with
+    /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist
+    /// (which the commands map to "Goal {id} does not exist"), when
+    /// validation fails, or when the new shape would duplicate another
+    /// goal.
+    pub fn update_goal(
+        &self,
+        id: i64,
+        kind: &str,
+        scope_type: &str,
+        scope_value: &str,
+        period: &str,
+        target_minutes: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_goal(id)?;
+        // Same canonicalization as create_goal, so an update cannot turn a
+        // stored scope into a padded or zero-padded spelling.
+        let scope_value = Self::normalize_scope_value(scope_type, scope_value)?;
+        self.validate_goal(kind, scope_type, &scope_value, period, target_minutes)?;
+        if self.goal_exists(kind, scope_type, &scope_value, period, id)? {
+            return Err(format!(
+                "A {kind} {period} goal for {} already exists",
+                Self::goal_scope_label(scope_type, &scope_value)
+            )
+            .into());
+        }
+        self.conn.execute(
+            "UPDATE goals
+             SET kind = ?2, scope_type = ?3, scope_value = ?4,
+                 period = ?5, target_minutes = ?6
+             WHERE id = ?1",
+            params![id, kind, scope_type, scope_value, period, target_minutes],
+        )?;
+        info!("Updated goal {id}");
+        Ok(())
+    }
+
+    /// Deletes a goal. Fails with [`duckdb::Error::QueryReturnedNoRows`]
+    /// when `id` does not exist. Recorded time is never touched — a goal
+    /// is a target, not a link.
+    pub fn delete_goal(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.require_goal(id)?;
+        self.conn
+            .execute("DELETE FROM goals WHERE id = ?1", params![id])?;
+        info!("Deleted goal {id}");
+        Ok(())
+    }
+
+    /// Fails unless a goal with `id` exists — same pattern as
+    /// [`Self::require_category`].
+    fn require_goal(&self, id: i64) -> Result<()> {
+        self.conn
+            .query_row("SELECT 1 FROM goals WHERE id = ?1", params![id], |_| Ok(()))?;
         Ok(())
     }
 
@@ -4802,7 +5093,7 @@ mod tests {
         let sessions = db.search_activity("cod", 50).unwrap();
         let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
         assert_eq!(apps, vec!["Code"]);
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
     }
 
     #[test]
@@ -4907,7 +5198,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
     }
 
     #[test]
@@ -4952,10 +5243,10 @@ mod tests {
         // table (with the default categories seeded), v4 adds the
         // categorization rules and the `category_id` link column, v5 adds
         // the categories' productivity level, v6 adds the entry ids,
-        // projects, tags and their link tables, and v7 adds the `manual`
-        // flag for hand-made entries.
+        // projects, tags and their link tables, v7 adds the `manual`
+        // flag for hand-made entries, and v8 adds the goals table.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -4998,10 +5289,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 7, nothing is duplicated.
+        // Re-opening is stable: version stays 8, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -5025,14 +5316,14 @@ mod tests {
 
         // The version guard must also not re-run the migrations: exactly one
         // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6
-        // + v7).
+        // + v7 + v8).
         // (MAX() would hide duplicates, so count explicitly; the PRIMARY KEY
         // on schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 7, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 8, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -5053,10 +5344,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
 
-        // The retried migration created everything that was missing, and v2,
-        // v3, v4, v5, v6 and v7 then applied on top of it.
+        // The retried migration created everything that was missing, and v2
+        // through v8 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -5073,19 +5364,19 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 7);
+        assert_eq!(meta_rows, 8);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2–v7 schemas exist, but schema_meta still says
+        // the full v2–v8 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
         // the v4–v7 column checks skip the existing columns, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 7 and nothing would retry, so every
+        // MAX(version) would still be 8 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -5114,7 +5405,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -5137,7 +5428,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 7);
+        assert_eq!(meta_rows, 8);
     }
 
     #[test]
@@ -5268,8 +5559,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            7,
-            "v2 through v7 must apply on top of v1"
+            8,
+            "v2 through v8 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -5277,13 +5568,13 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly seven bookkeeping rows (v1
-        // through v7), no duplicates.
+        // v1 did not re-run: exactly eight bookkeeping rows (v1
+        // through v8), no duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 7);
+        assert_eq!(meta_rows, 8);
 
         // The v3 defaults were seeded by the upgrade, and the v5 level
         // column reads back as the neutral default on every one of them.
@@ -5714,7 +6005,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
 
         // The pre-existing data survived, and the backfill levelled the
         // column: 'neutral' is stored in the row, not just assumed on read.
@@ -5765,9 +6056,9 @@ mod tests {
     }
 
     /// Roadmap item 17, migration acceptance: a v3-era database (activity
-    /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5, v6
-    /// and v7 without any data loss, and the new features are usable right
-    /// away.
+    /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5, v6,
+    /// v7 and v8 without any data loss, and the new features are usable
+    /// right away.
     #[test]
     fn v3_database_is_upgraded_with_rules_and_link_column() {
         let dir = TempDir::new().unwrap();
@@ -5830,7 +6121,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -5865,7 +6156,7 @@ mod tests {
 
     /// Roadmap item 19, migration acceptance: a v5-era database (entries
     /// with category_id, categorised categories, bookkeeping 1–5) is
-    /// upgraded to v7 without data loss, every legacy entry gets a unique
+    /// upgraded to v8 without data loss, every legacy entry gets a unique
     /// id, and projects and tags are usable right away.
     #[test]
     fn v5_database_is_upgraded_with_projects_and_tags() {
@@ -5940,7 +6231,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
 
         // Both legacy rows survived with their data, and every one of them
         // got a unique id — no NULLs left behind.
@@ -5990,8 +6281,8 @@ mod tests {
     /// `manual` flag is added and defaults every pre-existing row to
     /// FALSE, and the new features (manual rows, edits, links) work on
     /// the upgraded database without a reopen. The fixture hand-builds
-    /// the complete v6-era schema: only v7 runs on a version-6 database,
-    /// so every table the later code touches must already exist.
+    /// the complete v6-era schema: only v7 and v8 run on a version-6
+    /// database, so every table the later code touches must already exist.
     #[test]
     fn v6_database_is_upgraded_with_the_manual_flag() {
         let dir = TempDir::new().unwrap();
@@ -6104,7 +6395,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
 
         // Both legacy rows survived untouched, and none of them is
         // flagged manual — they were all recorded by the collector.
@@ -6974,6 +7265,451 @@ mod tests {
         let listed = db.list_categorization_rules().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, 1);
+    }
+
+    // ---- Goals (roadmap item 32) ----
+
+    /// Goal CRUD, ordering, validation and duplicates: sequential ids,
+    /// id-ordered list, the scope value trimmed and canonicalized on the
+    /// way in, friendly errors for bad enums, non-positive targets,
+    /// malformed app and category scopes, a rejected duplicate create
+    /// **and** an update colliding with another goal, QueryReturnedNoRows
+    /// for missing ids — and a connection that stays usable after every
+    /// rejected write.
+    #[test]
+    fn goal_crud_validation_and_errors() {
+        let (_dir, db) = test_db();
+
+        // Create: sequential ids, fields round-trip, the scope value is
+        // trimmed.
+        let first = db.create_goal("min", "app", "Firefox", "day", 120).unwrap();
+        assert_eq!(first.id, 1);
+        assert_eq!(first.kind, "min");
+        assert_eq!(first.scope_type, "app");
+        assert_eq!(first.scope_value, "Firefox");
+        assert_eq!(first.period, "day");
+        assert_eq!(first.target_minutes, 120);
+        let second = db.create_goal("max", "category", "2", "week", 600).unwrap();
+        assert_eq!(second.id, 2);
+        let third = db.create_goal("min", "app", " Code ", "week", 300).unwrap();
+        assert_eq!(third.scope_value, "Code", "the scope value is trimmed");
+        let listed = db.list_goals().unwrap();
+        assert_eq!(
+            listed.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Update: the changes are visible to readers, and updating in
+        // place (keeping one's own shape) is not a duplicate of oneself.
+        db.update_goal(1, "max", "app", "Firefox", "day", 90)
+            .unwrap();
+        let updated = db
+            .list_goals()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == 1)
+            .unwrap();
+        assert_eq!(updated.kind, "max");
+        assert_eq!(updated.target_minutes, 90);
+        db.update_goal(2, "max", "category", "2", "week", 600)
+            .unwrap();
+
+        // Validation: every enum is checked against its constant list, the
+        // target must be positive, app scopes need a name and category
+        // scopes need an existing category.
+        let bad_kind = db
+            .create_goal("around", "app", "Firefox", "day", 60)
+            .unwrap_err();
+        assert!(
+            bad_kind.to_string().contains("expected min or max"),
+            "unexpected error: {bad_kind}"
+        );
+        let bad_period = db
+            .create_goal("min", "app", "Firefox", "month", 60)
+            .unwrap_err();
+        assert!(
+            bad_period.to_string().contains("expected day or week"),
+            "unexpected error: {bad_period}"
+        );
+        let bad_scope = db
+            .create_goal("min", "user", "Firefox", "day", 60)
+            .unwrap_err();
+        assert!(
+            bad_scope.to_string().contains("expected app or category"),
+            "unexpected error: {bad_scope}"
+        );
+        let zero_target = db
+            .create_goal("min", "app", "Firefox", "day", 0)
+            .unwrap_err();
+        assert!(
+            zero_target
+                .to_string()
+                .contains("positive number of minutes"),
+            "unexpected error: {zero_target}"
+        );
+        let negative_target = db
+            .create_goal("min", "app", "Firefox", "day", -30)
+            .unwrap_err();
+        assert!(
+            negative_target
+                .to_string()
+                .contains("positive number of minutes"),
+            "unexpected error: {negative_target}"
+        );
+        let blank_app = db.create_goal("min", "app", "   ", "day", 60).unwrap_err();
+        assert!(
+            blank_app.to_string().contains("non-empty app name"),
+            "unexpected error: {blank_app}"
+        );
+        let non_numeric = db
+            .create_goal("min", "category", "Work", "day", 60)
+            .unwrap_err();
+        assert!(
+            non_numeric.to_string().contains("expected a category id"),
+            "unexpected error: {non_numeric}"
+        );
+        let missing_category = db
+            .create_goal("min", "category", "999", "day", 60)
+            .unwrap_err();
+        assert!(
+            missing_category
+                .to_string()
+                .contains("Category 999 does not exist"),
+            "unexpected error: {missing_category}"
+        );
+        // The same validation runs on update:
+        let bad_update = db.update_goal(1, "min", "app", "", "day", 60).unwrap_err();
+        assert!(
+            bad_update.to_string().contains("non-empty app name"),
+            "unexpected error: {bad_update}"
+        );
+
+        // Duplicates: the same (kind, scope_type, scope_value, period) is
+        // rejected with a friendly error naming the scope — after trimming,
+        // so surrounding whitespace cannot sneak a second goal past the
+        // check. A different period, kind or scope is a different goal.
+        let dup = db
+            .create_goal("max", "app", "  Firefox  ", "day", 45)
+            .unwrap_err();
+        assert!(
+            dup.to_string()
+                .contains("max day goal for app \"Firefox\" already exists"),
+            "unexpected error: {dup}"
+        );
+        let dup_category = db
+            .create_goal("max", "category", "2", "week", 1)
+            .unwrap_err();
+        assert!(
+            dup_category
+                .to_string()
+                .contains("max week goal for category 2 already exists"),
+            "unexpected error: {dup_category}"
+        );
+        // A different period is allowed…
+        let week_goal = db.create_goal("max", "app", "Firefox", "week", 45).unwrap();
+        assert_eq!(week_goal.id, 4);
+        // …but an update colliding with another goal is rejected:
+        let collide = db
+            .update_goal(3, "max", "app", "Firefox", "week", 60)
+            .unwrap_err();
+        assert!(
+            collide
+                .to_string()
+                .contains("max week goal for app \"Firefox\" already exists"),
+            "unexpected error: {collide}"
+        );
+        // The rejected writes changed nothing…
+        assert_eq!(db.list_goals().unwrap().len(), 4);
+
+        // Category scope is canonicalized before it is stored: " +2 " trims
+        // *and* re-renders to "2" (Rust's parser accepts both spellings),
+        // so padded ids cannot sneak past the duplicate pre-check — which
+        // compares strings — or survive the delete_category cleanup, which
+        // deletes by the canonical id.
+        let padded = db
+            .create_goal("min", "category", " +2 ", "day", 60)
+            .unwrap();
+        assert_eq!(padded.id, 5);
+        assert_eq!(padded.scope_value, "2");
+        let dup_padded = db
+            .create_goal("min", "category", "002", "day", 75)
+            .unwrap_err();
+        assert!(
+            dup_padded
+                .to_string()
+                .contains("min day goal for category 2 already exists"),
+            "unexpected error: {dup_padded}"
+        );
+        db.delete_goal(padded.id).unwrap();
+        assert_eq!(db.list_goals().unwrap().len(), 4);
+
+        // Missing id: update and delete fail with QueryReturnedNoRows —
+        // which the command layer maps to "Goal {id} does not exist".
+        let is_no_rows = |e: Box<dyn std::error::Error>| {
+            e.downcast_ref::<duckdb::Error>()
+                .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
+        };
+        assert!(is_no_rows(
+            db.update_goal(9999, "min", "app", "X", "day", 60)
+                .unwrap_err()
+        ));
+        assert!(is_no_rows(db.delete_goal(9999).unwrap_err()));
+
+        // Delete: only the targeted goal goes — and every statement above
+        // proves the connection survived the rejected writes unpoisoned.
+        db.delete_goal(2).unwrap();
+        let listed = db.list_goals().unwrap();
+        assert_eq!(
+            listed.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+    }
+
+    /// Roadmap item 32 meets item 16's discipline: deleting a category
+    /// takes its goals with it — a dangling goal would silently start
+    /// counting time for whichever category later reuses the id — while
+    /// app goals and recorded time are untouched.
+    #[test]
+    fn deleting_a_category_removes_its_goals_only() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-05T09:00:00Z",
+            "2026-01-05T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Category 2 is one of the v3-seeded defaults ("Meetings").
+        db.create_goal("min", "category", "2", "day", 60).unwrap();
+        db.create_goal("max", "category", "2", "week", 600).unwrap();
+        db.create_goal("min", "app", "Firefox", "day", 120).unwrap();
+        // A goal on a *different* category must survive the cleanup too —
+        // otherwise "removes its goals" could pass by removing everything.
+        db.create_goal("min", "category", "3", "day", 45).unwrap();
+
+        db.delete_category(2).unwrap();
+
+        let goals = db.list_goals().unwrap();
+        assert_eq!(
+            goals
+                .iter()
+                .map(|g| (g.id, g.scope_type.as_str(), g.scope_value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(3, "app", "Firefox"), (4, "category", "3")],
+            "category 2's goals died with it; the app goal and category 3's goal survived"
+        );
+        // The recorded time survived too — delete_category never deletes
+        // rows — and the surviving goal is still fully usable.
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Firefox");
+        db.update_goal(goals[0].id, "max", "app", "Firefox", "day", 30)
+            .unwrap();
+    }
+
+    /// Roadmap item 32, migration acceptance: a database frozen at v7
+    /// (activity rows with the `manual` flag, a category, rules, projects,
+    /// tags, the link tables, bookkeeping 1–7) is upgraded in place —
+    /// every v7 table is preserved with its data, and the new goals table
+    /// is created and fully usable on the upgraded database without a
+    /// reopen. The fixture hand-builds the complete v7-era schema, so v8's
+    /// only work is adding the table.
+    #[test]
+    fn v7_database_is_upgraded_with_goals() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v7.duckdb");
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE activityRecords (
+                    start_time TIMESTAMP,
+                    end_time TIMESTAMP,
+                    title TEXT,
+                    process_path TEXT,
+                    app_name TEXT,
+                    is_idle BOOLEAN,
+                    is_audio_playing BOOLEAN,
+                    category_id INTEGER,
+                    id INTEGER,
+                    manual BOOLEAN DEFAULT FALSE
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activityRecords VALUES
+                    ('2026-01-01 10:00:00', '2026-01-01 10:05:00',
+                     'old title', 'C:\\Program Files\\OldApp\\old.exe', 'OldApp', false, false, NULL, 1, FALSE),
+                    ('2026-01-02 10:00:00', '2026-01-02 10:05:00',
+                     'typed in', 'C:\\Program Files\\Code\\code.exe', 'Code', false, false, 1, 2, TRUE)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE icons_entries (process_path TEXT PRIMARY KEY, icon_path TEXT)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO icons_entries VALUES
+                    ('C:\\Program Files\\Code\\code.exe', 'icons/code.png')",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL,
+                    productivity_level TEXT
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO categories VALUES (1, 'Work', '#3b82f6', 'productive')",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE categorization_rules (
+                    id INTEGER PRIMARY KEY,
+                    priority INTEGER NOT NULL,
+                    app_pattern TEXT NOT NULL,
+                    process_pattern TEXT NOT NULL,
+                    title_pattern TEXT NOT NULL,
+                    category_id INTEGER NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO categorization_rules VALUES (1, 1, 'Code', '', '', 1)",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_settings VALUES ('theme', 'dark')",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE projects (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO projects VALUES (1, 'Autopilot')", params![])
+                .unwrap();
+            conn.execute(
+                "CREATE TABLE tags (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE
+                )",
+                params![],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO tags VALUES (1, 'rust')", params![])
+                .unwrap();
+            for create in [
+                "CREATE TABLE entry_projects (
+                    entry_id INTEGER NOT NULL, project_id INTEGER NOT NULL
+                )",
+                "CREATE TABLE entry_tags (
+                    entry_id INTEGER NOT NULL, tag_id INTEGER NOT NULL
+                )",
+                "CREATE TABLE category_projects (
+                    category_id INTEGER NOT NULL, project_id INTEGER NOT NULL
+                )",
+                "CREATE TABLE category_tags (
+                    category_id INTEGER NOT NULL, tag_id INTEGER NOT NULL
+                )",
+            ] {
+                conn.execute(create, params![]).unwrap();
+            }
+            // One row per link table, so the upgrade assertions below can
+            // prove each survived rather than merely exists.
+            conn.execute("INSERT INTO entry_projects VALUES (2, 1)", params![])
+                .unwrap();
+            conn.execute("INSERT INTO entry_tags VALUES (2, 1)", params![])
+                .unwrap();
+            conn.execute("INSERT INTO category_projects VALUES (1, 1)", params![])
+                .unwrap();
+            conn.execute("INSERT INTO category_tags VALUES (1, 1)", params![])
+                .unwrap();
+            conn.execute(
+                "CREATE TABLE schema_meta (version INTEGER NOT NULL PRIMARY KEY)",
+                params![],
+            )
+            .unwrap();
+            for version in 1..=7 {
+                conn.execute(
+                    &format!("INSERT INTO schema_meta VALUES ({version})"),
+                    params![],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 8);
+
+        // The goals table did not exist before v8: the migration creates it
+        // empty, and every v7 table survived the upgrade with its data —
+        // checked row by row, because "the migration only adds a table" is
+        // exactly the claim that needs proving.
+        assert_eq!(db.list_goals().unwrap().len(), 0);
+        let entries = db.all_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].app_name, "OldApp");
+        assert_eq!(entries[1].title, "typed in");
+        for (table, expected) in [
+            ("activityRecords", 2),
+            ("icons_entries", 1),
+            ("categories", 1),
+            ("categorization_rules", 1),
+            ("app_settings", 1),
+            ("projects", 1),
+            ("tags", 1),
+            ("entry_projects", 1),
+            ("entry_tags", 1),
+            ("category_projects", 1),
+            ("category_tags", 1),
+            // The fixture's bookkeeping rows 1–7 plus v8's.
+            ("schema_meta", 8),
+        ] {
+            let count: i64 = db
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected, "{table} did not survive the upgrade");
+        }
+
+        // Goals CRUD works on the upgraded database without a reopen: an
+        // app goal is accepted, a category goal may reference the
+        // pre-existing category, and a duplicate is rejected.
+        let app_goal = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+        assert_eq!(app_goal.id, 1);
+        let cat_goal = db.create_goal("max", "category", "1", "week", 300).unwrap();
+        assert_eq!(cat_goal.id, 2);
+        let dup = db.create_goal("min", "app", "Code", "day", 45).unwrap_err();
+        assert!(
+            dup.to_string().contains("already exists"),
+            "unexpected error: {dup}"
+        );
+        db.delete_goal(app_goal.id).unwrap();
+        db.delete_goal(cat_goal.id).unwrap();
+        assert_eq!(db.list_goals().unwrap().len(), 0);
     }
 
     // ---- Weekly report (roadmap item 30) ----

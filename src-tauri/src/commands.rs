@@ -10,7 +10,7 @@ use crate::core::export::{
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, GroupedEntry,
+    ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, Goal, GroupedEntry,
     IconEntry, Project, Settings, Tag, TimelineSession, TrendSession, WeeklyReport,
 };
 
@@ -786,6 +786,84 @@ pub async fn get_all_entry_ids(db: State<'_, DbState>) -> Result<Vec<i64>, Strin
         .map_err(|e| format!("Database lock error: {e}"))?
         .all_entry_ids()
         .map_err(|e| format!("Error loading entry ids: {e}"))
+}
+
+// ---------------------------------------------------------------------
+// Goals (roadmap item 32)
+// ---------------------------------------------------------------------
+
+/// Roadmap item 32: every goal, in id order — the seed for the goal list
+/// the UI will grow in item 36. Progress tracking arrives with item 33.
+#[tauri::command]
+pub async fn get_goals(db: State<'_, DbState>) -> Result<Vec<Goal>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .list_goals()
+        .map_err(|e| format!("Error loading goals: {e}"))
+}
+
+/// Roadmap item 32: creates a goal. Fails when `kind`, `scope_type` or
+/// `period` is not one of the allowed values, when `target_minutes` is not
+/// positive, when the scope is malformed (an app goal needs a non-empty app
+/// name; a category goal needs an existing category id), or when an
+/// identical goal — same kind, scope and period — already exists.
+#[tauri::command]
+pub async fn create_goal(
+    db: State<'_, DbState>,
+    kind: String,
+    scope_type: String,
+    scope_value: String,
+    period: String,
+    target_minutes: i64,
+) -> Result<Goal, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .create_goal(&kind, &scope_type, &scope_value, &period, target_minutes)
+        .map_err(|e| format!("Error creating goal: {e}"))
+}
+
+/// Roadmap item 32: updates a goal in place, with the same validation and
+/// duplicate check as creation — an update may keep its own shape, only
+/// collisions with **other** goals are rejected.
+#[tauri::command]
+pub async fn update_goal(
+    db: State<'_, DbState>,
+    id: i64,
+    kind: String,
+    scope_type: String,
+    scope_value: String,
+    period: String,
+    target_minutes: i64,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .update_goal(
+            id,
+            &kind,
+            &scope_type,
+            &scope_value,
+            &period,
+            target_minutes,
+        )
+        .map_err(|e| goal_error(id, "updating", e))
+}
+
+/// Roadmap item 32: deletes a goal. Recorded time is never touched — a
+/// goal is a target, not a link.
+#[tauri::command]
+pub async fn delete_goal(db: State<'_, DbState>, id: i64) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .delete_goal(id)
+        .map_err(|e| goal_error(id, "deleting", e))
+}
+
+/// Maps a goal CRUD error to a readable message — same shape as
+/// [`rule_error`]: a missing id must not surface as a bare "Query returned
+/// no rows"; validation failures are already friendly errors produced by
+/// the database layer.
+fn goal_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
+    entity_error("Goal", id, action, e)
 }
 
 /// Maps a CRUD error for any entity to a readable message: a missing id

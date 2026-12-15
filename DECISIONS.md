@@ -1564,3 +1564,35 @@ without asking, with the reason.
   diagnostics, which looks like a compiler error but is not. Keep other
   heavy loads off the machine during any DuckDB rebuild, and treat silent
   `cl.exe` exit-2 failures as memory kills first.
+
+## Item 32: goals schema and scope (M5)
+
+- **`goals.scope_value` is TEXT for both scope kinds.** An app goal stores
+  the app name; a category goal stores the category id in decimal text.
+  Ids survive renames (names do not), and one column keeps the duplicate
+  pre-check a plain equality test instead of a type-split query. The
+  composite `UNIQUE (kind, scope_type, scope_value, period)` is a safety
+  net the API cannot reach — the code-level pre-check runs first, exactly
+  like `categories.name` — because a constraint violation at the DB level
+  would poison the connection (item 16's lesson).
+- **No foreign keys**, per the standing rule: `kind`/`period`/`scope_type`
+  are validated against the `GOAL_KINDS`/`GOAL_PERIODS`/`GOAL_SCOPE_TYPES`
+  constants, the target must be positive, and a category scope is
+  COUNT-pre-checked against `categories` before any write.
+- **`delete_category` now also deletes the category's goals** (same
+  rationale as its rules and links): a dangling goal would silently start
+  counting time for whichever category later reuses the id. App goals and
+  recorded time are untouched (tested).
+- **Backend-only for now.** The acceptance criterion is temp-DB CRUD
+  tests; the UI (goal list, progress, Pomodoro) arrives with items 33–36,
+  which consume these commands. The four Tauri commands (`get_goals`,
+  `create_goal`, `update_goal`, `delete_goal`) are registered and ready.
+- **Scope values are canonicalized on the way in** (`normalize_scope_value`,
+  called by `create_goal`/`update_goal` before validation): trimmed, and a
+  category id re-rendered in canonical decimal form, so `" Firefox "` and
+  `"Firefox"` — or `" +2 "` and `"2"` — are the same goal. The re-render
+  matters because Rust's parser accepts padded spellings that the COUNT
+  pre-check would pass but the *string-equality* duplicate check and the
+  `delete_category` cleanup (which matches the canonical `id.to_string()`)
+  would miss. Matching against recorded `app_name` stays an exact
+  (case-sensitive) equality when item 33 lands.

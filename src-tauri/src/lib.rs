@@ -7,17 +7,18 @@ mod tracing_init;
 use crate::commands::autostart::{get_autostart_status, set_autostart};
 use crate::commands::{
     backfill_categorization, backup_database, create_categorization_rule, create_category,
-    create_manual_entry, create_project, create_tag, delete_all_entries,
+    create_goal, create_manual_entry, create_project, create_tag, delete_all_entries,
     delete_categorization_rule, delete_category, delete_entries_between, delete_entries_for_app,
-    delete_project, delete_tag, export_activity_csv, export_activity_json,
+    delete_goal, delete_project, delete_tag, export_activity_csv, export_activity_json,
     export_weekly_report_csv, export_weekly_report_json, get_all_entry_ids, get_app_sessions,
     get_categories, get_categorization_rules, get_category_projects, get_category_sessions,
     get_category_tags, get_daily_totals, get_dashboard_summary, get_entries_for_tag,
-    get_entry_projects, get_entry_tags, get_grouped_data, get_icons, get_projects, get_settings,
-    get_tags, get_timeline_sessions, get_trends_sessions, get_weekly_report, import_activity_json,
-    restore_database, search_activity, set_category_projects, set_category_tags,
-    set_entry_projects, set_entry_tags, set_settings, update_categorization_rule, update_category,
-    update_entry, update_project, update_tag,
+    get_entry_projects, get_entry_tags, get_goals, get_grouped_data, get_icons, get_projects,
+    get_settings, get_tags, get_timeline_sessions, get_trends_sessions, get_weekly_report,
+    import_activity_json, restore_database, search_activity, set_category_projects,
+    set_category_tags, set_entry_projects, set_entry_tags, set_settings,
+    update_categorization_rule, update_category, update_entry, update_goal, update_project,
+    update_tag,
 };
 use crate::core::collector::run_collector;
 use crate::core::pause::PauseState;
@@ -99,6 +100,10 @@ pub fn run() {
             update_categorization_rule,
             delete_categorization_rule,
             backfill_categorization,
+            get_goals,
+            create_goal,
+            update_goal,
+            delete_goal,
             get_projects,
             create_project,
             update_project,
