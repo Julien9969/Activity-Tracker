@@ -9,3 +9,4 @@ pub mod export;
 pub mod fullscreen;
 pub mod icons;
 pub mod pause;
+pub mod tray_text;
