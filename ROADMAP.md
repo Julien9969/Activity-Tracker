@@ -85,7 +85,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: goals CRUD with kind (min/max), scope (app/category) and period (day/week) (temp-DB tests).
 - [x] 33. Goal progress, history and streaks
   - Accept: progress computation and streak counting are unit-tested against synthetic data, including edge cases (missed days, resets).
-- [ ] 34. Native notifications when a goal is reached or a limit is exceeded
+- [x] 34. Native notifications when a goal is reached or a limit is exceeded
   - Accept: trigger logic is unit-tested; notification delivery is in `MANUAL_CHECKS.md`.
 - [ ] 35. Break reminders after continuous activity
   - Accept: continuous-activity/break scheduling logic is unit-tested; reminder delivery is in `MANUAL_CHECKS.md`.

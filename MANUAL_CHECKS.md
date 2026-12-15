@@ -184,9 +184,43 @@ starting a second collector; only one process writes to the database.
 → Expected: onboarding appears once, explains what is recorded and where;
 dismissing it does not show it again.
 
-### Notifications (items 34, 35, 37)
-1. Trigger the respective condition (goal reached, break due, daily summary).
-→ Expected: a native Windows notification appears; quiet hours suppress it.
+### Goal notifications (item 34)
+The trigger logic is unit-tested (nine tests in `core/collector.rs` plus
+three real-database tests in `database.rs`: the v10 migration, per-period
+dedup, and claim cleanup on goal and category deletion); the native toast
+itself is not, so verify it here. The collector checks every 5 s while unpaused, independently
+of the tracking toggle, so a toast can appear even while tracking is off.
+
+1. Run `npm run tauri dev`, leave tracking unpaused.
+2. Create a goal that is already reached or becomes reached within minutes:
+   a *minimum* day goal for an app you are actively using with a 1-minute
+   target (or a *maximum* week goal for an app you have used a lot this week).
+→ Expected: within ~5–10 s a native Windows toast appears — title
+"Goal reached" (minimum goal) or "Limit exceeded" (maximum goal), body like
+`Code: 2 h 30 min today (target: 2 h)` with the real scope name and numbers.
+3. Let the app keep running for several ticks.
+→ Expected: exactly one toast per goal per period (day goals per day, week
+goals per week — it must not re-fire every tick). The per-period claim lives
+in the `goal_notifications` table (schema v10); it is only ever purged when
+the goal itself is deleted.
+4. Create a goal that is already reached at creation time (e.g. a 1-minute
+minimum goal after an hour of tracked usage).
+→ Expected: the notification fires on the next tick, not weeks later.
+5. If no toast appears, read the log at `<exe dir>/logs/activity-watch.log.<date>`
+   (dev builds: `src-tauri/target/debug/logs/`):
+   - `Sent goal notification for goal <id> (period start <ms>): <title> — <body>`
+     → the send path ran; if Windows still showed nothing, check Focus
+     assist / notification settings for the app (dev-build AUMID quirks can
+     swallow toasts that a packaged build would show).
+   - `Error showing goal notification: <e>` → the native call failed; record
+     the error text here.
+   Quiet hours do **not** exist in item 34 (item 37 owns them) — a toast
+   suppressed by time-of-day at this stage is a bug.
+
+### Break reminder and daily summary notifications (items 35, 37)
+1. Trigger the respective condition (break due, daily summary).
+→ Expected: a native Windows notification appears; quiet hours (item 37)
+suppress it.
 
 ### Global shortcut (item 41)
 1. Press the configured pause/resume hotkey while the app is in the background.
