@@ -39,7 +39,7 @@
   let windowLabel = $state("");
 
   // The bar whose tooltip is showing; hover and keyboard focus both set
-  // it, blur/mouseleave clear it (same pattern as CalendarCard).
+  // it, blur/mouseleave clear it.
   let activeHour = $state<number | null>(null);
   let activeDay = $state<number | null>(null);
 

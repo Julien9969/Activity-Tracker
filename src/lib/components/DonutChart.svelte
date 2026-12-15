@@ -36,7 +36,10 @@
   });
 </script>
 
-<Card.Root class="flex flex-col h-full gap-2!" style="padding: 0.8rem 0rem;">
+<!-- Item 41 removed the flex row that stretched this card next to the
+     month calendar; h-full would resolve against an auto-height parent
+     and collapse the chart, so the card carries its own height. -->
+<Card.Root class="flex flex-col h-80 gap-2!" style="padding: 0.8rem 0rem;">
   <Card.Header class="items-center">
     <Card.Title>App Usage</Card.Title>
     <Card.Description>{$rangeLabel}</Card.Description>

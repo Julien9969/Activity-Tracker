@@ -2057,3 +2057,45 @@ missing until now. This item builds the management layer on top:
   today-window anchor reuses the collector's tested
   `local_calendar_anchors` (item 34) instead of reimplementing local
   midnight.
+
+## Item 41: Remove the duplicated calendar from the main page (M6)
+
+- **Which calendar was "duplicated".** The main page showed `CalendarCard`
+  (a month grid of per-day recorded totals, added in d410eeb) while the
+  sidebar has its own `CalendarRange` — the bits-ui date-range picker
+  that drives the app's date range, moved into the sidebar in 64474c4
+  (the picker itself predates that commit). The roadmap
+  asks to keep the sidebar's one, so `CalendarCard` is removed: its import
+  and its flex-row wrapper come out of `+page.svelte`, the component file
+  is deleted, and the main page now renders `DashboardStats`,
+  `DonutChart` and `StatusDisplay` directly.
+- **The donut card carries its own height.** The removed flex row
+  (`items-stretch` + `[&>*>div]:h-full`) was what gave the donut card a
+  definite height; without it the `h-full` chain resolved against an
+  auto-height parent and the chart container collapsed to zero height —
+  the layerchart svg only painted outside the box (`overflow-visible`),
+  with the donut able to overlap the content below. Instead of
+  reinstating a wrapper, `DonutChart`'s `Card.Root` now uses `h-80`
+  (≈320 px, close to the old calendar column's height) and the E2E
+  dashboard test pins a non-zero chart-container height. The visual
+  result is in `MANUAL_CHECKS.md`.
+- **The service layer stays.** `getDailyTotals`/`dailyTotals` in
+  `activityDataService.ts` and the `get_daily_totals` Tauri command keep
+  their unit tests and remain compiled. Nothing on the main page calls
+  them any more, but the function is small, tested, and the command may be
+  wanted by a future view — removing it is cleanup work (item 48-adjacent),
+  not part of this item. Git preserves the deleted component's history.
+- **The E2E spec was rewritten, not weakened.** The three old tests pinned
+  the removed month grid (per-day totals on hover/focus, the exact
+  `get_daily_totals` month window, backend-error surfacing); they died
+  with the feature. The new spec pins the change itself: the main page
+  renders no `button[data-day-start-ms]` and never issues
+  `get_daily_totals`, and the expanded sidebar still renders the range
+  calendar's `role="gridcell"`/`data-value` day cells.
+- **A stale manual-check entry was removed.** `MANUAL_CHECKS.md` still
+  had a "Global shortcut (item 41)" section from before the roadmap
+  re-prioritization; there is no hotkey feature in the codebase (nothing
+  in `Cargo.toml` or `lib.rs` registers one), so the entry described a
+  feature that does not exist under the current numbering. It was deleted
+  rather than left to mislead a future manual-check run. Item 41 is pure
+  frontend and fully E2E-covered, so it needs no manual check.

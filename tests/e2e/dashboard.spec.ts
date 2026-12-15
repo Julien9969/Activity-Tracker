@@ -14,6 +14,13 @@ test("dashboard renders aggregated chart data from the backend", async ({ page }
   await page.goto("/");
 
   await expect(page.getByText("App Usage")).toBeVisible();
+  // Item 41 removed the flex row that stretched the donut card, so its
+  // h-full chain now resolves against an auto-height parent. Pin that
+  // the chart still gets real dimensions — layerchart's svg must not
+  // collapse to zero height in the simplified layout.
+  const chartBox = await page.locator('[data-slot="chart"]').boundingBox();
+  expect(chartBox).not.toBeNull();
+  expect(chartBox!.height).toBeGreaterThan(0);
   // 10 min + 3 min = 13 min total, rendered in the donut center.
   await expect(page.getByText("13m")).toBeVisible();
   // Roadmap item 31: the center label names what the number counts — the
