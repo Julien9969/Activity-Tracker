@@ -214,8 +214,10 @@ minimum goal after an hour of tracked usage).
      swallow toasts that a packaged build would show).
    - `Error showing goal notification: <e>` → the native call failed; record
      the error text here.
-   Quiet hours do **not** exist in item 34 (item 37 owns them) — a toast
-   suppressed by time-of-day at this stage is a bug.
+   Since item 37, quiet hours (22:00–07:00 local) defer this toast by
+   design — nothing is claimed while quiet, so a due goal fires on the
+   first tick after 07:00. Outside that window, a toast suppressed by
+   time-of-day is a bug. See the item-37 section below.
 
 ### Break reminder (item 35)
 The reminder fires when one tracked session (same app, same active/idle
@@ -259,8 +261,11 @@ DECISIONS.md).
      can swallow toasts that a packaged build would show).
    - `Error showing break notification: <e>` → the native call failed;
      record the error text here.
-   Quiet hours do **not** exist in item 35 (item 37 owns them) — a toast
-   suppressed by time-of-day at this stage is a bug.
+   Since item 37, quiet hours (22:00–07:00 local) defer this reminder by
+   design — the at-most-once key is not recorded while quiet, so the same
+   run surfaces on the first non-quiet tick (unless the run has ended by
+   then). Outside that window, a toast suppressed by time-of-day is a bug.
+   See the item-37 section below.
 
 ### Focus sessions and Pomodoro timer (item 36)
 The state machine, the warning predicate and the page behaviour are tested
@@ -324,10 +329,63 @@ collector tick (~5 s).
    that is a data-layer gap, not a timer bug.
 
 ### Daily summary notification and quiet hours (item 37)
-1. Trigger the daily-summary condition, then cover its time with a quiet
-   window.
-→ Expected: the summary toast appears outside quiet hours and is
-suppressed inside them.
+The window logic (every minute of the day), the due/defer/claim decision
+tree, the wording and the real-database flow are tested (11 tests: 9 in
+`core/collector.rs`, 2 in `database.rs`). What cannot be verified
+automatically is the real path: the native toast, the real local clock
+against the quiet window, and claim persistence across an app restart.
+
+Quiet hours are the constants `QUIET_HOURS_START = 22` / `QUIET_HOURS_END = 7`
+in `src-tauri/src/core/collector.rs` (local time, wrapping midnight). The
+summary covers **yesterday**: it matures at midnight and fires as a morning
+recap on the first non-quiet tick after 07:00. Suppression inside the window
+is deferral — nothing is claimed while quiet — so nothing is ever lost.
+
+1. The honest path — run the app overnight with tracking unpaused, then
+   check in the morning.
+→ Expected: on the first collector tick after 07:00 local (≤ 5 s cadence),
+if yesterday had recorded time, a native Windows toast appears — title
+"Daily summary", body like `Jan 6: 2 h 15 min recorded.` — exactly once,
+not again on later ticks. If yesterday was genuinely empty (machine off,
+no activity at all) or recorded under a minute, no toast and no row: the
+sub-minute skip is by design — and because the skip claims nothing, a later
+manual correction that pushes yesterday over a minute still announces.
+2. Claim persistence — restart the app later the same day, after the toast
+   already fired.
+→ Expected: no second toast. The claim lives in the `daily_summaries` table
+(schema v11) and survives restarts, unlike item 35's in-memory break key.
+Verify with the DuckDB CLI (quit the app first — DuckDB holds the file
+while it runs; dev builds: `src-tauri/target/debug/activity_records.duckdb`):
+`SELECT * FROM daily_summaries;` shows one row — `day_start_ms` is the epoch
+ms of yesterday's local midnight, `notified_at` stamped.
+3. Quiet-hours deferral (fast path, mirrors item 35's threshold fast path).
+Quit the app, clear the claim (`DELETE FROM daily_summaries;`), then set
+`QUIET_HOURS_START`/`QUIET_HOURS_END` so the window covers the current local
+time (e.g. testing at 14:00 → `13` and `16`), rebuild, restart with tracking
+on, and let several ticks pass.
+→ Expected: no summary toast, no new `Sent daily summary` log line, and
+`SELECT * FROM daily_summaries;` still empty — the summary that *would* have
+fired is deferred, not consumed. A goal-reached or break toast that is due
+in the same period is deferred the same way.
+4. Deferred delivery — still in the temporary window, quit the app, restore
+   the constants to `22`/`7` (which excludes the test time), rebuild and
+   restart.
+→ Expected: the deferred summary fires on the first tick after the restart —
+the morning-recap behaviour, proven without waiting for night — and the row
+reappears in `daily_summaries`.
+5. If no toast appears, read the log at `<exe dir>/logs/activity-watch.log.<date>`
+   (dev builds: `src-tauri/target/debug/logs/`):
+   - `Sent daily summary for day start <ms>: Daily summary — <label>: <total> recorded.`
+     → the send path ran; if Windows still showed nothing, check Focus
+     assist / notification settings for the app (dev-build AUMID quirks,
+     same caveat as items 34–35).
+   - `Error reading the daily total for the summary: <e>` /
+     `Error claiming the daily summary: <e>` /
+     `Error showing daily summary notification: <e>` → the respective step
+     failed; record the error text here. The collector keeps running in
+     every case — a summary problem must never stop tracking.
+   - `Daily summary for day start <ms> already claimed` (debug level) → the
+     claim worked and the absence of a toast is correct.
 
 ### Global shortcut (item 41)
 1. Press the configured pause/resume hotkey while the app is in the background.

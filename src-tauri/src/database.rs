@@ -86,6 +86,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 10,
         apply: migrate_v10,
     },
+    Migration {
+        version: 11,
+        apply: migrate_v11,
+    },
 ];
 
 /// Sensible default categories seeded once on a fresh (or upgraded)
@@ -451,6 +455,29 @@ fn migrate_v10(conn: &Connection) -> Result<()> {
         params![],
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (10)", params![])?;
+    Ok(())
+}
+
+/// v11 adds the daily summary dedup table (roadmap item 37): one row per
+/// day whose summary the collector has already claimed. Same shape and
+/// same reasoning as [`migrate_v10`]'s `goal_notifications`: no UNIQUE
+/// constraint — the claim is a check-then-insert under the single database
+/// mutex with the collector as the only writer, so a duplicate row would
+/// be harmless (the lookup still finds it) while a constraint violation
+/// would poison the DuckDB connection, the failure mode the house rules
+/// avoid. `BIGINT` because the epoch-ms day anchor exceeds `INTEGER`. No
+/// index: at most one row per day, and unlike the goal claims this table
+/// is not cleaned by any delete path — 365 rows a year is negligible
+/// (DECISIONS.md, item 37). Idempotent DDL, bookkeeping INSERT last.
+fn migrate_v11(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS daily_summaries (
+            day_start_ms BIGINT NOT NULL,
+            notified_at TIMESTAMP NOT NULL
+        )",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (11)", params![])?;
     Ok(())
 }
 
@@ -1839,6 +1866,38 @@ impl Database {
             Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Daily summary (roadmap item 37)
+    // -----------------------------------------------------------------
+
+    /// Claims the daily summary for the day starting at `day_start_ms`.
+    /// Same at-most-once contract as [`Self::claim_goal_notification`]:
+    /// `true` when the claim is new (notify) and `false` when it already
+    /// existed (stay quiet), the check-then-insert runs under the single
+    /// database mutex, and the claim is recorded **before** the OS is
+    /// asked to show anything — a failed `show()` is logged and never
+    /// retried, because a duplicate toast on the next tick would be worse
+    /// than a single missed one.
+    ///
+    /// The day anchor comes from the collector's local-midnight calendar
+    /// math (the same DST-tolerant resolution the goal windows use), so
+    /// the key is opaque epoch-ms here, exactly like a goal period anchor.
+    pub fn claim_daily_summary(&self, day_start_ms: i64) -> Result<bool> {
+        let claimed: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM daily_summaries WHERE day_start_ms = ?1",
+            params![day_start_ms],
+            |row| row.get(0),
+        )?;
+        if claimed {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO daily_summaries (day_start_ms, notified_at) VALUES (?1, ?2)",
+            params![day_start_ms, Utc::now()],
+        )?;
+        Ok(true)
     }
 
     /// Roadmap item 17: applies the stored rules to every existing row and
@@ -5765,7 +5824,7 @@ mod tests {
         let sessions = db.search_activity("cod", 50).unwrap();
         let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
         assert_eq!(apps, vec!["Code"]);
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
     }
 
     #[test]
@@ -5870,7 +5929,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
     }
 
     #[test]
@@ -5920,7 +5979,7 @@ mod tests {
         // `goals.created_at` (roadmap item 33) and v10 adds the
         // `goal_notifications` claim table (roadmap item 34).
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -5963,10 +6022,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 10, nothing is duplicated.
+        // Re-opening is stable: version stays 11, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -5990,14 +6049,14 @@ mod tests {
 
         // The version guard must also not re-run the migrations: exactly one
         // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6
-        // + v7 + v8 + v9 + v10).
+        // + v7 + v8 + v9 + v10 + v11).
         // (MAX() would hide duplicates, so count explicitly; the PRIMARY KEY
         // on schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 10, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 11, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -6018,10 +6077,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // The retried migration created everything that was missing, and v2
-        // through v10 then applied on top of it.
+        // through v11 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -6038,20 +6097,20 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 10);
+        assert_eq!(meta_rows, 11);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2–v10 schemas exist, but schema_meta still says
+        // the full v2–v11 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
         // the v4–v7 column checks skip the existing columns, the v9 column
         // check skips the existing column, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 10 and nothing would retry, so every
+        // MAX(version) would still be 11 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -6080,7 +6139,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -6103,7 +6162,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 10);
+        assert_eq!(meta_rows, 11);
     }
 
     #[test]
@@ -6234,8 +6293,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            10,
-            "v2 through v10 must apply on top of v1"
+            11,
+            "v2 through v11 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -6243,13 +6302,13 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly ten bookkeeping rows (v1
-        // through v10), no duplicates.
+        // v1 did not re-run: exactly eleven bookkeeping rows (v1
+        // through v11), no duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 10);
+        assert_eq!(meta_rows, 11);
 
         // The v3 defaults were seeded by the upgrade, and the v5 level
         // column reads back as the neutral default on every one of them.
@@ -6680,7 +6739,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // The pre-existing data survived, and the backfill levelled the
         // column: 'neutral' is stored in the row, not just assumed on read.
@@ -6796,7 +6855,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -6906,7 +6965,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // Both legacy rows survived with their data, and every one of them
         // got a unique id — no NULLs left behind.
@@ -7071,7 +7130,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // Both legacy rows survived untouched, and none of them is
         // flagged manual — they were all recorded by the collector.
@@ -8337,7 +8396,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // The goals table did not exist before v8: the migration creates it
         // empty, and every v7 table survived the upgrade with its data —
@@ -8360,9 +8419,9 @@ mod tests {
             ("entry_tags", 1),
             ("category_projects", 1),
             ("category_tags", 1),
-            // The fixture's bookkeeping rows 1–7 plus v8's, v9's and
-            // v10's.
-            ("schema_meta", 10),
+            // The fixture's bookkeeping rows 1–7 plus v8's, v9's, v10's
+            // and v11's.
+            ("schema_meta", 11),
         ] {
             let count: i64 = db
                 .conn
@@ -9336,17 +9395,18 @@ mod tests {
     /// — every table the v8 code created, the `goals` rows already
     /// carrying data, bookkeeping 1–8 — is upgraded in place. The fixture
     /// is produced by opening a current database and dropping `goals.
-    /// created_at`, the `goal_notifications` table and their bookkeeping
-    /// rows: exactly the v8 state, without hand-writing a twelve-table
-    /// schema the v7 test already covers.
+    /// created_at`, the `goal_notifications` and `daily_summaries` tables
+    /// and their bookkeeping rows: exactly the v8 state, without
+    /// hand-writing a twelve-table schema the v7 test already covers.
     #[test]
     fn v8_database_is_upgraded_with_created_at() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("v8.duckdb");
 
-        // Build a current (v10) database with data, then roll it back to
+        // Build a current (v11) database with data, then roll it back to
         // the v8 state: no `created_at` column, no `goal_notifications`
-        // table, no bookkeeping rows 9 and 10.
+        // table, no `daily_summaries` table, no bookkeeping rows 9, 10
+        // and 11.
         let before = Utc::now().timestamp_millis();
         {
             let db = Database::open(&path).unwrap();
@@ -9367,8 +9427,11 @@ mod tests {
                 .unwrap();
             conn.execute("DROP TABLE goal_notifications", params![])
                 .unwrap();
-            // Both rows go: with row 10 left in place MAX(version) would
-            // still read 10 and v9 would never re-run.
+            conn.execute("DROP TABLE IF EXISTS daily_summaries", params![])
+                .unwrap();
+            // All three rows (9, 10 and 11) go: leaving any of them in
+            // place would keep MAX(version) high enough that v9 would
+            // never re-run.
             conn.execute("DELETE FROM schema_meta WHERE version >= 9", params![])
                 .unwrap();
             // The fixture really is v8-shaped now.
@@ -9389,13 +9452,22 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(claims_table, 0, "the fixture must lack the v10 table");
+            let summaries_table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM information_schema.tables \
+                     WHERE table_name = 'daily_summaries'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(summaries_table, 0, "the fixture must lack the v11 table");
         }
 
-        // The upgrade: version 10, the goal survives with a backfilled
+        // The upgrade: version 11, the goal survives with a backfilled
         // `created_at`, and the entry is untouched.
         let after = Utc::now().timestamp_millis();
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let goals = db.list_goals().unwrap();
         assert_eq!(goals.len(), 1);
         assert_eq!(goals[0].scope_value, "Code");
@@ -9444,7 +9516,7 @@ mod tests {
             .unwrap();
         assert_eq!(streaks.len(), 2);
 
-        // Crash retry: bookkeeping rows 9 and 10 lost but the schema
+        // Crash retry: bookkeeping rows 9, 10 and 11 lost but the schema
         // present — the reruns are no-op DDL and each row lands exactly
         // once.
         db.conn
@@ -9452,14 +9524,14 @@ mod tests {
             .unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", params![], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(meta_rows, 10, "the rerun must not duplicate bookkeeping");
+        assert_eq!(meta_rows, 11, "the rerun must not duplicate bookkeeping");
         let goals = db.list_goals().unwrap();
         assert_eq!(goals.len(), 2, "goals survive the retry");
     }
@@ -9478,8 +9550,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("v9.duckdb");
 
-        // Build a v10 database with data, then roll it back to the v9
-        // state: no `goal_notifications` table, no bookkeeping row 10.
+        // Build a v11 database with data, then roll it back to the v9
+        // state: no `goal_notifications` table, no `daily_summaries`
+        // table, no bookkeeping rows 10 and 11.
         {
             let db = Database::open(&path).unwrap();
             db.insert_activity_entry(&entry(
@@ -9497,7 +9570,12 @@ mod tests {
             let conn = duckdb::Connection::open(&path).unwrap();
             conn.execute("DROP TABLE IF EXISTS goal_notifications", params![])
                 .unwrap();
-            conn.execute("DELETE FROM schema_meta WHERE version = 10", params![])
+            conn.execute("DROP TABLE IF EXISTS daily_summaries", params![])
+                .unwrap();
+            // Both v10 and v11 go: with row 11 left in place MAX(version)
+            // would read 11 and v10 would never re-run, leaving the tables
+            // missing under a version-11 stamp.
+            conn.execute("DELETE FROM schema_meta WHERE version >= 10", params![])
                 .unwrap();
             // The fixture really is v9-shaped now.
             let tables: i64 = conn
@@ -9508,12 +9586,20 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(tables, 0, "the fixture must lack the v10 table");
+            let summaries: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'daily_summaries'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(summaries, 0, "the fixture must lack the v11 table");
         }
 
-        // The upgrade: version 10, the goal and the entry untouched, and
-        // the claim machinery works on the upgraded database.
+        // The upgrade: version 11, the goal and the entry untouched, and
+        // both claim machines work on the upgraded database.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let goals = db.list_goals().unwrap();
         assert_eq!(goals.len(), 1);
         assert_eq!(goals[0].scope_value, "Code");
@@ -9523,25 +9609,35 @@ mod tests {
             "the first claim fires on the upgraded database"
         );
         assert!(!db.claim_goal_notification(1, 1_767_577_200_000).unwrap());
+        assert!(
+            db.claim_daily_summary(1_767_577_200_000).unwrap(),
+            "the v11 claim also fires on the upgraded database"
+        );
+        assert!(!db.claim_daily_summary(1_767_577_200_000).unwrap());
 
-        // Crash retry: bookkeeping row 10 lost but the table present —
-        // the rerun is a no-op DDL and the row lands exactly once.
+        // Crash retry: bookkeeping rows 10 and 11 lost but the tables
+        // present — the reruns are no-op DDL and each row lands exactly
+        // once.
         db.conn
-            .execute("DELETE FROM schema_meta WHERE version = 10", params![])
+            .execute("DELETE FROM schema_meta WHERE version >= 10", params![])
             .unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", params![], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(meta_rows, 10, "the rerun must not duplicate bookkeeping");
+        assert_eq!(meta_rows, 11, "the rerun must not duplicate bookkeeping");
         assert!(
             !db.claim_goal_notification(1, 1_767_577_200_000).unwrap(),
             "the claim survives the retry"
+        );
+        assert!(
+            !db.claim_daily_summary(1_767_577_200_000).unwrap(),
+            "the summary claim survives the retry too"
         );
     }
 
@@ -9665,5 +9761,127 @@ mod tests {
             db.claim_goal_notification(1, PERIOD).unwrap(),
             "a reused id claims again"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Daily summaries (roadmap item 37)
+    // -----------------------------------------------------------------
+
+    /// Migration acceptance for roadmap item 37: a database frozen at v10
+    /// — every table the v10 code created, the `goals` rows already
+    /// carrying data, bookkeeping 1–10 — is upgraded in place. Same fixture
+    /// recipe as the v9 test: open a current database, then drop the v11
+    /// table and its bookkeeping row, which is exactly the v10 state.
+    #[test]
+    fn v10_database_is_upgraded_with_daily_summaries() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v10.duckdb");
+
+        // Build a v11 database with data, then roll it back to the v10
+        // state: no `daily_summaries` table, no bookkeeping row 11.
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_activity_entry(&entry(
+                "Code",
+                "2026-01-07T09:00:00Z",
+                "2026-01-07T10:00:00Z",
+                false,
+            ))
+            .unwrap();
+            let goal = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+            assert_eq!(goal.id, 1);
+            drop(db);
+        }
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute("DROP TABLE IF EXISTS daily_summaries", params![])
+                .unwrap();
+            conn.execute("DELETE FROM schema_meta WHERE version >= 11", params![])
+                .unwrap();
+            // The fixture really is v10-shaped now.
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'daily_summaries'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 0, "the fixture must lack the v11 table");
+        }
+
+        // The upgrade: version 11, the entry and the goal untouched, and
+        // the v10 claim machinery still works on the upgraded database.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 11);
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Code");
+        assert_eq!(db.list_goals().unwrap().len(), 1);
+        assert!(
+            db.claim_goal_notification(1, 1_767_577_200_000).unwrap(),
+            "the v10 claim survives the v11 upgrade"
+        );
+        assert!(
+            db.claim_daily_summary(1_767_577_200_000).unwrap(),
+            "the first summary claim fires on the upgraded database"
+        );
+        assert!(!db.claim_daily_summary(1_767_577_200_000).unwrap());
+
+        // Crash retry: bookkeeping row 11 lost but the table present —
+        // the rerun is a no-op DDL and the row lands exactly once.
+        db.conn
+            .execute("DELETE FROM schema_meta WHERE version >= 11", params![])
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 11);
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", params![], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(meta_rows, 11, "the rerun must not duplicate bookkeeping");
+        assert!(
+            !db.claim_daily_summary(1_767_577_200_000).unwrap(),
+            "the claim survives the retry"
+        );
+    }
+
+    /// The dedup heart of item 37: the first claim for a day fires, a
+    /// repeat does not, and each day is an independent key.
+    #[test]
+    fn claim_daily_summary_fires_once_per_day() {
+        let (_dir, db) = test_db();
+
+        // Opaque epoch-ms day anchors: the local-midnight calendar math
+        // that produces them lives in the collector and is tested there.
+        const DAY_A: i64 = 1_767_577_200_000;
+        const DAY_B: i64 = DAY_A + 86_400_000;
+
+        assert!(db.claim_daily_summary(DAY_A).unwrap());
+        assert!(
+            !db.claim_daily_summary(DAY_A).unwrap(),
+            "the same day never summarizes twice"
+        );
+        assert!(
+            db.claim_daily_summary(DAY_B).unwrap(),
+            "the next day claims independently"
+        );
+
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM daily_summaries", params![], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 2, "one row per distinct day claim");
+        let unstamped: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM daily_summaries WHERE notified_at IS NULL",
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unstamped, 0, "every claim is stamped");
     }
 }
