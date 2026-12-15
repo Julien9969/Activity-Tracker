@@ -1901,3 +1901,79 @@ without asking, with the reason.
   need not).
 - **No new dependencies** — the page reuses the Card/Button components and
   the lucide icon set already in use.
+
+## Item 37: daily summary notification and quiet hours (M5)
+
+- **Quiet hours are hardcoded constants, like item 35's break threshold.**
+  `QUIET_HOURS_START = 22`, `QUIET_HOURS_END = 7` (collector.rs) — the window
+  wraps midnight, covering a typical night. The acceptance criterion asks for
+  tested window logic, not a configurable setting, and `Settings` has no field
+  for this; a settings field would drag the settings UI and validation along
+  (same reasoning as item 36's fixed 25/5/15). MANUAL_CHECKS.md documents the
+  temporary-constant-change fast path for testing the suppression live.
+- **Suppression is deferral, not loss.** While quiet, nothing is claimed or
+  consumed: goal notifications and the daily summary share one `if !quiet`
+  gate in `run_collector` (one local-clock read per tick), and the break
+  reminder's `break_reminded_for` key is only recorded when the reminder is
+  actually sent. Whatever was due fires on the first non-quiet tick — a daily
+  summary that matured at midnight lands as a morning recap around 07:00
+  rather than a 00:00 toast, and a break reminder deferred at 21:59 surfaces
+  on the next unpaused tick if the run is still going.
+- **The summary covers yesterday, not "today so far".** The roadmap item is
+  a daily recap, so `daily_summary_due` computes yesterday's local-midnight
+  anchor and the half-open window `[yesterday, today)` via `local_midnight_ms`
+  (DST-tolerant: ambiguous/skipped midnights handled, same helper the
+  calendar aggregates use). Idle time counts, matching the dashboard's
+  "today total" definition — the summary and the dashboard must never
+  disagree about what a day totalled.
+- **Sub-minute skip without claiming.** A day whose recorded total is below
+  `MIN_SUMMARY_TOTAL_MS` (60 000 ms — a full minute) returns `None` *before*
+  any claim is taken. Rounding the display was rejected: `div_ceil` overstates
+  a 45-second day as "1 min", and round-half still renders "0 min" below 30
+  seconds — either way the toast would announce a sub-minute day as if it
+  mattered, and the claim would be spent so a later manual correction never
+  fires. Skipping keeps the claim unspent, so a day whose entries land after
+  midnight (manual corrections, a machine that was only on for 45 seconds)
+  still announces once the total crosses the threshold. The trade-off is one
+  `get_daily_totals` query per tick while the previous day is below the
+  threshold; the query is a single indexed aggregate over a day of rows,
+  negligible next to the sampling insert on the same tick.
+- **The claim is persistent, not in-memory.** `daily_summaries(day_start_ms,
+  notified_at)` (migration v11) mirrors `claim_goal_notification`: count-then-
+  insert under the single DB mutex, claim taken **before** the OS show call so
+  failures are logged, never retried (at-most-once). An in-memory `HashSet`
+  would re-announce the same summary after every app restart; the table
+  survives restarts like the goal claims do. **No retention pruning** — 365
+  rows a year is negligible next to the activity tables, and the claim must
+  outlive any plausible pruning window to stay at-most-once (noted in the
+  `migrate_v11` comment).
+- **`is_quiet_at` / `is_quiet` split for testability.** The pure integer core
+  takes a minute-of-day and the two hour bounds, so tests sweep every one of
+  the 1440 minutes without touching the machine's zone or clock: overnight
+  wrap (quiet at ≥ start or < end), same-day window, and the empty window
+  (`start == end` → never quiet) are each pinned by an exhaustive test. The
+  `DateTime<Local>` adapter is the one-liner `run_collector` calls.
+- **`daily_summary_due` takes `quiet` as an explicit parameter** and reaches
+  the database through the `DailySummaryStore` trait (the same
+  trait-for-testability pattern as item 34's `GoalNotificationStore`): the
+  fake-store tests exercise quiet-defer, sub-minute skip, claim-once, tomorrow-
+  independence and store-failure degradation without a clock or a database,
+  and the real-database test passes `false` explicitly so it stays
+  wall-clock independent. Store failures degrade to a log line, never a
+  panic — the collector must survive a locked or corrupt table like every
+  other DB read.
+- **Wording is pure and pinned.** `summary_day_label` renders the `%b` month
+  abbreviation plus the day number — "Jan 6" — (chrono's zone-independent
+  English abbreviation); the toast is
+  `("Daily summary", "{label}: {duration} recorded.")` via
+  `format_duration_minutes` — the same humanization the dashboard uses.
+- **Rollback-test surgery is part of every new migration.** Because
+  `apply_migrations` reruns migrations with `version > MAX(schema_meta)`,
+  the v8/v9/v10 downgrade tests must delete bookkeeping rows with
+  `WHERE version >= <new>` (and drop the new table) — leaving the newest row
+  in place would keep `MAX` high enough that the migration under test never
+  re-runs. The stale-count sweep (schema_version, meta_rows, table-existence
+  fixtures) runs with every schema change; one missed `("schema_meta", 10)`
+  tuple entry in the v7 upgrade test was caught by the suite, not by grep.
+- **No new dependencies** — the notification reuses the existing Tauri
+  notification builder and the collector's own lock scope.

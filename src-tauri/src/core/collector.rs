@@ -1,7 +1,7 @@
 use crate::database::{Database, DbState};
 use crate::shared::structs::{ActivityEntry, Goal, GoalProgress, Settings};
 use active_win_pos_rs::{get_active_window, ActiveWindow};
-use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone, Timelike, Utc};
 use std::path::PathBuf;
 use system_idle_time::get_idle_time;
 use tokio::time::{interval, Duration};
@@ -638,6 +638,206 @@ fn send_break_notification(app: &AppHandle, entry: &ActivityEntry) {
     }
 }
 
+// ---------------------------------------------------------------------
+// Daily summary and quiet hours (roadmap item 37)
+// ---------------------------------------------------------------------
+
+/// Quiet hours: the local time-of-day window during which the collector
+/// suppresses every proactive notification — goal reached, break
+/// reminder, daily summary. The acceptance criterion asks for tested
+/// window logic, not a configurable setting, and `Settings` has no
+/// field for this — so, like [`BREAK_REMINDER_AFTER`], these are
+/// constants (DECISIONS.md). 22:00 → 07:00 covers a typical night, and
+/// the window wraps midnight, which [`is_quiet_at`] handles.
+///
+/// Suppression is deferral, not loss: while quiet, nothing is claimed
+/// or consumed, so whatever was due fires on the first non-quiet tick.
+/// A daily summary that matured at midnight therefore arrives as a
+/// morning recap around 07:00 rather than a 00:00 toast.
+const QUIET_HOURS_START: u32 = 22;
+const QUIET_HOURS_END: u32 = 7;
+
+/// The pure core of the quiet-hours check: is `minute_of_day`
+/// (0..1440) inside the window from `start_hour` to `end_hour`? The
+/// split from the [`DateTime<Local>`] adapter below lets tests sweep
+/// every minute of the day without depending on the machine's zone.
+///
+/// - `start == end` is an empty window — never quiet.
+/// - `start < end` is a same-day window: quiet on `[start, end)`.
+/// - otherwise the window wraps midnight: quiet at or after `start`,
+///   or before `end`.
+fn is_quiet_at(minute_of_day: i64, start_hour: u32, end_hour: u32) -> bool {
+    let start = i64::from(start_hour) * 60;
+    let end = i64::from(end_hour) * 60;
+    if start == end {
+        return false;
+    }
+    if start < end {
+        (start..end).contains(&minute_of_day)
+    } else {
+        minute_of_day >= start || minute_of_day < end
+    }
+}
+
+/// [`is_quiet_at`] applied to a local time — the one-liner the
+/// collector calls with its per-tick clock.
+fn is_quiet(now: DateTime<Local>, start_hour: u32, end_hour: u32) -> bool {
+    is_quiet_at(
+        i64::from(now.hour()) * 60 + i64::from(now.minute()),
+        start_hour,
+        end_hour,
+    )
+}
+
+/// What the collector should announce for yesterday (roadmap item 37):
+/// the day's local-midnight anchor — the dedup key, opaque epoch-ms
+/// exactly like a goal period anchor — the date label the toast shows,
+/// and the recorded total.
+struct DailySummaryDue {
+    day_start_ms: i64,
+    day_label: String,
+    total_ms: i64,
+}
+
+/// The database operations the daily summary needs — the same
+/// trait-for-testability pattern as [`GoalNotificationStore`], so the
+/// due/defer/claim decision is unit-testable against a fake with no
+/// database and no OS.
+trait DailySummaryStore {
+    /// Total ms recorded on the single day starting at `day_start_ms`
+    /// (idle included — the dashboard "today total" definition), with
+    /// `day_end_ms` the exclusive end of the window.
+    fn daily_total_ms(
+        &self,
+        day_start_ms: i64,
+        day_end_ms: i64,
+    ) -> std::result::Result<i64, Box<dyn std::error::Error>>;
+    /// Claims the day's summary; `true` when the claim is new (notify),
+    /// `false` when it already existed (stay quiet).
+    fn claim_daily_summary(&self, day_start_ms: i64) -> duckdb::Result<bool>;
+}
+
+impl DailySummaryStore for Database {
+    fn daily_total_ms(
+        &self,
+        day_start_ms: i64,
+        day_end_ms: i64,
+    ) -> std::result::Result<i64, Box<dyn std::error::Error>> {
+        Ok(self
+            .get_daily_totals(&[day_start_ms], day_end_ms)?
+            .first()
+            .map(|day| day.total_ms)
+            .unwrap_or(0))
+    }
+    fn claim_daily_summary(&self, day_start_ms: i64) -> duckdb::Result<bool> {
+        Database::claim_daily_summary(self, day_start_ms)
+    }
+}
+
+/// The date label the summary toast shows ("Jan 6") — pure, so the
+/// wording is unit-tested. `%b` is the English month abbreviation
+/// chrono always renders, zone-independent; `day()` is the day of month.
+fn summary_day_label(date: NaiveDate) -> String {
+    format!("{} {}", date.format("%b"), date.day())
+}
+
+/// The smallest recorded total a daily summary will announce. A day
+/// below this — including a genuinely empty one — is skipped
+/// **without claiming**: the toast could never read better than "0 min
+/// recorded" (the body formats whole minutes), and leaving the claim
+/// unspent means a day whose manual entries land later still announces
+/// once the total crosses the threshold.
+const MIN_SUMMARY_TOTAL_MS: i64 = 60_000;
+
+/// Roadmap item 37: the daily summary for **yesterday**, due on this
+/// tick? One decision — quiet gate, day computation, total read,
+/// sub-minute skip, claim — with the clock and the store injected, so
+/// every branch is unit-testable.
+///
+/// Semantics:
+/// - While `quiet`, `None` without touching the store: nothing is
+///   claimed or consumed, and the summary matures to fire on the first
+///   non-quiet tick (deferral, not loss).
+/// - A day whose total is below [`MIN_SUMMARY_TOTAL_MS`] is skipped
+///   **without claiming** — a cheap recheck per tick — so a day whose
+///   manual entries land after midnight still announces once they push
+///   the total above the threshold, and the toast can never read "0 min
+///   recorded".
+/// - The claim is at-most-once and persistent (it survives restarts):
+///   a new claim makes the summary due, an existing one stays quiet.
+/// - Failures degrade to a log line, never a panic.
+fn daily_summary_due(
+    store: &impl DailySummaryStore,
+    now: DateTime<Local>,
+    quiet: bool,
+) -> Option<DailySummaryDue> {
+    if quiet {
+        return None;
+    }
+    let yesterday = now.date_naive() - TimeDelta::days(1);
+    let day_start_ms = local_midnight_ms(yesterday);
+    let day_end_ms = local_midnight_ms(yesterday + TimeDelta::days(1));
+    let total_ms = match store.daily_total_ms(day_start_ms, day_end_ms) {
+        Ok(total) => total,
+        Err(e) => {
+            error!("Error reading the daily total for the summary: {e}");
+            return None;
+        }
+    };
+    if total_ms < MIN_SUMMARY_TOTAL_MS {
+        return None;
+    }
+    match store.claim_daily_summary(day_start_ms) {
+        Ok(true) => Some(DailySummaryDue {
+            day_start_ms,
+            day_label: summary_day_label(yesterday),
+            total_ms,
+        }),
+        Ok(false) => {
+            debug!("Daily summary for day start {day_start_ms} already claimed");
+            None
+        }
+        Err(e) => {
+            error!("Error claiming the daily summary: {e}");
+            None
+        }
+    }
+}
+
+/// The notification text for a daily summary (roadmap item 37) — pure,
+/// so the wording is unit-tested without any OS access.
+fn daily_summary_text(summary: &DailySummaryDue) -> (String, String) {
+    (
+        "Daily summary".to_string(),
+        format!(
+            "{}: {} recorded.",
+            summary.day_label,
+            format_duration_minutes(summary.total_ms / 60_000)
+        ),
+    )
+}
+
+/// Shows one daily summary through the native OS channel (roadmap
+/// item 37), mirroring the goal and break paths: failures are logged
+/// and never retried. At-most-once per day comes from the persistent
+/// claim taken **before** this call, so it survives restarts.
+fn send_daily_summary(app: &AppHandle, summary: &DailySummaryDue) {
+    let (title, body) = daily_summary_text(summary);
+    match app
+        .notification()
+        .builder()
+        .title(title.clone())
+        .body(body.clone())
+        .show()
+    {
+        Ok(()) => info!(
+            "Sent daily summary for day start {}: {title} — {body}",
+            summary.day_start_ms,
+        ),
+        Err(e) => error!("Error showing daily summary notification: {e}"),
+    }
+}
+
 pub async fn run_collector(app: AppHandle) {
     let db = app.state::<DbState>();
     // Roadmap item 9: the same pause state the tray menu toggles.
@@ -683,6 +883,14 @@ pub async fn run_collector(app: AppHandle) {
             continue;
         }
 
+        // Roadmap item 37: quiet hours — one local-clock read per tick,
+        // shared by every proactive notification. While quiet, nothing
+        // is claimed or consumed: due notifications defer to the first
+        // non-quiet tick (a daily summary matured at midnight lands as
+        // a morning recap).
+        let now_local = Local::now();
+        let quiet = is_quiet(now_local, QUIET_HOURS_START, QUIET_HOURS_END);
+
         // Roadmap item 34: goal notifications, checked on every unpaused
         // tick — independently of the tracking toggle (a manual entry can
         // push a goal over) and before sampling (a failed environment read
@@ -691,12 +899,23 @@ pub async fn run_collector(app: AppHandle) {
         // where a notification has to live: the webview may be hidden or
         // throttled. The lock is released before the OS show call; every
         // failure degrades to a log line (see `check_goal_notifications`).
-        let due = {
-            let store = db.lock().unwrap_or_else(|e| e.into_inner());
-            check_goal_notifications(&*store, Local::now)
-        };
-        for notification in due {
-            send_goal_notification(&app, &notification);
+        // Roadmap item 37: the goal check and the daily summary share one
+        // lock scope, and quiet hours suppress both.
+        if !quiet {
+            let (due, daily_summary) = {
+                let store = db.lock().unwrap_or_else(|e| e.into_inner());
+                let due = check_goal_notifications(&*store, || now_local);
+                let daily_summary = daily_summary_due(&*store, now_local, quiet);
+                (due, daily_summary)
+            };
+            for notification in due {
+                send_goal_notification(&app, &notification);
+            }
+            // The summary claim was already taken under the lock; the
+            // OS show call happens outside it (roadmap item 37).
+            if let Some(summary) = daily_summary {
+                send_daily_summary(&app, &summary);
+            }
         }
 
         // Read the configured idle threshold before sampling, so the
@@ -738,8 +957,14 @@ pub async fn run_collector(app: AppHandle) {
             // session definition: same app, same idle/audio state, gaps
             // within tolerance (see `should_extend_session`).
             if let Some(run_start) = break_reminder_due(&entry, Utc::now(), break_reminded_for) {
-                break_reminded_for = Some(run_start);
-                send_break_notification(&app, &entry);
+                // Roadmap item 37: quiet hours defer the reminder —
+                // the key is not recorded, so the same run surfaces
+                // naturally on the first non-quiet tick (unless the
+                // run has ended by then).
+                if !quiet {
+                    break_reminded_for = Some(run_start);
+                    send_break_notification(&app, &entry);
+                }
             }
             send_status(&app, entry);
         }
@@ -848,10 +1073,13 @@ fn is_user_idle(threshold_secs: u64) -> Option<bool> {
 mod tests {
     use super::{
         break_notification_text, break_reminder_due, check_goal_notifications, classify_idle,
-        collect_tick, counts_as_active, format_duration_minutes, is_excluded, is_time_continuous,
+        collect_tick, counts_as_active, daily_summary_due, daily_summary_text,
+        format_duration_minutes, is_excluded, is_quiet, is_quiet_at, is_time_continuous,
         local_calendar_anchors, local_midnight_ms, next_session_end, next_session_start,
-        notification_text, scope_display_name, should_extend_session, ActivityStore,
-        GoalNotificationStore, Sample, BREAK_REMINDER_AFTER, SESSION_GAP_TOLERANCE,
+        notification_text, scope_display_name, should_extend_session, summary_day_label,
+        ActivityStore, DailySummaryDue, DailySummaryStore, GoalNotificationStore, Sample,
+        BREAK_REMINDER_AFTER, MIN_SUMMARY_TOTAL_MS, QUIET_HOURS_END, QUIET_HOURS_START,
+        SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
     use crate::shared::structs::{ActivityEntry, Goal, GoalProgress, Settings};
@@ -859,7 +1087,7 @@ mod tests {
         DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone, Timelike, Utc, Weekday,
     };
     use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
     fn sample(app: &str, is_idle: bool, is_audio_playing: bool) -> ActivityEntry {
@@ -2313,5 +2541,341 @@ mod tests {
         assert!(entry.is_idle);
         assert_eq!(entry.start_time, idle_at);
         assert_eq!(break_reminder_due(&entry, idle_at, key), None);
+    }
+
+    // -----------------------------------------------------------------
+    // Roadmap item 37: daily summary and quiet hours — window logic,
+    // deferral semantics, wording, and the real database. (Delivery to
+    // the OS is manual — see MANUAL_CHECKS.md.)
+    // -----------------------------------------------------------------
+
+    /// A wall-clock local time on a fixed date — for the quiet-hours
+    /// adapter tests, which are about local time-of-day, not instants.
+    /// Safe on any zone: no current zone observes a DST transition on
+    /// 2026-01-07 (northern DST ended in Oct/Nov 2025; the
+    /// southern-hemisphere one runs Oct–Apr, a constant offset in
+    /// January), so `.single()` cannot miss.
+    fn local_wall(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+    }
+
+    #[test]
+    fn quiet_window_wraps_overnight_and_pins_both_boundaries() {
+        // The shipped window: 22:00 → 07:00 local.
+        assert!(!is_quiet(
+            local_wall(2026, 1, 7, 21, 59),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(is_quiet(
+            local_wall(2026, 1, 7, 22, 0),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(is_quiet(
+            local_wall(2026, 1, 7, 23, 59),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(is_quiet(
+            local_wall(2026, 1, 8, 0, 0),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(is_quiet(
+            local_wall(2026, 1, 8, 3, 45),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(is_quiet(
+            local_wall(2026, 1, 8, 6, 59),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(!is_quiet(
+            local_wall(2026, 1, 8, 7, 0),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+        assert!(!is_quiet(
+            local_wall(2026, 1, 8, 12, 30),
+            QUIET_HOURS_START,
+            QUIET_HOURS_END
+        ));
+    }
+
+    #[test]
+    fn quiet_window_logic_sweeps_every_minute_of_day() {
+        // Exhaustive sweep of the pure core: every minute of the day
+        // against the shipped overnight window. Quiet is everything
+        // outside 07:00–21:59 (minute 420 to 1320): 540 quiet minutes.
+        for minute in 0..1440 {
+            let expected = !(420..1320).contains(&minute);
+            assert_eq!(
+                is_quiet_at(minute, QUIET_HOURS_START, QUIET_HOURS_END),
+                expected,
+                "minute {minute} of the day"
+            );
+        }
+        let quiet_minutes: usize = (0..1440)
+            .filter(|m| is_quiet_at(*m, QUIET_HOURS_START, QUIET_HOURS_END))
+            .count();
+        assert_eq!(quiet_minutes, 540, "nine quiet hours a day");
+
+        // A same-day window (09:00 → 17:00) is the half-open range.
+        for minute in 0..1440 {
+            assert_eq!(
+                is_quiet_at(minute, 9, 17),
+                (540..1020).contains(&minute),
+                "minute {minute} of the day"
+            );
+        }
+
+        // An empty window (start == end) is never quiet — the
+        // degenerate case must not swallow the whole day.
+        for minute in 0..1440 {
+            assert!(!is_quiet_at(minute, 12, 12), "minute {minute} of the day");
+        }
+    }
+
+    #[test]
+    fn summary_label_uses_the_short_month_and_day() {
+        assert_eq!(
+            summary_day_label(NaiveDate::from_ymd_opt(2026, 1, 6).unwrap()),
+            "Jan 6"
+        );
+        assert_eq!(
+            summary_day_label(NaiveDate::from_ymd_opt(2026, 3, 24).unwrap()),
+            "Mar 24"
+        );
+        assert_eq!(
+            summary_day_label(NaiveDate::from_ymd_opt(2026, 11, 19).unwrap()),
+            "Nov 19"
+        );
+    }
+
+    /// A fake summary store: totals per day anchor, claims as a set,
+    /// failures on demand — the [`GoalNotificationStore`] pattern.
+    #[derive(Default)]
+    struct FakeDailySummaryStore {
+        totals: RefCell<HashMap<i64, i64>>,
+        claimed: RefCell<HashSet<i64>>,
+        fail_total: bool,
+        fail_claim: bool,
+    }
+
+    impl DailySummaryStore for FakeDailySummaryStore {
+        fn daily_total_ms(
+            &self,
+            day_start_ms: i64,
+            _day_end_ms: i64,
+        ) -> std::result::Result<i64, Box<dyn std::error::Error>> {
+            if self.fail_total {
+                return Err("injected total failure".into());
+            }
+            Ok(*self.totals.borrow().get(&day_start_ms).unwrap_or(&0))
+        }
+
+        fn claim_daily_summary(&self, day_start_ms: i64) -> duckdb::Result<bool> {
+            if self.fail_claim {
+                return Err(injected_failure());
+            }
+            Ok(self.claimed.borrow_mut().insert(day_start_ms))
+        }
+    }
+
+    #[test]
+    fn daily_summary_fires_once_per_completed_day() {
+        let now = local_at(2026, 1, 7, 12, 0);
+        let store = FakeDailySummaryStore::default();
+
+        // Yesterday's anchor — derived from `now` through the same
+        // calendar math the function uses, so the test holds in any
+        // zone (a hardcoded date would break at UTC+13/14, where the
+        // local day of a UTC instant differs).
+        let yesterday = now.date_naive() - TimeDelta::days(1);
+        let day_start = local_midnight_ms(yesterday);
+        store.totals.borrow_mut().insert(day_start, 90 * 60_000);
+
+        let due = daily_summary_due(&store, now, false).unwrap();
+        assert_eq!(due.day_start_ms, day_start);
+        assert_eq!(due.day_label, summary_day_label(yesterday));
+        assert_eq!(due.total_ms, 90 * 60_000);
+
+        // Every later tick: claimed, so quiet.
+        assert!(daily_summary_due(&store, now, false).is_none());
+        assert!(daily_summary_due(&store, now + TimeDelta::hours(6), false).is_none());
+
+        // The next day is an independent key.
+        let tomorrow = local_at(2026, 1, 8, 9, 0);
+        let next_yesterday = tomorrow.date_naive() - TimeDelta::days(1);
+        let next_start = local_midnight_ms(next_yesterday);
+        store.totals.borrow_mut().insert(next_start, 45 * 60_000);
+        let due = daily_summary_due(&store, tomorrow, false).unwrap();
+        assert_eq!(due.day_start_ms, next_start);
+        assert_eq!(due.day_label, summary_day_label(next_yesterday));
+    }
+
+    #[test]
+    fn daily_summary_skips_empty_days_without_claiming() {
+        let now = local_at(2026, 1, 7, 12, 0);
+        let store = FakeDailySummaryStore::default();
+
+        // No time recorded yesterday: nothing due, and — crucially —
+        // nothing claimed, so a later manual entry can still announce.
+        assert!(daily_summary_due(&store, now, false).is_none());
+        assert!(store.claimed.borrow().is_empty());
+
+        let yesterday = now.date_naive() - TimeDelta::days(1);
+        let day_start = local_midnight_ms(yesterday);
+
+        // 45 seconds: below the whole minute the toast can express —
+        // still skipped without claiming, so a later correction
+        // announces instead of a "0 min recorded" toast.
+        store.totals.borrow_mut().insert(day_start, 45_000);
+        assert!(daily_summary_due(&store, now, false).is_none());
+        assert!(store.claimed.borrow().is_empty());
+
+        // A full minute — the threshold itself — lands: now due, once.
+        store
+            .totals
+            .borrow_mut()
+            .insert(day_start, MIN_SUMMARY_TOTAL_MS);
+        assert!(daily_summary_due(&store, now, false).is_some());
+        assert!(daily_summary_due(&store, now, false).is_none());
+    }
+
+    #[test]
+    fn quiet_hours_defer_the_summary_without_consuming_it() {
+        let now = local_at(2026, 1, 7, 12, 0);
+        let store = FakeDailySummaryStore::default();
+        let yesterday = now.date_naive() - TimeDelta::days(1);
+        store
+            .totals
+            .borrow_mut()
+            .insert(local_midnight_ms(yesterday), 2 * 3_600_000);
+
+        // Quiet: deferred — nothing claimed, nothing consumed.
+        assert!(daily_summary_due(&store, now, true).is_none());
+        assert!(store.claimed.borrow().is_empty());
+
+        // The first non-quiet tick: the very same summary fires.
+        let due = daily_summary_due(&store, now, false).unwrap();
+        assert_eq!(due.total_ms, 2 * 3_600_000);
+        assert_eq!(due.day_label, summary_day_label(yesterday));
+    }
+
+    #[test]
+    fn daily_summary_degrades_on_store_failures() {
+        let now = local_at(2026, 1, 7, 12, 0);
+
+        // A failing total read: nothing due, nothing claimed.
+        let store = FakeDailySummaryStore {
+            fail_total: true,
+            ..Default::default()
+        };
+        assert!(daily_summary_due(&store, now, false).is_none());
+        assert!(store.claimed.borrow().is_empty());
+
+        // A failing claim also degrades — and claims nothing.
+        let store = FakeDailySummaryStore {
+            fail_claim: true,
+            ..Default::default()
+        };
+        let yesterday = now.date_naive() - TimeDelta::days(1);
+        store
+            .totals
+            .borrow_mut()
+            .insert(local_midnight_ms(yesterday), 60 * 60_000);
+        assert!(daily_summary_due(&store, now, false).is_none());
+
+        // Cleared: the summary fires on a healthy store.
+        let store = FakeDailySummaryStore::default();
+        store
+            .totals
+            .borrow_mut()
+            .insert(local_midnight_ms(yesterday), 60 * 60_000);
+        assert!(daily_summary_due(&store, now, false).is_some());
+    }
+
+    #[test]
+    fn daily_summary_wording() {
+        let summary = DailySummaryDue {
+            day_start_ms: 0,
+            day_label: "Jan 6".to_string(),
+            total_ms: 90 * 60_000,
+        };
+        let (title, body) = daily_summary_text(&summary);
+        assert_eq!(title, "Daily summary");
+        assert_eq!(body, "Jan 6: 1 h 30 min recorded.");
+
+        let summary = DailySummaryDue {
+            day_start_ms: 0,
+            day_label: "Mar 24".to_string(),
+            total_ms: 45 * 60_000,
+        };
+        let (_, body) = daily_summary_text(&summary);
+        assert_eq!(body, "Mar 24: 45 min recorded.");
+    }
+
+    /// Roadmap item 37 end-to-end against a real database: yesterday's
+    /// tracked time is the summary's total — today's is excluded by the
+    /// window — and the claim dedups every later tick. (Delivery to the
+    /// OS is manual — see MANUAL_CHECKS.md.)
+    #[test]
+    fn real_database_triggers_the_daily_summary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("summary.duckdb")).unwrap();
+        let now = Local::now();
+
+        // Two hours of active "Code" yesterday, one hour today. The
+        // entries start at local midnight and may end after "now" —
+        // harmless: the summary window is the day, not the clock, so
+        // the sessions count in full at any hour.
+        let midnight_today = Local
+            .timestamp_millis_opt(local_midnight_ms(now.date_naive()))
+            .single()
+            .unwrap();
+        let yesterday = now.date_naive() - TimeDelta::days(1);
+        let midnight_yesterday = Local
+            .timestamp_millis_opt(local_midnight_ms(yesterday))
+            .single()
+            .unwrap();
+        db.insert_activity_entry(&ActivityEntry {
+            start_time: midnight_yesterday.with_timezone(&Utc),
+            end_time: midnight_yesterday.with_timezone(&Utc) + TimeDelta::hours(2),
+            title: "Code title".to_string(),
+            process_path: PathBuf::from("C:\\Code\\Code.exe"),
+            app_name: "Code".to_string(),
+            is_idle: false,
+            is_audio_playing: false,
+        })
+        .unwrap();
+        db.insert_activity_entry(&ActivityEntry {
+            start_time: midnight_today.with_timezone(&Utc),
+            end_time: midnight_today.with_timezone(&Utc) + TimeDelta::hours(1),
+            title: "Code title".to_string(),
+            process_path: PathBuf::from("C:\\Code\\Code.exe"),
+            app_name: "Code".to_string(),
+            is_idle: false,
+            is_audio_playing: false,
+        })
+        .unwrap();
+
+        // `quiet = false` explicitly: the real database does not care
+        // about the machine's wall clock, and the gate itself is
+        // unit-tested above.
+        let due = daily_summary_due(&db, now, false).unwrap();
+        assert_eq!(due.total_ms, 2 * 3_600_000, "yesterday's two hours only");
+        assert_eq!(due.day_label, summary_day_label(yesterday));
+
+        // Every later tick: claimed, so quiet.
+        assert!(daily_summary_due(&db, now, false).is_none());
     }
 }

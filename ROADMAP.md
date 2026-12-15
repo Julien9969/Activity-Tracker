@@ -93,7 +93,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: continuous-activity/break scheduling logic is unit-tested; reminder delivery is in `MANUAL_CHECKS.md`.
 - [x] 36. Focus sessions and Pomodoro timer, with a warning when a distracting app is opened
   - Accept: session/timer state machine is unit-tested; the distracting-app warning fires per category productivity level (test); UI is E2E-tested with mocked IPC.
-- [ ] 37. Daily summary notification, with quiet hours
+- [x] 37. Daily summary notification, with quiet hours
   - Accept: quiet-hours window logic is unit-tested (including overnight windows); delivery is in `MANUAL_CHECKS.md`.
 
 ## M6. Desktop polish
