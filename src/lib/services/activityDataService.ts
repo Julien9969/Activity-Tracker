@@ -632,6 +632,26 @@ export const categories = writable<Category[]>([]);
 export const categoriesLoading = writable(true);
 export const categoriesError = writable("");
 
+/**
+ * Mirrors the Rust `CategorizationRule` (camelCase over IPC, roadmap
+ * item 17): one app-matching rule with a priority (lowest first, ties by
+ * id — the backend's list order), three substring patterns (app name,
+ * process path, window title; at least one must be non-empty) and the
+ * category id matches route to.
+ */
+export type CategorizationRule = {
+    id: number;
+    priority: number;
+    appPattern: string;
+    processPattern: string;
+    titlePattern: string;
+    categoryId: number;
+};
+
+export const categorizationRules = writable<CategorizationRule[]>([]);
+export const categorizationRulesLoading = writable(true);
+export const categorizationRulesError = writable("");
+
 // Per-app and per-category detail pages (roadmap item 28) are fixed to
 // the same trailing 30 calendar days window as trends and reuse its
 // session shape; each page keeps its own stores and failure mode, like
@@ -727,6 +747,7 @@ export function topGroups(
 let appDetailRequestId = 0;
 let categoryDetailRequestId = 0;
 let categoriesRequestId = 0;
+let categorizationRulesRequestId = 0;
 let searchRequestId = 0;
 
 export async function refreshCategories(): Promise<void> {
@@ -745,6 +766,32 @@ export async function refreshCategories(): Promise<void> {
         categoriesError.set(String(err));
     } finally {
         if (requestId === categoriesRequestId) categoriesLoading.set(false);
+    }
+}
+
+/**
+ * Loads the categorization rules (roadmap item 49) in the backend's
+ * matching order — lowest priority first, ties by id — into the rules
+ * store, with the same stale-response guard as every other read.
+ */
+export async function refreshCategorizationRules(): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const requestId = ++categorizationRulesRequestId;
+    categorizationRulesLoading.set(true);
+    categorizationRulesError.set("");
+
+    try {
+        const all =
+            await invoke<CategorizationRule[]>("get_categorization_rules");
+        if (requestId !== categorizationRulesRequestId) return;
+        categorizationRules.set(all);
+    } catch (err) {
+        if (requestId !== categorizationRulesRequestId) return;
+        categorizationRulesError.set(String(err));
+    } finally {
+        if (requestId === categorizationRulesRequestId)
+            categorizationRulesLoading.set(false);
     }
 }
 
@@ -990,4 +1037,90 @@ export async function refreshCurrentActivity(): Promise<void> {
     } catch (err) {
         currentActivityError.set(String(err));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Roadmap item 49: the write side of custom app groups. The management
+// page owns the status messages; these wrappers only cross IPC and let
+// backend validation errors (duplicate or reserved name, unknown
+// productivity level, missing category, all patterns blank) propagate as
+// rejections carrying the backend's message — the same friendly strings
+// the temp-DB tests pin.
+// ---------------------------------------------------------------------------
+
+/** Creates a category; resolves with the row the backend stored. */
+export async function createCategory(
+    name: string,
+    color: string,
+    productivityLevel: string
+): Promise<Category> {
+    return invoke<Category>("create_category", {
+        name,
+        color,
+        productivityLevel,
+    });
+}
+
+/** Renames a category and changes its colour and productivity level. */
+export async function updateCategory(
+    id: number,
+    name: string,
+    color: string,
+    productivityLevel: string
+): Promise<void> {
+    await invoke("update_category", {
+        id,
+        name,
+        color,
+        productivityLevel,
+    });
+}
+
+/**
+ * Deletes a category. The backend drops the rules that routed to it and
+ * unlinks the activity rows (they stay recorded, just uncategorised), so
+ * callers refresh both stores after a success.
+ */
+export async function deleteCategory(id: number): Promise<void> {
+    await invoke("delete_category", { id });
+}
+
+/** The fields a rule create/update carries (Tauri maps them to snake_case). */
+export type CategorizationRuleInput = {
+    priority: number;
+    appPattern: string;
+    processPattern: string;
+    titlePattern: string;
+    categoryId: number;
+};
+
+/** Creates a rule; resolves with the row the backend stored. */
+export async function createCategorizationRule(
+    rule: CategorizationRuleInput
+): Promise<CategorizationRule> {
+    return invoke<CategorizationRule>("create_categorization_rule", {
+        ...rule,
+    });
+}
+
+/** Updates a rule in place. */
+export async function updateCategorizationRule(
+    id: number,
+    rule: CategorizationRuleInput
+): Promise<void> {
+    await invoke("update_categorization_rule", { id, ...rule });
+}
+
+/** Deletes a rule. Entries keep the category it already gave them. */
+export async function deleteCategorizationRule(id: number): Promise<void> {
+    await invoke("delete_categorization_rule", { id });
+}
+
+/**
+ * Re-applies every rule to all existing activity rows and resolves with
+ * the number of rows whose category changed (roadmap item 17's backfill,
+ * surfaced in the UI). Idempotent.
+ */
+export async function backfillCategorization(): Promise<number> {
+    return invoke<number>("backfill_categorization");
 }

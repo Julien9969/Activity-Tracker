@@ -8,6 +8,7 @@ import {
   appDetailError,
   appDetailLoading,
   appDetailSessions,
+  backfillCategorization,
   bucketByDay,
   bucketByDayOfWeek,
   bucketByHour,
@@ -16,12 +17,17 @@ import {
   categories,
   categoriesError,
   categoriesLoading,
+  categorizationRules,
+  categorizationRulesError,
+  categorizationRulesLoading,
   categoryDetailError,
   categoryDetailLoading,
   categoryDetailSessions,
   CHART_COLORS,
   chartData,
   countAppSwitches,
+  createCategorizationRule,
+  createCategory,
   currentActivity,
   currentActivityError,
   dailyTotals,
@@ -29,6 +35,8 @@ import {
   dashboardError,
   dashboardLoading,
   dayStartsInWindow,
+  deleteCategorizationRule,
+  deleteCategory,
   error,
   isLoading,
   monthWindowMs,
@@ -38,6 +46,7 @@ import {
   refreshCalendar,
   refreshCategories,
   refreshCategoryDetail,
+  refreshCategorizationRules,
   refreshCurrentActivity,
   refreshDashboard,
   refreshData,
@@ -63,6 +72,8 @@ import {
   trendsLoading,
   trendsSessions,
   trendsWindowMs,
+  updateCategorizationRule,
+  updateCategory,
   weeklyError,
   weeklyLoading,
   weeklyReport,
@@ -1726,5 +1737,213 @@ describe("refreshCurrentActivity", () => {
     await refreshCurrentActivity();
 
     expect(get(currentActivityError)).toContain("db exploded");
+  });
+});
+
+describe("refreshCategorizationRules", () => {
+  const rule = (id: number): import("./activityDataService").CategorizationRule => ({
+    id,
+    priority: 100,
+    appPattern: "test",
+    processPattern: "",
+    titlePattern: "",
+    categoryId: 1,
+  });
+
+  it("loads rules from the backend", async () => {
+    const calls: string[] = [];
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      return [rule(1), rule(2)];
+    });
+
+    await refreshCategorizationRules();
+
+    expect(calls).toEqual(["get_categorization_rules"]);
+    const rules = get(categorizationRules);
+    expect(rules).toHaveLength(2);
+    expect(rules[0].id).toBe(1);
+    expect(rules[1].id).toBe(2);
+    expect(get(categorizationRulesError)).toBe("");
+  });
+
+  it("surfaces backend failures in the rules error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshCategorizationRules();
+
+    expect(get(categorizationRulesError)).toContain("db exploded");
+    expect(get(categorizationRulesLoading)).toBe(false);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    const fresh = [rule(10)];
+    let resolveStale!: (rules: import("./activityDataService").CategorizationRule[]) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return fresh;
+    });
+
+    const first = refreshCategorizationRules();
+    const second = refreshCategorizationRules();
+
+    await second;
+    expect(get(categorizationRules)).toEqual(fresh);
+
+    resolveStale([rule(99)]);
+    await first;
+
+    expect(get(categorizationRules)).toEqual(fresh);
+    expect(calls).toBe(2);
+  });
+});
+
+describe("category and rule write wrappers", () => {
+  it("createCategory invokes the backend with the right args", async () => {
+    const calls: { cmd: string; args: any }[] = [];
+    const created: import("./activityDataService").Category = {
+      id: 42,
+      name: "Test",
+      color: "#ff0000",
+      productivityLevel: "neutral",
+    };
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      return created;
+    });
+
+    const result = await createCategory("Test", "#ff0000", "neutral");
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("create_category");
+    expect(calls[0].args).toEqual({
+      name: "Test",
+      color: "#ff0000",
+      productivityLevel: "neutral",
+    });
+    expect(result).toEqual(created);
+  });
+
+  it("updateCategory invokes the backend with the right args", async () => {
+    const calls: { cmd: string; args: any }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+    });
+
+    await updateCategory(42, "Updated", "#00ff00", "productive");
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("update_category");
+    expect(calls[0].args).toEqual({
+      id: 42,
+      name: "Updated",
+      color: "#00ff00",
+      productivityLevel: "productive",
+    });
+  });
+
+  it("deleteCategory invokes the backend with the id", async () => {
+    const calls: { cmd: string; args: any }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+    });
+
+    await deleteCategory(42);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("delete_category");
+    expect(calls[0].args).toEqual({ id: 42 });
+  });
+
+  it("createCategorizationRule invokes the backend with the rule input", async () => {
+    const calls: { cmd: string; args: any }[] = [];
+    const created: import("./activityDataService").CategorizationRule = {
+      id: 99,
+      priority: 50,
+      appPattern: "Firefox",
+      processPattern: "",
+      titlePattern: "",
+      categoryId: 1,
+    };
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      return created;
+    });
+
+    const input: import("./activityDataService").CategorizationRuleInput = {
+      priority: 50,
+      appPattern: "Firefox",
+      processPattern: "",
+      titlePattern: "",
+      categoryId: 1,
+    };
+    const result = await createCategorizationRule(input);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("create_categorization_rule");
+    expect(calls[0].args).toEqual(input);
+    expect(result).toEqual(created);
+  });
+
+  it("updateCategorizationRule invokes the backend with id and rule", async () => {
+    const calls: { cmd: string; args: any }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+    });
+
+    const input: import("./activityDataService").CategorizationRuleInput = {
+      priority: 75,
+      appPattern: "Chrome",
+      processPattern: "chrome.exe",
+      titlePattern: "",
+      categoryId: 2,
+    };
+    await updateCategorizationRule(99, input);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("update_categorization_rule");
+    expect(calls[0].args).toEqual({ id: 99, ...input });
+  });
+
+  it("deleteCategorizationRule invokes the backend with the id", async () => {
+    const calls: { cmd: string; args: any }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+    });
+
+    await deleteCategorizationRule(99);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("delete_categorization_rule");
+    expect(calls[0].args).toEqual({ id: 99 });
+  });
+
+  it("backfillCategorization invokes the backend and returns the count", async () => {
+    const calls: string[] = [];
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      return 15;
+    });
+
+    const count = await backfillCategorization();
+
+    expect(calls).toEqual(["backfill_categorization"]);
+    expect(count).toBe(15);
+  });
+
+  it("backfillCategorization surfaces backend errors", async () => {
+    mockIPC(() => {
+      throw new Error("constraint violation");
+    });
+
+    await expect(backfillCategorization()).rejects.toThrow("constraint violation");
   });
 });
