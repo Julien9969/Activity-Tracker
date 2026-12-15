@@ -1596,3 +1596,91 @@ without asking, with the reason.
   `delete_category` cleanup (which matches the canonical `id.to_string()`)
   would miss. Matching against recorded `app_name` stays an exact
   (case-sensitive) equality when item 33 lands.
+
+## Item 33: goal progress, history and streaks (M5)
+
+- **Migration v9 adds `goals.created_at` with a two-step nullable + UPDATE
+  backfill** — the shape migration v5 (item 18) already settled on, now for
+  a harder reason: on this DuckDB build `ADD COLUMN ... NOT NULL` is a
+  parser error ("Adding columns with constraints not yet supported"), and
+  `ADD COLUMN ... DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')` — which
+  works in `CREATE TABLE` — crashes the process with an uncatchable C++
+  exception (0xc0000409, "Rust cannot catch foreign exceptions"). Probed
+  empirically with one connection per variant (a parser error poisons the
+  connection); bare `DEFAULT CURRENT_TIMESTAMP` is accepted by `ALTER` but
+  the TIMESTAMPTZ→TIMESTAMP default is shape-dependent enough to distrust
+  (the `CREATE TABLE` probe measured local wall time, +1 h on a Paris
+  winter machine). So v9 adds the column nullable, backfills with
+  `Utc::now()` bound from Rust, and guards with `WHERE created_at IS NULL`
+  — retried migrations never clobber a real creation moment. The
+  bookkeeping row lands last. `create_goal` binds `Utc::now()` itself;
+  `update_goal` never touches `created_at` (the creation moment is a fact,
+  not an editable field).
+- **Streak semantics** (pure `period_counts`/`current_streak`, unit-tested
+  without a database): a period counts when it *met* a `"min"` target or
+  stayed *under* a `"max"` limit (hitting the limit exactly reaches it, so
+  it does not count for `"max"`). Grace: an in-progress period that has not
+  counted yet neither extends nor breaks the streak — it holds at the run
+  of counting past periods and joins once it counts. A **completed** period
+  that missed resets the streak to 0. The walk stops at the first
+  non-counting period **and** at `created_at`: periods that ended at or
+  before creation never counted toward the goal, which is what keeps a
+  `"max"` goal's streak from inflating over quiet pre-creation days that
+  look identical to kept limits (both directions pinned by tests). The
+  period straddling creation counts with all its recorded minutes —
+  `created_at` only caps how far back the walk goes.
+- **The client owns the calendar; the backend validates containment.**
+  `day_start_ms`, `week_start_ms` and `now_ms` arrive from the frontend
+  (the same Monday-first anchors the weekly report uses); the backend only
+  checks that the week contains the day and that `now` sits inside the day,
+  and errors otherwise — one call can then answer for both goal kinds
+  without the backend reimplementing timezone math. The walk steps back in
+  fixed `DAY_MS`/`WEEK_MS`, which is DST-approximate by design: per-period
+  calendar math is deliberately not the backend's. An unknown `period`
+  value (hand-edited DB only) falls back to the day window instead of
+  failing.
+- **Corrupt goals degrade, never fail.** A category scope that does not
+  parse, a scope type outside the constants, or a bad period contribute
+  **0 minutes** with a `debug!` log; one hand-edited row cannot take the
+  whole progress/streak list down. Scope matching is exact: app goals by
+  full case-sensitive `app_name` equality (the value the collector
+  records), category goals by `category_id` (rename-proof). Tracked time
+  uses the same clipping SQL as `get_grouped_entry` and the same
+  `is_idle = 0 OR is_audio_playing = 1` predicate as `category_breakdown`
+  — idle time counts only while audio plays.
+- **History is per-day points in the caller's order, for both kinds.** A
+  week goal's history is its week's days broken out per day (the caller
+  passes the day starts it wants); an empty `day_starts` returns an empty
+  vec; a missing id is `QueryReturnedNoRows` → "Goal {id} does not exist".
+- **The v8→v9 upgrade test rolls back rather than hand-building.** It
+  creates a fresh v9 database, then `ALTER TABLE goals DROP COLUMN
+  created_at` + deletes the v9 `schema_meta` row to recover the exact v8
+  shape, and reopens. The backfilled timestamps must land inside a
+  `[before, after]` window captured around the reopen (±300 s slack for
+  slow machines) — which is also what would catch any local-time backfill
+  (+1 h ≫ the window). The test additionally deletes the v9 bookkeeping
+  row a second time with the column still present, proving the migration
+  retries cleanly.
+- **Review hardening (post-review fixes, same commit).** Three guards the
+  review round asked for, all turning hand-crafted-IPC extremes into
+  friendly errors or bounded work instead of hangs/wrong answers:
+  (1) `get_goal_streaks` now checks `now_ms` inside the **week** too —
+  day-containment does not imply it (a late-Sunday `day_start_ms` lets
+  `now_ms` run past `week_start + 7 d`, and week goals would then be
+  measured against a *completed* week, resetting every streak).
+  (2) A NULL `created_at` (hand-edited DB only) is read as `Option` and
+  degrades the walk to the current period alone — same
+  degrade-don't-fail contract as the corrupt-scope paths; an absurdly
+  ancient `created_at` is cut off at `MAX_STREAK_PERIODS = 1_000`
+  (~2.7 years of days / ~19 of weeks) so the capped walk can never hold
+  the global mutex for millions of queries. The cap never truncates a
+  legitimate streak: it would take an unbroken ~2.7-year daily streak,
+  and the app is younger than the cap at any point on this roadmap's
+  horizon. The corrupt-goal test pins the degrade by value (NULL-created
+  goal → 0; ancient max goal → 1 + cap). (3) All three public functions
+  range-guard client anchors at ±9e15 ms (~±285,000 years) — a factor of
+  ~1000 of `i64` headroom for every `anchor + DAY_MS`/`+ WEEK_MS`/
+  `cursor - period_len` step, while no legitimate anchor (current era
+  ~1.8e12) comes within a factor of ~5,000. The progress test now also
+  pins the documented id order (`list_goals` → `ORDER BY id`, progress
+  keeps it).

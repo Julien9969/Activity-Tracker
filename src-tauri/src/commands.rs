@@ -10,8 +10,9 @@ use crate::core::export::{
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, Goal, GroupedEntry,
-    IconEntry, Project, Settings, Tag, TimelineSession, TrendSession, WeeklyReport,
+    ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, Goal,
+    GoalHistoryPoint, GoalProgress, GoalStreak, GroupedEntry, IconEntry, Project, Settings, Tag,
+    TimelineSession, TrendSession, WeeklyReport,
 };
 
 #[tauri::command]
@@ -864,6 +865,66 @@ pub async fn delete_goal(db: State<'_, DbState>, id: i64) -> Result<(), String> 
 /// the database layer.
 fn goal_error(id: i64, action: &str, e: Box<dyn std::error::Error>) -> String {
     entity_error("Goal", id, action, e)
+}
+
+/// Roadmap item 33: the progress of every goal against its current period
+/// (today for `"day"` goals, this week for `"week"` goals). The caller
+/// computes the calendar anchors from *local* midnight / Monday boundaries
+/// and passes epoch milliseconds, exactly like [`get_dashboard_summary`] —
+/// the backend never derives calendar days itself. `day_start_ms` must lie
+/// inside `[week_start_ms, week_start_ms + 7 days)`.
+#[tauri::command]
+pub async fn get_goal_progress(
+    db: State<'_, DbState>,
+    day_start_ms: i64,
+    week_start_ms: i64,
+) -> Result<Vec<GoalProgress>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_goal_progress(day_start_ms, week_start_ms)
+        .map_err(|e| format!("Error loading goal progress: {e}"))
+}
+
+/// Roadmap item 33: one history point per requested day for a single goal —
+/// the tracked milliseconds inside that goal's scope, always per-day even
+/// for `"week"` goals (the daily contributions of the week). The day starts
+/// are the caller's, in the order the caller wants them back (like the
+/// weekly report's day starts). A missing goal fails with
+/// "Goal {id} does not exist".
+#[tauri::command]
+pub async fn get_goal_history(
+    db: State<'_, DbState>,
+    id: i64,
+    day_starts: Vec<i64>,
+) -> Result<Vec<GoalHistoryPoint>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_goal_history(id, &day_starts)
+        .map_err(|e| goal_error(id, "loading", e))
+}
+
+/// Roadmap item 33: the current streak of every goal. Besides the progress
+/// windows, `now_ms` anchors "the present" — it must lie inside
+/// `[day_start_ms, day_start_ms + 24 h)` **and** inside
+/// `[week_start_ms, week_start_ms + 7 d)`; the second bound is checked
+/// explicitly, because a late-Sunday `day_start_ms` does not imply it (a
+/// `now_ms` past the week's end would otherwise measure week goals
+/// against a completed week and reset every streak). A streak counts
+/// consecutive periods that met the goal; an in-progress period that has
+/// not counted yet neither extends nor breaks it (it can still count),
+/// while a completed period that missed the target resets the streak to
+/// zero.
+#[tauri::command]
+pub async fn get_goal_streaks(
+    db: State<'_, DbState>,
+    day_start_ms: i64,
+    week_start_ms: i64,
+    now_ms: i64,
+) -> Result<Vec<GoalStreak>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_goal_streaks(day_start_ms, week_start_ms, now_ms)
+        .map_err(|e| format!("Error loading goal streaks: {e}"))
 }
 
 /// Maps a CRUD error for any entity to a readable message: a missing id

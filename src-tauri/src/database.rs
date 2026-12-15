@@ -7,8 +7,9 @@ pub mod trends;
 
 use crate::core::categorize;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DashboardSummary, Goal, GroupedEntry, Project,
-    Settings, Tag, GOAL_KINDS, GOAL_PERIODS, GOAL_SCOPE_TYPES, PRODUCTIVITY_LEVELS,
+    ActivityEntry, CategorizationRule, Category, DashboardSummary, Goal, GoalHistoryPoint,
+    GoalProgress, GoalStreak, GroupedEntry, Project, Settings, Tag, GOAL_KINDS, GOAL_PERIODS,
+    GOAL_SCOPE_TYPES, PRODUCTIVITY_LEVELS,
 };
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
@@ -76,6 +77,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 8,
         apply: migrate_v8,
+    },
+    Migration {
+        version: 9,
+        apply: migrate_v9,
     },
 ];
 
@@ -379,6 +384,44 @@ fn migrate_v8(conn: &Connection) -> Result<()> {
         params![],
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (8)", params![])?;
+    Ok(())
+}
+
+/// v9 adds `goals.created_at` (roadmap item 33): the moment the goal was
+/// created. Streak walk-back stops at this timestamp — without it, every
+/// period before creation would count toward a streak: for a `"max"` goal a
+/// quiet pre-creation day is indistinguishable from a kept limit, so the
+/// streak would inflate without bound. Existing goals are backfilled with
+/// the migration's own timestamp — the only honest value for a creation
+/// moment nobody recorded. Bookkeeping row lands last, so a crash between
+/// the steps retries safely (the `WHERE created_at IS NULL` guard makes the
+/// backfill idempotent too).
+///
+/// The backfill is a two-step shape on purpose — the same one migration v5
+/// (item 18) settled on, because `ADD COLUMN` on this DuckDB build cannot
+/// carry a trustworthy default: a `NOT NULL` constraint is rejected outright
+/// ("Adding columns with constraints not yet supported"), and a parenthesized
+/// `DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')` — which works fine in
+/// `CREATE TABLE` — instead crashes the process with an uncatchable C++
+/// exception (verified empirically; this is what v9 originally tried). A
+/// bare `DEFAULT CURRENT_TIMESTAMP` is accepted by `ALTER`, but a
+/// TIMESTAMPTZ default cast into a TIMESTAMP column is shape-dependent
+/// enough to distrust (the `CREATE TABLE` probe measured the machine's
+/// **local** wall time, +1 h on a Paris winter machine), which would
+/// silently break the crate-wide "naive TIMESTAMP means UTC" convention.
+/// So: add the column nullable, then bind `Utc::now()` from Rust — the same
+/// instant `create_goal` binds — which is explicit, deterministic and
+/// idempotent via the `WHERE created_at IS NULL` guard.
+fn migrate_v9(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "ALTER TABLE goals ADD COLUMN IF NOT EXISTS created_at TIMESTAMP",
+        params![],
+    )?;
+    conn.execute(
+        "UPDATE goals SET created_at = ?1 WHERE created_at IS NULL",
+        params![Utc::now()],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (9)", params![])?;
     Ok(())
 }
 
@@ -1200,16 +1243,24 @@ impl Database {
                 .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM goals", [], |row| {
                     row.get(0)
                 })?;
+        // `created_at` is bound explicitly rather than left to the column
+        // DEFAULT: `Utc::now()` is the same UTC instant the rest of the
+        // crate stores, and the value is then fixed at insert time — the
+        // streak walk-back (roadmap item 33) depends on it being the moment
+        // the goal came into existence, not a re-evaluation at read time.
+        // [`Self::update_goal`] never touches the column, so an edit keeps
+        // the original creation moment.
         self.conn.execute(
-            "INSERT INTO goals (id, kind, scope_type, scope_value, period, target_minutes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO goals (id, kind, scope_type, scope_value, period, target_minutes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 next_id,
                 kind,
                 scope_type,
                 scope_value,
                 period,
-                target_minutes
+                target_minutes,
+                Utc::now()
             ],
         )?;
         info!(
@@ -1280,6 +1331,416 @@ impl Database {
         self.conn
             .query_row("SELECT 1 FROM goals WHERE id = ?1", params![id], |_| Ok(()))?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Goal progress, history and streaks (roadmap item 33)
+    // -----------------------------------------------------------------
+
+    /// The fixed lengths of the two goal periods, in milliseconds. The
+    /// calendar *anchors* (which midnight starts today, which Monday starts
+    /// the week) are computed by the client and passed in — exactly like the
+    /// weekly report's client-computed day starts — so only the *lengths*
+    /// are backend constants. Day goals always span 24 h of absolute time:
+    /// a DST-shortened or stretched local day would make "one day of goal
+    /// time" mean different amounts on different days.
+    const DAY_MS: i64 = 86_400_000;
+    const WEEK_MS: i64 = 7 * 86_400_000;
+
+    /// How far back the streak walk in [`Self::goal_streak`] may go: 1,000
+    /// periods — ~2.7 years of days, ~19 years of weeks. Each step is a
+    /// query under the global mutex, so an absurdly ancient `created_at`
+    /// (only reachable through a hand-edited database — the app stamps
+    /// real ones, and the table cannot predate the install) must not be
+    /// able to hold the walk for millions of steps. No legitimate streak
+    /// comes near the cap: it would take an unbroken ~2.7-year daily
+    /// streak, and the app is younger than the cap at any point on this
+    /// roadmap's horizon.
+    const MAX_STREAK_PERIODS: i64 = 1_000;
+
+    /// Whether one period counts toward a goal's streak: a `"min"` goal
+    /// counts periods that **met** the target (`minutes_ms >= target_ms`),
+    /// a `"max"` goal counts periods that stayed **under** the limit
+    /// (`minutes_ms < target_ms`). Spending exactly the limit *hits* the
+    /// target, so for a `"max"` goal that period does not count.
+    fn period_counts(kind: &str, minutes_ms: i64, target_ms: i64) -> bool {
+        if kind == "min" {
+            minutes_ms >= target_ms
+        } else {
+            minutes_ms < target_ms
+        }
+    }
+
+    /// Pure streak counter (roadmap item 33) — the whole counting rule in
+    /// one place, so it can be unit-tested on synthetic data without a
+    /// database. `current_counts` / `current_complete` describe the period
+    /// containing `now`; `past_counts` holds earlier periods, newest first,
+    /// and is always a run of `true`s (the walk in [`Self::goal_streak`]
+    /// stops at the first period that did not count).
+    ///
+    /// The grace rule: an **in-progress** period that has not counted yet
+    /// neither adds to the streak nor breaks it — the period is not over,
+    /// so it can still count. A **completed** period that did not count
+    /// breaks the streak and resets it to 0. An in-progress period that
+    /// already counts starts the streak at 1.
+    fn current_streak(current_counts: bool, current_complete: bool, past_counts: &[bool]) -> i64 {
+        if current_complete && !current_counts {
+            return 0;
+        }
+        let mut streak = i64::from(current_counts);
+        for &counts in past_counts {
+            if !counts {
+                break;
+            }
+            streak += 1;
+        }
+        streak
+    }
+
+    /// `[start, start + length)` of a goal's current period: the day window
+    /// for `"day"` goals, the week window for `"week"` goals. An unknown
+    /// period — only reachable through a hand-edited database, since
+    /// creation and update validate against [`GOAL_PERIODS`] — is treated
+    /// as a day, so one corrupt goal degrades instead of failing the whole
+    /// list.
+    fn goal_period_window(period: &str, day_start_ms: i64, week_start_ms: i64) -> (i64, i64) {
+        if period == "week" {
+            (week_start_ms, Self::WEEK_MS)
+        } else {
+            (day_start_ms, Self::DAY_MS)
+        }
+    }
+
+    /// Validates the client-computed windows: `week_start_ms` must start a
+    /// week that **contains** `day_start_ms` — the same Monday-first week
+    /// the weekly report is built on. The containment check is what keeps
+    /// one call able to answer for both goal kinds; a week that did not
+    /// contain the day would silently mix two weeks' data.
+    fn validate_progress_windows(
+        day_start_ms: i64,
+        week_start_ms: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if week_start_ms > day_start_ms || day_start_ms >= week_start_ms + Self::WEEK_MS {
+            return Err(format!(
+                "day_start_ms {day_start_ms} is not inside the week starting {week_start_ms}"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Rejects client-supplied anchors (day / week / now, in ms) whose
+    /// fixed-step arithmetic — `anchor + DAY_MS` / `+ WEEK_MS`, or the
+    /// streak walk's `cursor - period_len` — would wrap `i64`: silent in
+    /// release, panic in debug. The ±9e15 ms (~±285,000 years) bound
+    /// leaves a factor of ~1000 of headroom under `i64` for every such
+    /// step, while no legitimate anchor comes within a factor of ~5,000
+    /// of it (the current era sits at ~1.8e12). Hand-crafted IPC extremes
+    /// become friendly errors instead of overflow.
+    fn validate_anchor_range(
+        anchor_ms: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        const MAX_ANCHOR_MS: i64 = 9_000_000_000_000_000;
+        if !(-MAX_ANCHOR_MS..=MAX_ANCHOR_MS).contains(&anchor_ms) {
+            return Err(format!("anchor {anchor_ms} ms is outside the supported range").into());
+        }
+        Ok(())
+    }
+
+    /// Tracked milliseconds in a goal's scope within `[window_start_ms,
+    /// window_end_ms)` — the same LEAST/GREATEST clipping and half-open
+    /// window as [`Self::get_grouped_entry`], with the tracked-time
+    /// predicate of `category_breakdown` (`is_idle = 0 OR
+    /// is_audio_playing = 1`): idle time counts only while audio plays.
+    ///
+    /// The scope predicate is exact on purpose: an app goal matches
+    /// `app_name` by full, case-sensitive equality — the value the collector
+    /// records — and a category goal matches `category_id`, which survives
+    /// renames. A category scope that does not parse, or a scope type
+    /// outside [`GOAL_SCOPE_TYPES`], can only come from a hand-edited
+    /// database (creation and update normalize and validate); such a goal
+    /// contributes **0 minutes** with a debug log instead of failing — one
+    /// corrupt goal must not take down the whole progress list.
+    fn goal_scope_minutes(
+        &self,
+        scope_type: &str,
+        scope_value: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        if window_start_ms >= window_end_ms {
+            return Ok(0);
+        }
+        let base = "SELECT COALESCE(SUM(LEAST(epoch_ms(end_time), ?) - GREATEST(epoch_ms(start_time), ?)), 0) \
+            FROM activityRecords \
+            WHERE epoch_ms(start_time) < ? AND epoch_ms(end_time) > ? \
+                AND (is_idle = 0 OR is_audio_playing = 1)";
+
+        if scope_type == "category" {
+            // The parsed id is bound, not the raw text, so even a
+            // hand-edited "002" or "+2" matches category 2's rows.
+            let id: i64 = match scope_value.parse() {
+                Ok(id) => id,
+                Err(_) => {
+                    debug!(
+                        "Goal category scope \"{scope_value}\" does not parse; counting 0 minutes"
+                    );
+                    return Ok(0);
+                }
+            };
+            let sql = format!("{base} AND category_id = ?");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let minutes: i64 = stmt.query_row(
+                params![
+                    window_end_ms,
+                    window_start_ms,
+                    window_end_ms,
+                    window_start_ms,
+                    id
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(minutes)
+        } else if scope_type == "app" {
+            let sql = format!("{base} AND app_name = ?");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let minutes: i64 = stmt.query_row(
+                params![
+                    window_end_ms,
+                    window_start_ms,
+                    window_end_ms,
+                    window_start_ms,
+                    scope_value
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(minutes)
+        } else {
+            debug!(
+                "Goal scope type \"{scope_type}\" is neither app nor category; counting 0 minutes"
+            );
+            Ok(0)
+        }
+    }
+
+    /// Roadmap item 33: the progress of **every** goal against its current
+    /// period, in id order. `day_start_ms` / `week_start_ms` are the
+    /// client-computed anchors of today and of this week's Monday; day
+    /// goals are measured over `[day_start_ms, day_start_ms + 24 h)` and
+    /// week goals over `[week_start_ms, week_start_ms + 7 d)`. Item 34's
+    /// notification trigger reuses this — one definition of "how far the
+    /// goal has come".
+    pub fn get_goal_progress(
+        &self,
+        day_start_ms: i64,
+        week_start_ms: i64,
+    ) -> std::result::Result<Vec<GoalProgress>, Box<dyn std::error::Error>> {
+        Self::validate_anchor_range(day_start_ms)?;
+        Self::validate_anchor_range(week_start_ms)?;
+        Self::validate_progress_windows(day_start_ms, week_start_ms)?;
+        let goals = self.list_goals()?;
+        let mut progress = Vec::with_capacity(goals.len());
+        for goal in goals {
+            let (start_ms, length_ms) =
+                Self::goal_period_window(&goal.period, day_start_ms, week_start_ms);
+            let current_ms = self.goal_scope_minutes(
+                &goal.scope_type,
+                &goal.scope_value,
+                start_ms,
+                start_ms + length_ms,
+            )?;
+            // Saturating: a hand-edited target near i64::MAX must not panic
+            // the debug build. A saturated target is simply unreachable,
+            // which is the honest reading of an absurd goal.
+            let target_ms = goal.target_minutes.saturating_mul(60_000);
+            progress.push(GoalProgress {
+                reached: current_ms >= target_ms,
+                goal,
+                current_ms,
+            });
+        }
+        Ok(progress)
+    }
+
+    /// Roadmap item 33: one point per requested day — the tracked ms in
+    /// the goal's scope within `[day_start, day_start + 24 h)`. Always
+    /// per-day for **both** goal kinds: a weekly goal's history is the
+    /// daily contributions that add up to its week. Points come back in
+    /// the order of `day_starts`, which the client owns (like the weekly
+    /// report's day starts); an empty list yields an empty history. A
+    /// missing goal fails with [`duckdb::Error::QueryReturnedNoRows`],
+    /// which the command layer maps to "Goal {id} does not exist".
+    pub fn get_goal_history(
+        &self,
+        id: i64,
+        day_starts: &[i64],
+    ) -> std::result::Result<Vec<GoalHistoryPoint>, Box<dyn std::error::Error>> {
+        // require_goal first: a missing id must fail before any day is
+        // computed, and the failure is the NoRows the commands already map.
+        self.require_goal(id)?;
+        if day_starts.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &day_start_ms in day_starts {
+            Self::validate_anchor_range(day_start_ms)?;
+        }
+        let (scope_type, scope_value): (String, String) = self.conn.query_row(
+            "SELECT scope_type, scope_value FROM goals WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut points = Vec::with_capacity(day_starts.len());
+        for &day_start_ms in day_starts {
+            let total_ms = self.goal_scope_minutes(
+                &scope_type,
+                &scope_value,
+                day_start_ms,
+                day_start_ms + Self::DAY_MS,
+            )?;
+            points.push(GoalHistoryPoint {
+                day_start_ms,
+                total_ms,
+            });
+        }
+        Ok(points)
+    }
+
+    /// Roadmap item 33: the current streak of **every** goal, in id order.
+    /// Besides the progress windows, `now_ms` anchors "the present": it
+    /// must lie inside today's window **and** inside this week's window.
+    /// The second check is not implied by the first — a `day_start_ms`
+    /// late on Sunday lets `now_ms` run past `week_start_ms + 7 d`, and
+    /// week goals would then be measured against a *completed* week,
+    /// resetting every streak on an inconsistent anchor. Both bounds are
+    /// rejected with friendly errors. A day goal's current period is
+    /// `[day_start_ms, day_start_ms + 24 h)`, a week goal's is
+    /// `[week_start_ms, week_start_ms + 7 d)`; because `now_ms` is inside
+    /// the current period, that period is always **in progress** here —
+    /// the completed-period branch of [`Self::current_streak`] covers the
+    /// general rule and is unit-tested directly.
+    pub fn get_goal_streaks(
+        &self,
+        day_start_ms: i64,
+        week_start_ms: i64,
+        now_ms: i64,
+    ) -> std::result::Result<Vec<GoalStreak>, Box<dyn std::error::Error>> {
+        Self::validate_anchor_range(day_start_ms)?;
+        Self::validate_anchor_range(week_start_ms)?;
+        Self::validate_anchor_range(now_ms)?;
+        Self::validate_progress_windows(day_start_ms, week_start_ms)?;
+        if now_ms < day_start_ms || now_ms >= day_start_ms + Self::DAY_MS {
+            return Err(
+                format!("now_ms {now_ms} is not inside the day starting {day_start_ms}").into(),
+            );
+        }
+        if now_ms >= week_start_ms + Self::WEEK_MS {
+            return Err(
+                format!("now_ms {now_ms} is not inside the week starting {week_start_ms}").into(),
+            );
+        }
+        let goals = self.list_goals()?;
+        let mut streaks = Vec::with_capacity(goals.len());
+        for goal in goals {
+            let current_streak = self.goal_streak(&goal, day_start_ms, week_start_ms, now_ms)?;
+            streaks.push(GoalStreak {
+                goal_id: goal.id,
+                current_streak,
+            });
+        }
+        Ok(streaks)
+    }
+
+    /// The walk behind [`Self::get_goal_streaks`]: whether the current
+    /// period counts, whether it is over, and how many earlier periods
+    /// counted consecutively — fed to the pure [`Self::current_streak`].
+    ///
+    /// The walk goes back in fixed [`Self::DAY_MS`] / [`Self::WEEK_MS`]
+    /// steps from the current period's start. That is DST-approximate: on
+    /// the rare day a 24 h step crosses a clock change, a window boundary
+    /// sits an hour off local midnight, so an entry in that one-hour sliver
+    /// could shift between two periods. Accepted — the alternative is
+    /// per-period calendar math the backend deliberately does not own.
+    ///
+    /// The walk stops at the first period that did not count **and** at the
+    /// goal's creation ([`Self::WEEK_MS`]-independent): periods that ended
+    /// at or before `created_at` never counted toward this goal, which is
+    /// what keeps a `"max"` goal's streak from inflating over the quiet
+    /// pre-creation days that look identical to kept limits. The period
+    /// straddling creation counts with all its recorded minutes — the goal
+    /// applies to the period, `created_at` only caps how far back the walk
+    /// goes.
+    ///
+    /// A `created_at` that is NULL (only a hand-edited database produces
+    /// one) degrades the walk to the current period alone — the streak
+    /// answers from what is verifiable now instead of failing the whole
+    /// list; an absurdly ancient one is cut off at
+    /// [`Self::MAX_STREAK_PERIODS`] steps, so neither shape can fail the
+    /// call nor hold the mutex for an unbounded walk.
+    fn goal_streak(
+        &self,
+        goal: &Goal,
+        day_start_ms: i64,
+        week_start_ms: i64,
+        now_ms: i64,
+    ) -> std::result::Result<i64, Box<dyn std::error::Error>> {
+        let (period_start_ms, period_len_ms) =
+            Self::goal_period_window(&goal.period, day_start_ms, week_start_ms);
+        let period_end_ms = period_start_ms + period_len_ms;
+        let target_ms = goal.target_minutes.saturating_mul(60_000);
+
+        // `Option`: a NULL `created_at` degrades the walk instead of
+        // failing the whole streak list — the same degrade-don't-fail
+        // contract the corrupt scope paths keep. A missing goal row still
+        // propagates (it cannot happen under the mutex, but failing
+        // loudly is the honest read).
+        let created_at_ms: Option<i64> = self.conn.query_row(
+            "SELECT epoch_ms(created_at) FROM goals WHERE id = ?1",
+            params![goal.id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+
+        let current_counts = Self::period_counts(
+            &goal.kind,
+            self.goal_scope_minutes(
+                &goal.scope_type,
+                &goal.scope_value,
+                period_start_ms,
+                period_end_ms,
+            )?,
+            target_ms,
+        );
+        let current_complete = period_end_ms <= now_ms;
+
+        let mut past_counts = Vec::new();
+        if let Some(created_at_ms) = created_at_ms {
+            let mut cursor_ms = period_start_ms - period_len_ms;
+            let mut periods_walked = 0;
+            while periods_walked < Self::MAX_STREAK_PERIODS
+                && cursor_ms + period_len_ms > created_at_ms
+            {
+                let counts = Self::period_counts(
+                    &goal.kind,
+                    self.goal_scope_minutes(
+                        &goal.scope_type,
+                        &goal.scope_value,
+                        cursor_ms,
+                        cursor_ms + period_len_ms,
+                    )?,
+                    target_ms,
+                );
+                if !counts {
+                    break;
+                }
+                past_counts.push(true);
+                cursor_ms -= period_len_ms;
+                periods_walked += 1;
+            }
+        }
+        Ok(Self::current_streak(
+            current_counts,
+            current_complete,
+            &past_counts,
+        ))
     }
 
     /// Roadmap item 17: applies the stored rules to every existing row and
@@ -5093,7 +5554,7 @@ mod tests {
         let sessions = db.search_activity("cod", 50).unwrap();
         let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
         assert_eq!(apps, vec!["Code"]);
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
     }
 
     #[test]
@@ -5198,7 +5659,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
     }
 
     #[test]
@@ -5244,9 +5705,10 @@ mod tests {
         // categorization rules and the `category_id` link column, v5 adds
         // the categories' productivity level, v6 adds the entry ids,
         // projects, tags and their link tables, v7 adds the `manual`
-        // flag for hand-made entries, and v8 adds the goals table.
+        // flag for hand-made entries, v8 adds the goals table, and v9 adds
+        // `goals.created_at` (roadmap item 33).
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -5292,7 +5754,7 @@ mod tests {
         // Re-opening is stable: version stays 8, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -5316,14 +5778,14 @@ mod tests {
 
         // The version guard must also not re-run the migrations: exactly one
         // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6
-        // + v7 + v8).
+        // + v7 + v8 + v9).
         // (MAX() would hide duplicates, so count explicitly; the PRIMARY KEY
         // on schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 8, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 9, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -5344,10 +5806,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // The retried migration created everything that was missing, and v2
-        // through v8 then applied on top of it.
+        // through v9 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -5364,19 +5826,20 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 8);
+        assert_eq!(meta_rows, 9);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2–v8 schemas exist, but schema_meta still says
+        // the full v2–v9 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
-        // the v4–v7 column checks skip the existing columns, the INSERTs land
+        // the v4–v7 column checks skip the existing columns, the v9 column
+        // check skips the existing column, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 8 and nothing would retry, so every
+        // MAX(version) would still be 9 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -5405,7 +5868,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -5428,7 +5891,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 8);
+        assert_eq!(meta_rows, 9);
     }
 
     #[test]
@@ -5559,8 +6022,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            8,
-            "v2 through v8 must apply on top of v1"
+            9,
+            "v2 through v9 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -5568,13 +6031,13 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly eight bookkeeping rows (v1
-        // through v8), no duplicates.
+        // v1 did not re-run: exactly nine bookkeeping rows (v1
+        // through v9), no duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 8);
+        assert_eq!(meta_rows, 9);
 
         // The v3 defaults were seeded by the upgrade, and the v5 level
         // column reads back as the neutral default on every one of them.
@@ -6005,7 +6468,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // The pre-existing data survived, and the backfill levelled the
         // column: 'neutral' is stored in the row, not just assumed on read.
@@ -6057,7 +6520,7 @@ mod tests {
 
     /// Roadmap item 17, migration acceptance: a v3-era database (activity
     /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5, v6,
-    /// v7 and v8 without any data loss, and the new features are usable
+    /// v7, v8 and v9 without any data loss, and the new features are usable
     /// right away.
     #[test]
     fn v3_database_is_upgraded_with_rules_and_link_column() {
@@ -6121,7 +6584,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -6156,7 +6619,7 @@ mod tests {
 
     /// Roadmap item 19, migration acceptance: a v5-era database (entries
     /// with category_id, categorised categories, bookkeeping 1–5) is
-    /// upgraded to v8 without data loss, every legacy entry gets a unique
+    /// upgraded to v9 without data loss, every legacy entry gets a unique
     /// id, and projects and tags are usable right away.
     #[test]
     fn v5_database_is_upgraded_with_projects_and_tags() {
@@ -6231,7 +6694,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // Both legacy rows survived with their data, and every one of them
         // got a unique id — no NULLs left behind.
@@ -6281,7 +6744,7 @@ mod tests {
     /// `manual` flag is added and defaults every pre-existing row to
     /// FALSE, and the new features (manual rows, edits, links) work on
     /// the upgraded database without a reopen. The fixture hand-builds
-    /// the complete v6-era schema: only v7 and v8 run on a version-6
+    /// the complete v6-era schema: only v7, v8 and v9 run on a version-6
     /// database, so every table the later code touches must already exist.
     #[test]
     fn v6_database_is_upgraded_with_the_manual_flag() {
@@ -6395,7 +6858,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // Both legacy rows survived untouched, and none of them is
         // flagged manual — they were all recorded by the collector.
@@ -7511,7 +7974,8 @@ mod tests {
     /// every v7 table is preserved with its data, and the new goals table
     /// is created and fully usable on the upgraded database without a
     /// reopen. The fixture hand-builds the complete v7-era schema, so v8's
-    /// only work is adding the table.
+    /// only work is adding the table and v9's only work is adding its
+    /// `created_at` column.
     #[test]
     fn v7_database_is_upgraded_with_goals() {
         let dir = TempDir::new().unwrap();
@@ -7660,7 +8124,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         // The goals table did not exist before v8: the migration creates it
         // empty, and every v7 table survived the upgrade with its data —
@@ -7683,8 +8147,8 @@ mod tests {
             ("entry_tags", 1),
             ("category_projects", 1),
             ("category_tags", 1),
-            // The fixture's bookkeeping rows 1–7 plus v8's.
-            ("schema_meta", 8),
+            // The fixture's bookkeeping rows 1–7 plus v8's and v9's.
+            ("schema_meta", 9),
         ] {
             let count: i64 = db
                 .conn
@@ -8009,5 +8473,764 @@ mod tests {
             parsed["topApps"][0]["name"],
             serde_json::json!("Acme, Inc.")
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Goal progress, history and streaks (roadmap item 33)
+    // -----------------------------------------------------------------
+
+    /// Anchors the tests below: 2026-01-05 is a Monday, so the week runs
+    /// [Jan 5, Jan 12) and "today" is Wednesday Jan 7 — the same
+    /// Monday-first week the weekly report is built on. All timestamps are
+    /// plain UTC strings; the streak arithmetic uses fixed 24 h / 7-day
+    /// steps, so no clock-change subtleties sneak in.
+    const DAY_START: &str = "2026-01-07T00:00:00Z";
+    const WEEK_START: &str = "2026-01-05T00:00:00Z";
+
+    /// Stamps a goal's `created_at` with a known instant. `create_goal`
+    /// binds `Utc::now()`, which is right for the app but useless for
+    /// synthetic histories — the streak walk must stop at a *known*
+    /// creation moment, so the tests pin it directly.
+    fn pin_created_at(db: &Database, id: i64, when: &str) {
+        db.conn
+            .execute(
+                "UPDATE goals SET created_at = epoch_ms(?1) WHERE id = ?2",
+                params![epoch_ms(when), id],
+            )
+            .unwrap();
+    }
+
+    /// The counting rule and the streak walk are pure logic, so they get
+    /// synthetic cases without a database — including the two edges the
+    /// acceptance criterion names: a **missed day** (the run stops) and a
+    /// **reset** (a completed period that missed the target zeroes the
+    /// streak, no matter how many periods counted before it).
+    #[test]
+    fn period_counts_and_current_streak_are_pure_logic() {
+        let hour = 3_600_000;
+        // "min" counts periods that met the target — exactly at the target
+        // counts; one minute under does not.
+        assert!(Database::period_counts("min", hour, hour));
+        assert!(!Database::period_counts("min", hour - 60_000, hour));
+        // "max" counts periods that stayed under the limit — hitting the
+        // limit *reaches* it, so it does not count.
+        assert!(Database::period_counts("max", hour - 60_000, hour));
+        assert!(!Database::period_counts("max", hour, hour));
+        assert!(!Database::period_counts("max", hour + hour, hour));
+
+        // In-progress period already counting: the streak starts at 1 even
+        // with no past at all.
+        assert_eq!(Database::current_streak(true, false, &[]), 1);
+        // Grace: an in-progress period that has not counted yet neither
+        // adds to nor breaks the streak — it holds at the run of counting
+        // past periods (here 2), and joins the run once it counts.
+        assert_eq!(Database::current_streak(false, false, &[true, true]), 2);
+        // A completed counting period adds its own one.
+        assert_eq!(Database::current_streak(true, true, &[true]), 2);
+        // Reset: a completed period that missed zeroes everything.
+        assert_eq!(
+            Database::current_streak(false, true, &[true, true, true]),
+            0
+        );
+        // In-progress and not counting with no past: nothing yet.
+        assert_eq!(Database::current_streak(false, false, &[]), 0);
+        // The past run stops at its first non-counting entry, wherever it
+        // sits — a newer miss hides an older count.
+        assert_eq!(
+            Database::current_streak(true, true, &[true, false, true]),
+            2
+        );
+    }
+
+    /// Progress measures each goal over its own current period: day goals
+    /// over `[day_start, day_start + 24 h)`, week goals over the whole
+    /// week. The exact `current_ms` values pin down the three things the
+    /// scope predicate must get right — **idle time excluded** (audio
+    /// aside), **midnight-straddling entries clipped** to the window, and
+    /// **categories matched by id** (rename-proof) — plus the `reached`
+    /// boundary: `current_ms >= target` is inclusive.
+    #[test]
+    fn goal_progress_measures_current_periods() {
+        let (_dir, db) = test_db();
+        let day = epoch_ms(DAY_START);
+        let week = epoch_ms(WEEK_START);
+
+        // No goals yet: an empty list, not an error.
+        assert!(db.get_goal_progress(day, week).unwrap().is_empty());
+
+        // A midnight-straddling entry: 23:00 yesterday → 01:00 today.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-06T23:00:00Z",
+            "2026-01-07T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // A full active hour today.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // An idle half hour with no audio: excluded from tracked time.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-07T10:00:00Z",
+            "2026-01-07T10:30:00Z",
+            true,
+        ))
+        .unwrap();
+        // An idle quarter hour *with* audio: included (the tracked-time
+        // predicate of category_breakdown).
+        let mut audio = entry("Code", "2026-01-07T10:30:00Z", "2026-01-07T10:45:00Z", true);
+        audio.is_audio_playing = true;
+        db.insert_activity_entry(&audio).unwrap();
+        // Monday activity: inside the week, outside today.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-05T08:00:00Z",
+            "2026-01-05T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // A little Firefox activity today.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-07T11:00:00Z",
+            "2026-01-07T11:20:00Z",
+            false,
+        ))
+        .unwrap();
+        // A category goal's material: an entry linked to category 2.
+        db.insert_activity_entry(&entry(
+            "Outlook",
+            "2026-01-07T14:00:00Z",
+            "2026-01-07T15:00:00Z",
+            false,
+        ))
+        .unwrap();
+        db.conn
+            .execute(
+                "UPDATE activityRecords SET category_id = 2 WHERE app_name = 'Outlook'",
+                params![],
+            )
+            .unwrap();
+
+        // Code today: 1 h (straddling) + 1 h + 15 min audio = 2 h 15 =
+        // 8 100 000 ms. The idle half hour must NOT show up.
+        let code_day = db.create_goal("min", "app", "Code", "day", 135).unwrap();
+        assert_eq!(code_day.id, 1);
+        // A second Code goal shape is impossible (duplicate), so the
+        // "not reached" side of the boundary gets a different scope.
+        db.create_goal("max", "app", "Code", "day", 90).unwrap();
+        db.create_goal("min", "app", "Firefox", "day", 30).unwrap();
+        db.create_goal("min", "category", "2", "day", 60).unwrap();
+        db.create_goal("min", "app", "Firefox", "week", 140)
+            .unwrap();
+        db.create_goal("min", "app", "Code", "week", 195).unwrap();
+
+        let progress = db.get_goal_progress(day, week).unwrap();
+        assert_eq!(progress.len(), 6);
+        // list_goals orders by id and progress keeps that order — the
+        // client can pair goals with streaks positionally.
+        let ids: Vec<i64> = progress.iter().map(|p| p.goal.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+        let by_id: std::collections::HashMap<i64, _> =
+            progress.iter().map(|p| (p.goal.id, p)).collect();
+
+        // min/app/Code/day — 2 h 15 counted, target 2 h 15 → reached
+        // *exactly* at the boundary (>= is inclusive).
+        let code = by_id[&1];
+        assert_eq!(code.current_ms, 8_100_000, "idle time must be excluded");
+        assert!(code.reached, "current_ms == target counts as reached");
+        // max/app/Code/day — same 2 h 15; the max goal is *over* its 1 h
+        // 30 limit, so reached (the limit was hit).
+        let code_max = by_id[&2];
+        assert_eq!(code_max.current_ms, 8_100_000);
+        assert!(code_max.reached);
+        // min/app/Firefox/day — 20 min against a 30 min target: not yet.
+        let firefox_day = by_id[&3];
+        assert_eq!(firefox_day.current_ms, 1_200_000);
+        assert!(!firefox_day.reached);
+        // min/category/2/day — matched by category_id, so the Outlook
+        // entry counts whatever app recorded it.
+        let category = by_id[&4];
+        assert_eq!(category.current_ms, 3_600_000);
+        assert!(category.reached);
+        // min/app/Firefox/week — Monday's 2 h + today's 20 min = 2 h 20.
+        let firefox_week = by_id[&5];
+        assert_eq!(firefox_week.current_ms, 8_400_000);
+        assert!(firefox_week.reached, "2 h 20 >= 2 h 20 target");
+        // min/app/Code/week — the whole week: 2 h (straddling, fully
+        // inside the week) + 1 h + 15 min = 3 h 15.
+        let code_week = by_id[&6];
+        assert_eq!(code_week.current_ms, 11_700_000);
+        assert!(code_week.reached);
+
+        // The windows are validated: a day outside the given week is a
+        // friendly error, not a silently wrong measurement.
+        let next_week = epoch_ms("2026-01-12T00:00:00Z");
+        let err = db.get_goal_progress(day, next_week).unwrap_err();
+        assert!(
+            err.to_string().contains("not inside the week starting"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// History is always per-day — for `"week"` goals too: the daily
+    /// contributions that add up to the week. Points come back in the
+    /// order of the caller's day starts (the client owns the calendar),
+    /// days without tracked time are honest zeros, an empty request is an
+    /// empty history, and a missing goal fails with QueryReturnedNoRows —
+    /// the signal the command layer maps to "Goal {id} does not exist".
+    #[test]
+    fn goal_history_reports_daily_points_for_both_kinds() {
+        let (_dir, db) = test_db();
+
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-06T23:00:00Z",
+            "2026-01-07T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-08T09:00:00Z",
+            "2026-01-08T10:00:00Z",
+            true,
+        ))
+        .unwrap(); // idle, no audio → Thursday stays 0
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-05T08:00:00Z",
+            "2026-01-05T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let day_goal = db.create_goal("min", "app", "Code", "day", 135).unwrap();
+        let week_goal = db
+            .create_goal("min", "app", "Firefox", "week", 140)
+            .unwrap();
+
+        // Wednesday, Monday and Tuesday — the caller's (deliberately
+        // unsorted) order must come back as-is.
+        let wed = epoch_ms(DAY_START);
+        let mon = epoch_ms("2026-01-05T00:00:00Z");
+        let tue = epoch_ms("2026-01-06T00:00:00Z");
+        let thu = epoch_ms("2026-01-08T00:00:00Z");
+        let history = db
+            .get_goal_history(day_goal.id, &[wed, mon, tue, thu])
+            .unwrap();
+        assert_eq!(
+            history.iter().map(|p| p.day_start_ms).collect::<Vec<_>>(),
+            vec![wed, mon, tue, thu],
+            "points keep the requested order"
+        );
+        // The midnight-straddling entry splits: 1 h lands on Tuesday,
+        // 1 h on Wednesday (which also holds the full 09:00–10:00 hour).
+        assert_eq!(history[0].total_ms, 7_200_000, "Wednesday");
+        assert_eq!(history[1].total_ms, 0, "Monday has no Code time");
+        assert_eq!(history[2].total_ms, 3_600_000, "Tuesday");
+        // An idle-only day is a zero, not an error and not a guess.
+        assert_eq!(history[3].total_ms, 0, "Thursday");
+
+        // The week goal's history is also per-day: Monday's 2 h, and
+        // nothing on the days without Firefox time.
+        let firefox_history = db.get_goal_history(week_goal.id, &[mon, tue, wed]).unwrap();
+        assert_eq!(firefox_history[0].total_ms, 7_200_000, "Monday");
+        assert_eq!(firefox_history[1].total_ms, 0, "Tuesday");
+        assert_eq!(firefox_history[2].total_ms, 0, "Wednesday");
+
+        // An empty request is an empty history — and still validates the
+        // goal exists.
+        assert!(db.get_goal_history(day_goal.id, &[]).unwrap().is_empty());
+        let is_no_rows = |e: Box<dyn std::error::Error>| {
+            e.downcast_ref::<duckdb::Error>()
+                .is_some_and(|err| matches!(err, duckdb::Error::QueryReturnedNoRows))
+        };
+        assert!(is_no_rows(
+            db.get_goal_history(9999, &[mon, tue, wed]).unwrap_err()
+        ));
+        assert!(is_no_rows(db.get_goal_history(9999, &[]).unwrap_err()));
+    }
+
+    /// Streaks walk back period by period from the present: consecutive
+    /// counting periods extend the streak, the first period that did not
+    /// count stops it, and the walk never crosses the goal's creation —
+    /// which is what keeps a `"max"` goal's streak from inflating over the
+    /// quiet pre-creation weeks that look identical to kept limits.
+    #[test]
+    fn goal_streaks_count_consecutive_periods() {
+        let (_dir, db) = test_db();
+        let day = epoch_ms(DAY_START);
+        let week = epoch_ms(WEEK_START);
+        let now = epoch_ms("2026-01-07T12:00:00Z");
+
+        // --- day goals -------------------------------------------------
+        // Three consecutive days at or over the target, today included.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-05T09:00:00Z",
+            "2026-01-05T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-06T09:00:00Z",
+            "2026-01-06T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        let code_goal = db.create_goal("min", "app", "Code", "day", 60).unwrap();
+        pin_created_at(&db, code_goal.id, "2026-01-04T00:00:00Z");
+
+        // Firefox kept its limit Jan 5 and Jan 7 but **missed Jan 6** —
+        // the missed day breaks the streak at 1 (the "missed days" edge).
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-05T09:00:00Z",
+            "2026-01-05T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T09:45:00Z",
+            false,
+        ))
+        .unwrap();
+        let firefox_goal = db.create_goal("min", "app", "Firefox", "day", 30).unwrap();
+        pin_created_at(&db, firefox_goal.id, "2026-01-04T00:00:00Z");
+
+        let streaks = db.get_goal_streaks(day, week, now).unwrap();
+        let by_id: std::collections::HashMap<i64, i64> = streaks
+            .iter()
+            .map(|s| (s.goal_id, s.current_streak))
+            .collect();
+        assert_eq!(by_id[&code_goal.id], 3, "Jan 5–7 consecutive, Jan 4 empty");
+        assert_eq!(by_id[&firefox_goal.id], 1, "the missed Jan 6 breaks it");
+
+        // --- grace: an in-progress period that has not counted yet -----
+        // Editor met the target Jan 4–6; today it is only at 30 min of a
+        // 60 min target. The day is not over, so the streak neither
+        // grows nor breaks — it holds at 3 until the day counts.
+        db.insert_activity_entry(&entry(
+            "Editor",
+            "2026-01-04T09:00:00Z",
+            "2026-01-04T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Editor",
+            "2026-01-05T09:00:00Z",
+            "2026-01-05T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Editor",
+            "2026-01-06T09:00:00Z",
+            "2026-01-06T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Editor",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T09:30:00Z",
+            false,
+        ))
+        .unwrap();
+        let editor_goal = db.create_goal("min", "app", "Editor", "day", 60).unwrap();
+        pin_created_at(&db, editor_goal.id, "2026-01-01T00:00:00Z");
+        let streaks = db.get_goal_streaks(day, week, now).unwrap();
+        let editor = streaks
+            .iter()
+            .find(|s| s.goal_id == editor_goal.id)
+            .unwrap()
+            .current_streak;
+        assert_eq!(editor, 3, "the unfinished day neither extends nor breaks");
+
+        // Finish the day: the in-progress period starts counting and the
+        // streak grows to 4.
+        db.insert_activity_entry(&entry(
+            "Editor",
+            "2026-01-07T10:00:00Z",
+            "2026-01-07T11:00:00Z",
+            false,
+        ))
+        .unwrap();
+        let streaks = db.get_goal_streaks(day, week, now).unwrap();
+        let editor = streaks
+            .iter()
+            .find(|s| s.goal_id == editor_goal.id)
+            .unwrap()
+            .current_streak;
+        assert_eq!(editor, 4, "the counting day joins the run");
+
+        // --- reset: a completed period that missed ----------------------
+        // get_goal_streaks always queries "now" inside the current period,
+        // so the completed-miss branch is reached by asking directly —
+        // with `now_ms` on Jan 8, Jan 7 is a completed period for the
+        // Writer goal that missed its target: the streak resets to 0 even
+        // though Jan 5–6 counted.
+        db.insert_activity_entry(&entry(
+            "Writer",
+            "2026-01-05T09:00:00Z",
+            "2026-01-05T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Writer",
+            "2026-01-06T09:00:00Z",
+            "2026-01-06T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        let writer_goal = db.create_goal("min", "app", "Writer", "day", 60).unwrap();
+        pin_created_at(&db, writer_goal.id, "2026-01-01T00:00:00Z");
+        let writer = db
+            .goal_streak(&writer_goal, day, week, epoch_ms("2026-01-08T12:00:00Z"))
+            .unwrap();
+        assert_eq!(writer, 0, "a completed miss resets the streak to zero");
+
+        // --- the creation boundary caps the walk -------------------------
+        // A max goal's quiet pre-creation weeks look exactly like kept
+        // limits, so without the boundary the streak would inflate. With
+        // `created_at` pinned to mid-current-week (Jan 7), the walk stops
+        // immediately: streak 1. Pinned back to Dec 20 (2025), the Dec 29
+        // session stays under the 600-minute cap and the two weeks behind
+        // it are empty — all three count and the streak is 4, which is
+        // what the boundary makes honest.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2025-12-29T09:00:00Z",
+            "2025-12-29T11:00:00Z",
+            false,
+        ))
+        .unwrap();
+        let quiet_goal = db
+            .create_goal("max", "app", "Firefox", "week", 600)
+            .unwrap();
+        pin_created_at(&db, quiet_goal.id, "2026-01-07T00:00:00Z");
+        let streak = db.goal_streak(&quiet_goal, day, week, now).unwrap();
+        assert_eq!(streak, 1, "the walk stops at creation");
+        pin_created_at(&db, quiet_goal.id, "2025-12-20T00:00:00Z");
+        let streak = db.goal_streak(&quiet_goal, day, week, now).unwrap();
+        assert_eq!(streak, 4, "without the boundary it inflates");
+
+        // --- validation ---------------------------------------------------
+        let outside_day = epoch_ms("2026-01-09T00:00:00Z");
+        let err = db.get_goal_streaks(day, week, outside_day).unwrap_err();
+        assert!(
+            err.to_string().contains("not inside the day starting"),
+            "unexpected error: {err}"
+        );
+        let next_week = epoch_ms("2026-01-12T00:00:00Z");
+        let err = db.get_goal_streaks(day, next_week, now).unwrap_err();
+        assert!(
+            err.to_string().contains("not inside the week starting"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Week goals get the same period-by-period walk, anchored on the
+    /// client's Monday: three consecutive counting weeks (the current one
+    /// and two pinned-back ones) with the walk stopping at the first empty
+    /// week before the creation date.
+    #[test]
+    fn week_goal_streaks_walk_back_in_week_steps() {
+        let (_dir, db) = test_db();
+        let day = epoch_ms(DAY_START);
+        let week = epoch_ms(WEEK_START);
+        let now = epoch_ms("2026-01-07T12:00:00Z");
+
+        // Current week [Jan 5, Jan 12): 3 h 15 of Code.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-06T23:00:00Z",
+            "2026-01-07T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+        let mut audio = entry("Code", "2026-01-07T10:30:00Z", "2026-01-07T10:45:00Z", true);
+        audio.is_audio_playing = true;
+        db.insert_activity_entry(&audio).unwrap();
+        // Previous week [Dec 29, Jan 5): 3 h. (December **2025** — the
+        // anchor week is January 2026.)
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2025-12-30T09:00:00Z",
+            "2025-12-30T12:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // Two weeks before [Dec 22, Dec 29): exactly the 2 h target.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2025-12-24T09:00:00Z",
+            "2025-12-24T11:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let goal = db.create_goal("min", "app", "Code", "week", 120).unwrap();
+        pin_created_at(&db, goal.id, "2025-12-20T00:00:00Z");
+
+        let streaks = db.get_goal_streaks(day, week, now).unwrap();
+        assert_eq!(streaks.len(), 1);
+        assert_eq!(
+            streaks[0].current_streak, 3,
+            "three consecutive counting weeks, then the empty [Dec 15, Dec 22) stops the walk"
+        );
+    }
+
+    /// A hand-edited database can hold a goal the API would never accept
+    /// (an unknown scope type, an unparseable category id, a period
+    /// outside the constants). One corrupt goal must degrade — 0 minutes,
+    /// a debug log, the rest of the list still answering — not take the
+    /// whole progress query down.
+    #[test]
+    fn corrupt_goals_degrade_instead_of_failing() {
+        let (_dir, db) = test_db();
+        let day = epoch_ms(DAY_START);
+        let week = epoch_ms(WEEK_START);
+
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-07T09:00:00Z",
+            "2026-01-07T10:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        // Raw rows the validation layer would never produce.
+        for (id, scope_type, scope_value, period) in [
+            (90i64, "workspace", "Files", "day"),
+            (91, "category", "not-a-number", "day"),
+            (92, "app", "Code", "fortnight"),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO goals (id, kind, scope_type, scope_value, period, target_minutes, created_at) \
+                     VALUES (?1, 'min', ?2, ?3, ?4, 60, '2026-01-01 00:00:00')",
+                    params![id, scope_type, scope_value, period],
+                )
+                .unwrap();
+        }
+        // A goal whose `created_at` is NULL — only a hand-edited database
+        // produces one; the streak walk must degrade, not fail.
+        db.conn
+            .execute(
+                "INSERT INTO goals (id, kind, scope_type, scope_value, period, target_minutes, created_at) \
+                 VALUES (93, 'min', 'app', 'Code', 'day', 9999, NULL)",
+                params![],
+            )
+            .unwrap();
+        // A max goal with an ancient `created_at` — the walk is capped, so
+        // it answers in bounded time instead of walking back to year 1.
+        db.conn
+            .execute(
+                "INSERT INTO goals (id, kind, scope_type, scope_value, period, target_minutes, created_at) \
+                 VALUES (94, 'max', 'app', 'Code', 'week', 1000000, '0001-01-01 00:00:00')",
+                params![],
+            )
+            .unwrap();
+
+        let progress = db.get_goal_progress(day, week).unwrap();
+        assert_eq!(progress.len(), 5, "only the five corrupt goals exist");
+        // The unknown scope type counts 0 — the list still answers.
+        let unknown = progress.iter().find(|p| p.goal.id == 90).unwrap();
+        assert_eq!(unknown.current_ms, 0);
+        assert!(!unknown.reached);
+        // The unparseable category id counts 0 too.
+        let unparseable = progress.iter().find(|p| p.goal.id == 91).unwrap();
+        assert_eq!(unparseable.current_ms, 0);
+        // An unknown period falls back to the day window: the 1 h Code
+        // entry today is measured as a day, not a week.
+        let fortnight = progress.iter().find(|p| p.goal.id == 92).unwrap();
+        assert_eq!(fortnight.current_ms, 3_600_000);
+        assert!(fortnight.reached, "1 h >= 60 min target");
+        // The NULL-created goal still measures normally — the degrade is
+        // about the *walk*, not the scope math.
+        let null_created = progress.iter().find(|p| p.goal.id == 93).unwrap();
+        assert_eq!(null_created.current_ms, 3_600_000);
+        assert!(!null_created.reached, "1 h < 9999 min");
+        // The ancient-created max goal measures the current week.
+        let ancient = progress.iter().find(|p| p.goal.id == 94).unwrap();
+        assert_eq!(ancient.current_ms, 3_600_000);
+        assert!(!ancient.reached, "1 h < 1 000 000 min");
+
+        // Streaks survive the corrupt rows as well — every corrupt goal
+        // answers instead of the query failing, with the degrade
+        // semantics pinned down by value:
+        let streaks = db.get_goal_streaks(day, week, day).unwrap();
+        assert_eq!(streaks.len(), 5);
+        let by_id: std::collections::HashMap<i64, _> =
+            streaks.iter().map(|s| (s.goal_id, s)).collect();
+        // 90/91: 0 minutes against a 60 min target — the in-progress
+        // period has not counted yet (grace) and yesterday's empty period
+        // breaks the walk → 0.
+        assert_eq!(by_id[&90].current_streak, 0);
+        assert_eq!(by_id[&91].current_streak, 0);
+        // 92: today's 1 h meets the 60 min target → 1; the walk stops at
+        // yesterday's empty period.
+        assert_eq!(by_id[&92].current_streak, 1);
+        // 93: NULL created_at — the walk degrades to the current period
+        // (which has not counted yet) instead of failing the call.
+        assert_eq!(by_id[&93].current_streak, 0);
+        // 94: ancient created_at on a max goal — the walk is capped at
+        // MAX_STREAK_PERIODS past periods, all of them counting (empty
+        // weeks stay under the limit): 1 + the cap.
+        assert_eq!(
+            by_id[&94].current_streak,
+            Database::MAX_STREAK_PERIODS + 1,
+            "the ancient created_at must degrade to the bounded walk"
+        );
+    }
+
+    /// Migration acceptance for roadmap item 33: a database frozen at v8
+    /// — every table the v8 code created, the `goals` rows already
+    /// carrying data, bookkeeping 1–8 — is upgraded in place. The fixture
+    /// is produced by opening a current database and dropping `goals.
+    /// created_at` plus its bookkeeping row: exactly the v8 state, without
+    /// hand-writing a twelve-table schema the v7 test already covers.
+    #[test]
+    fn v8_database_is_upgraded_with_created_at() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v8.duckdb");
+
+        // Build a v9 database with data, then roll it back to the v8
+        // state: no `created_at` column, no bookkeeping row 9.
+        let before = Utc::now().timestamp_millis();
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_activity_entry(&entry(
+                "Code",
+                "2026-01-07T09:00:00Z",
+                "2026-01-07T10:00:00Z",
+                false,
+            ))
+            .unwrap();
+            let goal = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+            assert_eq!(goal.id, 1);
+            drop(db);
+        }
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute("ALTER TABLE goals DROP COLUMN created_at", params![])
+                .unwrap();
+            conn.execute("DELETE FROM schema_meta WHERE version = 9", params![])
+                .unwrap();
+            // The fixture really is v8-shaped now.
+            let column: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('goals') WHERE name = 'created_at'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(column, 0, "the fixture must lack the v9 column");
+        }
+
+        // The upgrade: version 9, the goal survives with a backfilled
+        // `created_at`, and the entry is untouched.
+        let after = Utc::now().timestamp_millis();
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+        let goals = db.list_goals().unwrap();
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0].scope_value, "Code");
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Code");
+        let backfilled: (bool, i64) = db
+            .conn
+            .query_row(
+                "SELECT created_at IS NOT NULL, epoch_ms(created_at) FROM goals WHERE id = 1",
+                params![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(backfilled.0, "the backfill must not leave NULLs");
+        assert!(
+            backfilled.1 >= before && backfilled.1 <= after + 300_000,
+            "the backfill is the migration moment in UTC (a local-time \
+             backfill would sit an hour off `after` on this machine)"
+        );
+
+        // The new features work on the upgraded database without a
+        // reopen: a fresh goal gets an explicit `created_at`, progress
+        // and streaks answer.
+        let fresh = db
+            .create_goal("max", "app", "Firefox", "week", 600)
+            .unwrap();
+        assert_eq!(fresh.id, 2);
+        let fresh_created: i64 = db
+            .conn
+            .query_row(
+                "SELECT epoch_ms(created_at) FROM goals WHERE id = 2",
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(fresh_created >= before && fresh_created <= after + 300_000);
+        let progress = db
+            .get_goal_progress(epoch_ms(DAY_START), epoch_ms(WEEK_START))
+            .unwrap();
+        assert_eq!(progress.len(), 2);
+        let streaks = db
+            .get_goal_streaks(
+                epoch_ms(DAY_START),
+                epoch_ms(WEEK_START),
+                epoch_ms("2026-01-07T12:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(streaks.len(), 2);
+
+        // Crash retry: bookkeeping row 9 lost but the column present —
+        // the rerun is a no-op DDL and the row lands exactly once.
+        db.conn
+            .execute("DELETE FROM schema_meta WHERE version = 9", params![])
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", params![], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(meta_rows, 9, "the rerun must not duplicate bookkeeping");
+        let goals = db.list_goals().unwrap();
+        assert_eq!(goals.len(), 2, "goals survive the retry");
     }
 }

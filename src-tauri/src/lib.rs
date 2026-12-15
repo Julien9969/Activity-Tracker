@@ -13,12 +13,12 @@ use crate::commands::{
     export_weekly_report_csv, export_weekly_report_json, get_all_entry_ids, get_app_sessions,
     get_categories, get_categorization_rules, get_category_projects, get_category_sessions,
     get_category_tags, get_daily_totals, get_dashboard_summary, get_entries_for_tag,
-    get_entry_projects, get_entry_tags, get_goals, get_grouped_data, get_icons, get_projects,
-    get_settings, get_tags, get_timeline_sessions, get_trends_sessions, get_weekly_report,
-    import_activity_json, restore_database, search_activity, set_category_projects,
-    set_category_tags, set_entry_projects, set_entry_tags, set_settings,
-    update_categorization_rule, update_category, update_entry, update_goal, update_project,
-    update_tag,
+    get_entry_projects, get_entry_tags, get_goal_history, get_goal_progress, get_goal_streaks,
+    get_goals, get_grouped_data, get_icons, get_projects, get_settings, get_tags,
+    get_timeline_sessions, get_trends_sessions, get_weekly_report, import_activity_json,
+    restore_database, search_activity, set_category_projects, set_category_tags,
+    set_entry_projects, set_entry_tags, set_settings, update_categorization_rule, update_category,
+    update_entry, update_goal, update_project, update_tag,
 };
 use crate::core::collector::run_collector;
 use crate::core::pause::PauseState;
@@ -104,6 +104,9 @@ pub fn run() {
             create_goal,
             update_goal,
             delete_goal,
+            get_goal_progress,
+            get_goal_history,
+            get_goal_streaks,
             get_projects,
             create_project,
             update_project,
