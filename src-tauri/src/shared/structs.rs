@@ -86,6 +86,37 @@ pub struct DailyTotal {
     pub total_ms: i64,
 }
 
+/// The one-page weekly report (roadmap item 30): the total/active/idle
+/// split of **all recorded time** over a Monday-first week window, the
+/// total of the previous week of the same length for comparison, the
+/// per-day totals of the window, and the top apps and categories by
+/// **tracked** time. It is composed entirely from the same primitives as
+/// the dashboard (`time_split`, `get_daily_totals`, `get_grouped_entry`,
+/// `category_breakdown`), so its numbers can never drift from the rest of
+/// the app. The week window is handed in as local midnights by the caller,
+/// like every other calendar-aware query — the backend never derives
+/// calendar days.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeeklyReport {
+    /// One [`DailyTotal`] per day of the week, Monday first, zero for days
+    /// without activity — the same "all recorded time" definition as the
+    /// calendar card.
+    pub days: Vec<DailyTotal>,
+    pub total_ms: i64,
+    pub active_ms: i64,
+    pub idle_ms: i64,
+    /// The previous week's total (`[start - span, start)`), the same
+    /// comparison the dashboard draws against yesterday.
+    pub prev_total_ms: i64,
+    /// Tracked time per app, biggest first — the `get_grouped_entry`
+    /// predicate (idle rows without audio excluded).
+    pub top_apps: Vec<GroupedEntry>,
+    /// Tracked time per category, biggest first, uncategorised rows under
+    /// "Uncategorized" — the `category_breakdown` predicate.
+    pub top_categories: Vec<GroupedEntry>,
+}
+
 /// One tracked session for the trends page (roadmap item 27): a session
 /// that *starts* inside the queried window, is tracked
 /// (`is_idle = 0 OR is_audio_playing = 1`, the predicate the dashboard

@@ -4,12 +4,14 @@ use chrono::{DateTime, Utc};
 use tauri::State;
 use tracing::info;
 
-use crate::core::export::{entries_from_json, entries_to_csv, entries_to_json};
+use crate::core::export::{
+    entries_from_json, entries_to_csv, entries_to_json, weekly_report_to_csv, weekly_report_to_json,
+};
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
     ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, GroupedEntry,
-    IconEntry, Project, Settings, Tag, TimelineSession, TrendSession,
+    IconEntry, Project, Settings, Tag, TimelineSession, TrendSession, WeeklyReport,
 };
 
 #[tauri::command]
@@ -58,6 +60,25 @@ pub async fn get_daily_totals(
         .map_err(|e| format!("Database lock error: {e}"))?
         .get_daily_totals(&day_starts, end_ms)
         .map_err(|e| format!("Error fetching daily totals: {e}"))
+}
+
+/// Roadmap item 30: the whole weekly report for the window
+/// `[day_starts[0], end_ms)` — the total/active/idle split of all recorded
+/// time, the previous week's total, the per-day totals and the tracked-time
+/// top apps and categories, composed from the same primitives as the
+/// dashboard. The caller passes the window it is viewing (its local
+/// midnights), like every other calendar-aware command; the backend never
+/// derives calendar days itself.
+#[tauri::command]
+pub async fn get_weekly_report(
+    db: State<'_, DbState>,
+    day_starts: Vec<i64>,
+    end_ms: i64,
+) -> Result<WeeklyReport, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_weekly_report(&day_starts, end_ms)
+        .map_err(|e| format!("Error fetching weekly report: {e}"))
 }
 
 /// Roadmap item 24: the recorded sessions behind the timeline page for one
@@ -321,6 +342,54 @@ pub async fn export_activity_json(db: State<'_, DbState>, path: String) -> Resul
     std::fs::write(&path, json).map_err(|e| format!("Error writing JSON file: {e}"))?;
     info!("Exported {} activity rows to {path}", entries.len());
     Ok(entries.len())
+}
+
+/// Roadmap item 30: exports the weekly report for the window the caller is
+/// viewing (the same `day_starts`/`end_ms` [`get_weekly_report`] takes) as
+/// the long `kind,key,value_ms` CSV. The report is recomputed from the
+/// database under the lock and serialized in memory before the file write,
+/// so the file can never disagree with the data the page rendered. Returns
+/// the number of days the report covers.
+#[tauri::command]
+pub async fn export_weekly_report_csv(
+    db: State<'_, DbState>,
+    path: String,
+    day_starts: Vec<i64>,
+    end_ms: i64,
+) -> Result<usize, String> {
+    let report = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_weekly_report(&day_starts, end_ms)
+        .map_err(|e| format!("Error fetching weekly report: {e}"))?;
+    let csv = weekly_report_to_csv(&report);
+    let days = report.days.len();
+
+    std::fs::write(&path, csv).map_err(|e| format!("Error writing CSV file: {e}"))?;
+    info!("Exported weekly report ({days} days) to {path}");
+    Ok(days)
+}
+
+/// Same as [`export_weekly_report_csv`] but as the pretty-printed report
+/// object itself — the same camelCase shape the page receives over IPC.
+#[tauri::command]
+pub async fn export_weekly_report_json(
+    db: State<'_, DbState>,
+    path: String,
+    day_starts: Vec<i64>,
+    end_ms: i64,
+) -> Result<usize, String> {
+    let report = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_weekly_report(&day_starts, end_ms)
+        .map_err(|e| format!("Error fetching weekly report: {e}"))?;
+    let json = weekly_report_to_json(&report);
+    let days = report.days.len();
+
+    std::fs::write(&path, json).map_err(|e| format!("Error writing JSON file: {e}"))?;
+    info!("Exported weekly report ({days} days) to {path}");
+    Ok(days)
 }
 
 /// Roadmap item 15: copies the live database file to `dest`. The write-ahead

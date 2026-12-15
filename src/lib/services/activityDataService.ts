@@ -845,3 +845,93 @@ export async function refreshSearch(
         if (requestId === searchRequestId) searchLoading.set(false);
     }
 }
+
+/**
+ * Mirrors the Rust `WeeklyReport` (camelCase over IPC): the week's totals
+ * split into active and idle (`activeMs + idleMs == totalMs`), the previous
+ * week's total for comparison, per-day totals (every requested day present,
+ * zero for days without activity), and the tracked-time top apps and
+ * categories — the same `GroupedEntry` shape the dashboard's lists use.
+ */
+export type WeeklyReport = {
+    days: DailyTotal[];
+    totalMs: number;
+    activeMs: number;
+    idleMs: number;
+    prevTotalMs: number;
+    topApps: GroupedEntry[];
+    topCategories: GroupedEntry[];
+};
+
+// Weekly report (roadmap item 30): one Monday-first calendar week,
+// navigable backwards and forwards, with its own stores and failure mode
+// like every other fixed-window view. The week being viewed is page state
+// (never a module-level store), so refreshes take the anchor date.
+export const weeklyReport = writable<WeeklyReport | null>(null);
+export const weeklyLoading = writable(true);
+export const weeklyError = writable("");
+
+/**
+ * The Monday-first local week containing `anchor` (roadmap item 30): the
+ * local midnight of each of the seven days plus the exclusive end of the
+ * last one (the next Monday's midnight). `getDay()` returns 0 for Sunday,
+ * so `(getDay() + 6) % 7` maps Monday→0 … Sunday→6. DST-correct via the
+ * Date constructor: consecutive entries of `dayStarts` differ by 23 h or
+ * 25 h on DST days, and month/year overflow is handled by the constructor
+ * itself — the week around 2026-01-01 starts on 2025-12-29, for instance.
+ */
+export function weekWindowMs(anchor: Date): { dayStarts: number[]; endMs: number } {
+    const year = anchor.getFullYear();
+    const month = anchor.getMonth();
+    const day = anchor.getDate();
+
+    const mondayOffset = (anchor.getDay() + 6) % 7;
+    const dayStarts: number[] = [];
+    for (let offset = 0; offset < 7; offset++) {
+        dayStarts.push(new Date(year, month, day - mondayOffset + offset).getTime());
+    }
+
+    return {
+        dayStarts,
+        // Day 7 from Monday is always the next Monday — the constructor
+        // handles month (and year) overflow.
+        endMs: new Date(year, month, day - mondayOffset + 7).getTime(),
+    };
+}
+
+// Same stale-response guard as the rest of the service: the week can change
+// twice quickly (two clicks on the prev/next buttons), and a late response
+// from the older request must not overwrite the newer week's report.
+let weeklyRequestId = 0;
+
+/**
+ * Loads the report behind the weekly page (roadmap item 30) for the
+ * Monday-first week containing `now`. Navigation shifts the anchor by whole
+ * weeks and re-calls this; like the detail pages it clears the previous
+ * week's report at request start, so the page never renders another week's
+ * data under this week's header while the request is in flight.
+ */
+export async function refreshWeeklyReport(now: Date = new Date()): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    const { dayStarts, endMs } = weekWindowMs(now);
+
+    const requestId = ++weeklyRequestId;
+    weeklyLoading.set(true);
+    weeklyError.set("");
+    weeklyReport.set(null);
+
+    try {
+        const report = await invoke<WeeklyReport>("get_weekly_report", {
+            dayStarts,
+            endMs,
+        });
+        if (requestId !== weeklyRequestId) return;
+        weeklyReport.set(report);
+    } catch (err) {
+        if (requestId !== weeklyRequestId) return;
+        weeklyError.set(String(err));
+    } finally {
+        if (requestId === weeklyRequestId) weeklyLoading.set(false);
+    }
+}
