@@ -556,12 +556,100 @@ fn send_goal_notification(app: &AppHandle, due: &DueNotification) {
     }
 }
 
+// ---------------------------------------------------------------------
+// Break reminders (roadmap item 35)
+// ---------------------------------------------------------------------
+
+/// Continuous tracked activity after which a break reminder fires. The
+/// acceptance criterion asks for tested scheduling logic, not a
+/// configurable threshold, and `Settings` has no break-related field —
+/// so, like [`SESSION_GAP_TOLERANCE`], this is a constant (DECISIONS.md).
+/// An hour is the classic uninterrupted-work nudge; with the 5 s tick
+/// the reminder lands within one tick of crossing the threshold.
+const BREAK_REMINDER_AFTER: TimeDelta = TimeDelta::minutes(60);
+
+/// Roadmap item 35: the run key that should trigger a break reminder on
+/// this tick, or `None` — the whole scheduling decision in one pure
+/// function (no store, no clock, no OS), so the at-most-once guard is
+/// unit-testable too. The caller records the returned key and stays
+/// quiet on the same run.
+///
+/// The key is the session's `start_time` — unique per row (no ties, see
+/// [`next_session_start`]) — so the caller reminds at most once per run
+/// and, when the run breaks (new session, new key), can remind again.
+///
+/// Gates:
+/// - an idle row never fires — idle time is the break itself (and an
+///   idle sample splits sessions anyway, [`should_extend_session`]);
+/// - a run below [`BREAK_REMINDER_AFTER`] never fires; a backwards
+///   clock step (or a future `start_time`) gives negative elapsed,
+///   below any positive threshold;
+/// - the extend path preserves `start_time`, so elapsed measures the
+///   whole run; the new-session path starts at `now`, so elapsed is ~0;
+/// - a key equal to `reminded_for` (the run already reminded about)
+///   suppresses the repeat — the at-most-once half of the decision.
+fn break_reminder_due(
+    entry: &ActivityEntry,
+    now: DateTime<Utc>,
+    reminded_for: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    if entry.is_idle {
+        return None;
+    }
+    let run_start = entry.start_time;
+    if now - run_start < BREAK_REMINDER_AFTER || reminded_for == Some(run_start) {
+        return None;
+    }
+    Some(run_start)
+}
+
+/// The notification text for a break reminder (roadmap item 35) — pure,
+/// so the wording is unit-tested without any OS access.
+fn break_notification_text(minutes: i64) -> (String, String) {
+    (
+        "Time for a break".to_string(),
+        format!(
+            "You've been active for {} without a break — step away for a few minutes.",
+            format_duration_minutes(minutes)
+        ),
+    )
+}
+
+/// Shows one break reminder through the native OS channel (roadmap
+/// item 35), mirroring the goal path: failures are logged and never
+/// retried. At-most-once per run comes from the in-memory key in
+/// [`run_collector`]; after an app restart the key is gone, so a run
+/// already past the threshold may remind once more (DECISIONS.md).
+fn send_break_notification(app: &AppHandle, entry: &ActivityEntry) {
+    let minutes = (Utc::now() - entry.start_time).num_minutes();
+    let (title, body) = break_notification_text(minutes);
+    match app
+        .notification()
+        .builder()
+        .title(title.clone())
+        .body(body.clone())
+        .show()
+    {
+        Ok(()) => info!(
+            "Sent break notification for the run starting {}: {title} — {body}",
+            entry.start_time,
+        ),
+        Err(e) => error!("Error showing break notification: {e}"),
+    }
+}
+
 pub async fn run_collector(app: AppHandle) {
     let db = app.state::<DbState>();
     // Roadmap item 9: the same pause state the tray menu toggles.
     let pause = app.state::<PauseState>();
     let mut ticker = interval(Duration::from_secs(5));
     let mut was_paused = false;
+    // Roadmap item 35: the run key (the session's `start_time`) already
+    // reminded about, kept in memory for the life of this task — at most
+    // one break notification per run, and a new session starts with a
+    // fresh key. Deliberately not persisted: an app restart mid-run may
+    // remind once more (DECISIONS.md).
+    let mut break_reminded_for: Option<DateTime<Utc>> = None;
 
     // Roadmap item 13: enforce the retention period once at startup,
     // before the first tick. Settings and purge failures are logged and
@@ -643,6 +731,16 @@ pub async fn run_collector(app: AppHandle) {
             collect_tick(&*store, &sample, Utc::now)
         };
         if let Some(entry) = entry {
+            // Roadmap item 35: break reminder for the run just persisted.
+            // Borrows the entry before it moves into `send_status`, and
+            // runs outside the DB lock — the OS show call never blocks
+            // the collector's store. A run is "continuous" by the house
+            // session definition: same app, same idle/audio state, gaps
+            // within tolerance (see `should_extend_session`).
+            if let Some(run_start) = break_reminder_due(&entry, Utc::now(), break_reminded_for) {
+                break_reminded_for = Some(run_start);
+                send_break_notification(&app, &entry);
+            }
             send_status(&app, entry);
         }
     }
@@ -749,11 +847,11 @@ fn is_user_idle(threshold_secs: u64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_goal_notifications, classify_idle, collect_tick, counts_as_active,
-        format_duration_minutes, is_excluded, is_time_continuous, local_calendar_anchors,
-        local_midnight_ms, next_session_end, next_session_start, notification_text,
-        scope_display_name, should_extend_session, ActivityStore, GoalNotificationStore, Sample,
-        SESSION_GAP_TOLERANCE,
+        break_notification_text, break_reminder_due, check_goal_notifications, classify_idle,
+        collect_tick, counts_as_active, format_duration_minutes, is_excluded, is_time_continuous,
+        local_calendar_anchors, local_midnight_ms, next_session_end, next_session_start,
+        notification_text, scope_display_name, should_extend_session, ActivityStore,
+        GoalNotificationStore, Sample, BREAK_REMINDER_AFTER, SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
     use crate::shared::structs::{ActivityEntry, Goal, GoalProgress, Settings};
@@ -2035,5 +2133,185 @@ mod tests {
         assert_eq!(due[0].goal.id, week_goal.id);
         assert_eq!(due[0].period_start_ms, week_start);
         assert!(check_goal_notifications(&db, || now).is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Roadmap item 35: break reminders — threshold logic, run keys,
+    // wording, and the tick wiring. (Delivery to the OS is manual — see
+    // MANUAL_CHECKS.md.)
+    // -----------------------------------------------------------------
+
+    /// An active entry for a run that started `started_ago` before `now`
+    /// and is still ongoing — its `end_time` sits one second before
+    /// `now`, inside `SESSION_GAP_TOLERANCE`, so a tick extends it
+    /// instead of starting a new row.
+    fn ongoing_run(started_ago: TimeDelta, now: DateTime<Utc>, app: &str) -> ActivityEntry {
+        ActivityEntry {
+            start_time: now - started_ago,
+            end_time: now - TimeDelta::seconds(1),
+            title: format!("{app} title"),
+            process_path: PathBuf::from(format!("C:\\{app}\\{app}.exe")),
+            app_name: app.to_string(),
+            is_idle: false,
+            is_audio_playing: false,
+        }
+    }
+
+    #[test]
+    fn break_reminder_fires_only_at_or_above_the_threshold() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+
+        // One second below the threshold: quiet.
+        assert!(break_reminder_due(
+            &ongoing_run(BREAK_REMINDER_AFTER - TimeDelta::seconds(1), now, "Code"),
+            now,
+            None
+        )
+        .is_none());
+
+        // Exactly at the threshold: due, keyed on the run's start.
+        assert_eq!(
+            break_reminder_due(&ongoing_run(BREAK_REMINDER_AFTER, now, "Code"), now, None),
+            Some(now - BREAK_REMINDER_AFTER)
+        );
+
+        // Well past: still due — the at-most-once key dedups the repeats.
+        assert_eq!(
+            break_reminder_due(&ongoing_run(TimeDelta::hours(3), now, "Code"), now, None),
+            Some(now - TimeDelta::hours(3))
+        );
+    }
+
+    #[test]
+    fn break_reminder_ignores_idle_runs_and_backwards_clocks() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+
+        // An idle run never fires: idle time is the break itself, and an
+        // idle sample splits sessions anyway (should_extend_session).
+        let mut idle = ongoing_run(TimeDelta::hours(3), now, "Code");
+        idle.is_idle = true;
+        assert!(break_reminder_due(&idle, now, None).is_none());
+
+        // A start in the future (backwards clock step, NTP correction):
+        // negative elapsed is below any positive threshold.
+        let mut future = ongoing_run(TimeDelta::hours(3), now, "Code");
+        future.start_time = now + TimeDelta::minutes(5);
+        assert!(break_reminder_due(&future, now, None).is_none());
+    }
+
+    #[test]
+    fn the_at_most_once_key_suppresses_repeats_and_resets_with_new_runs() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let run = ongoing_run(TimeDelta::hours(2), now, "Code");
+
+        // The first tick past the threshold fires, keyed on the run.
+        let key = break_reminder_due(&run, now, None);
+        assert_eq!(key, Some(now - TimeDelta::hours(2)));
+
+        // Every later tick of the same run — the caller has recorded the
+        // key — stays quiet. Without the guard these would all re-fire.
+        assert_eq!(break_reminder_due(&run, now, key), None);
+        assert_eq!(
+            break_reminder_due(&run, now + TimeDelta::seconds(5), key),
+            None
+        );
+
+        // The run broke: a new session row keys differently, so the
+        // reminder may fire again.
+        let later = now + TimeDelta::hours(3);
+        let next_run = ongoing_run(TimeDelta::hours(2), later, "Code");
+        let next_key = break_reminder_due(&next_run, later, key);
+        assert_eq!(next_key, Some(later - TimeDelta::hours(2)));
+        assert_ne!(next_key, key, "a new run must not inherit the old key");
+    }
+
+    #[test]
+    fn break_wording_carries_the_continuous_duration() {
+        let (title, body) = break_notification_text(90);
+        assert_eq!(title, "Time for a break");
+        assert!(
+            body.contains("for 1 h 30 min without"),
+            "the body must carry the formatted run duration: {body}"
+        );
+
+        // The exact-hour abbreviation is pinned tightly enough that
+        // "11 h" or "1 h 30 min" cannot satisfy it.
+        let (_, body) = break_notification_text(60);
+        assert!(
+            body.contains("for 1 h without"),
+            "exact hours abbreviate: {body}"
+        );
+    }
+
+    /// A store whose `latest` actually evolves like the database's —
+    /// inserts and extends replace it — so a multi-tick test reads as a
+    /// sequence instead of re-reading a static fixture. Settings are the
+    /// defaults (tracking on, nothing excluded).
+    #[derive(Default)]
+    struct EvolvingStore {
+        latest: RefCell<Option<ActivityEntry>>,
+    }
+
+    impl ActivityStore for EvolvingStore {
+        fn settings(&self) -> std::result::Result<Settings, Box<dyn std::error::Error>> {
+            Ok(Settings::default())
+        }
+
+        fn latest_entry(&self) -> duckdb::Result<Option<ActivityEntry>> {
+            Ok(self.latest.borrow().clone())
+        }
+
+        fn store_entry(&self, entry: &ActivityEntry) -> duckdb::Result<()> {
+            *self.latest.borrow_mut() = Some(entry.clone());
+            Ok(())
+        }
+
+        fn extend_latest_entry(&self, entry: &ActivityEntry) -> duckdb::Result<usize> {
+            *self.latest.borrow_mut() = Some(entry.clone());
+            Ok(1)
+        }
+    }
+
+    /// Roadmap item 35: the tick wiring — `collect_tick`'s persisted
+    /// entry feeds `break_reminder_due`, so an unbroken long run surfaces
+    /// a reminder key once, while any state change (new app, idle) starts
+    /// a fresh run that is not due. The store evolves across ticks like
+    /// the real database.
+    #[test]
+    fn collect_tick_feeds_the_break_reminder_key() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let store = EvolvingStore {
+            latest: RefCell::new(Some(ongoing_run(TimeDelta::hours(2), now, "Code"))),
+        };
+
+        // Tick 1 extends the two-hour-old run; the extend path preserves
+        // `start_time`, so the result is due, keyed on the run's start.
+        let entry = collect_tick(&store, &sample_env("Code"), || now).unwrap();
+        assert_eq!(entry.start_time, now - TimeDelta::hours(2));
+        let key = break_reminder_due(&entry, now, None);
+        assert_eq!(key, Some(now - TimeDelta::hours(2)));
+
+        // Tick 2, five seconds later, same run: the recorded key
+        // suppresses the repeat — at most one toast per run.
+        let later = now + TimeDelta::seconds(5);
+        let entry = collect_tick(&store, &sample_env("Code"), || later).unwrap();
+        assert_eq!(entry.start_time, now - TimeDelta::hours(2));
+        assert_eq!(break_reminder_due(&entry, later, key), None);
+
+        // Tick 3 switches apps: the fresh row starts at `now`, so the
+        // new run is not due (elapsed ~0).
+        let switch = later + TimeDelta::seconds(5);
+        let entry = collect_tick(&store, &sample_env("Word"), || switch).unwrap();
+        assert_eq!(entry.start_time, switch);
+        assert_eq!(break_reminder_due(&entry, switch, key), None);
+
+        // Tick 4 goes idle: the break has begun — an idle row never fires.
+        let idle_at = switch + TimeDelta::seconds(5);
+        let mut idle_sample = sample_env("Code");
+        idle_sample.is_idle = true;
+        let entry = collect_tick(&store, &idle_sample, || idle_at).unwrap();
+        assert!(entry.is_idle);
+        assert_eq!(entry.start_time, idle_at);
+        assert_eq!(break_reminder_due(&entry, idle_at, key), None);
     }
 }
