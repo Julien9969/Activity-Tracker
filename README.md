@@ -57,6 +57,18 @@ Behaviour that cannot be automated (real window tracking, audio-session detectio
 - **Away-time label prompt** — when an observed idle segment ends, a non-blocking banner offers to label the away time; runs containing audio-playing time are never offered (that time is already counted), and prompts queue so no segment is silently dropped.
 - **Website-domain parser** — a pure, unit-tested parser extracts website domains from browser window titles and recognises browser app names; collector wiring is deferred (parser only, per the roadmap).
 
+## Features (M4 — Views and reports)
+
+- **Dashboard with real numbers** — today's total, active vs idle split, top apps and categories, each compared with the previous period of the same length; every figure comes from a tested query over the real store (temp-DB tests + E2E rendering).
+- **Timeline from recorded activity** — sessions render from backend queries with zoom, filters and per-session details; the fake placeholder data is gone.
+- **Real-data calendar** — per-day totals come from a tested query and hovering a day shows its total.
+- **Date range picker** — day, week, month, year and custom ranges drive every page; the range computation is unit-tested, including month/year boundaries.
+- **Trends** — hours of day, days of week, longest focus blocks and app-switching frequency, each a tested aggregation with rendered pages.
+- **Per-app and per-category detail pages** — breakdowns from tested queries on dedicated routes.
+- **Search across apps and window titles** — a parameterized query that matches case-insensitively and nothing else; SQL-injection attempts are covered by tests.
+- **Weekly report, exportable** — a Monday-first week page with CSV and JSON export; the exported files match the report data (test).
+- **Donut chart with a meaningful center label** — the center shows tracked time, and per-app colors are stable across renders (unit-tested assignment).
+
 ## Development
 
 ```bash
@@ -102,8 +114,3 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 - [ROADMAP.md](ROADMAP.md) — milestone plan with per-item acceptance criteria
 - [DECISIONS.md](DECISIONS.md) — design decisions and their rationale
 - [MANUAL_CHECKS.md](MANUAL_CHECKS.md) — how to verify what automation cannot
-
-
-# TODO 
-total time on hover calendar 
-snooze
