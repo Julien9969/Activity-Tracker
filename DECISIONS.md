@@ -2041,8 +2041,8 @@ missing until now. This item builds the management layer on top:
   snooze from a plain manual pause; an expired snooze under a still-active
   manual pause correctly falls back to "Paused".
 - **The tooltip refreshes on interaction and once a minute.** Menu events
-  and tray events push a fresh tooltip immediately (so pause/resume/snooze
-  show up at once), and a background task re-renders it every 60 s because
+  push a fresh tooltip immediately (so pause/resume/snooze show up at
+  once), and a background task re-renders it every 60 s because
   the recorded total grows while the app sits in the taskbar. The tray was
   given the id `main-tray` (`TrayIconBuilder::with_id`) so the event
   closures can fetch it back via `app.tray_by_id("main-tray")`.
