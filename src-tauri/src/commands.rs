@@ -10,9 +10,9 @@ use crate::core::export::{
 use crate::core::icons::get_icons_path;
 use crate::database::DbState;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DailyTotal, DashboardSummary, Goal,
-    GoalHistoryPoint, GoalProgress, GoalStreak, GroupedEntry, IconEntry, Project, Settings, Tag,
-    TimelineSession, TrendSession, WeeklyReport,
+    ActivityEntry, CategorizationRule, Category, CurrentActivity, DailyTotal, DashboardSummary,
+    Goal, GoalHistoryPoint, GoalProgress, GoalStreak, GroupedEntry, IconEntry, Project, Settings,
+    Tag, TimelineSession, TrendSession, WeeklyReport,
 };
 
 #[tauri::command]
@@ -925,6 +925,21 @@ pub async fn get_goal_streaks(
         .map_err(|e| format!("Database lock error: {e}"))?
         .get_goal_streaks(day_start_ms, week_start_ms, now_ms)
         .map_err(|e| format!("Error loading goal streaks: {e}"))
+}
+
+/// Roadmap item 36: the newest collector-recorded activity and its
+/// category's productivity level. The focus page polls this while a
+/// session runs; the distracting-app warning fires only when the level is
+/// `"distracting"` (an uncategorised row has no level and never warns).
+/// `None` when nothing has been recorded yet.
+#[tauri::command]
+pub async fn get_current_activity(
+    db: State<'_, DbState>,
+) -> Result<Option<CurrentActivity>, String> {
+    db.lock()
+        .map_err(|e| format!("Database lock error: {e}"))?
+        .get_current_activity()
+        .map_err(|e| format!("Error loading current activity: {e}"))
 }
 
 /// Maps a CRUD error for any entity to a readable message: a missing id

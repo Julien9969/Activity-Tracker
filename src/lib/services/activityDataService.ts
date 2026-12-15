@@ -952,3 +952,42 @@ export async function refreshWeeklyReport(now: Date = new Date()): Promise<void>
         if (requestId === weeklyRequestId) weeklyLoading.set(false);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Roadmap item 36: the current activity behind the focus page's
+// distracting-app warning.
+// ---------------------------------------------------------------------------
+
+/** Mirrors the Rust `CurrentActivity` (camelCase over IPC). */
+export type CurrentActivity = {
+    appName: string;
+    isIdle: boolean;
+    categoryName: string | null;
+    productivityLevel: string | null;
+};
+
+export const currentActivity = writable<CurrentActivity | null>(null);
+export const currentActivityError = writable("");
+
+/**
+ * Loads the newest collector-recorded activity and its category's
+ * productivity level. `null` means nothing has been recorded yet — an
+ * empty table, not a failure. The focus page polls this every 5 s while
+ * a run is active, with no stale-response guard: a slow invoke can be
+ * overtaken by a later poll, leaving the older response to hold a stale
+ * snapshot until the next poll lands — one poll interval of staleness at
+ * most, the bounded design recorded in DECISIONS.md.
+ */
+export async function refreshCurrentActivity(): Promise<void> {
+    if (typeof window === "undefined") return;
+
+    try {
+        const activity = await invoke<CurrentActivity | null>(
+            "get_current_activity"
+        );
+        currentActivity.set(activity);
+        currentActivityError.set("");
+    } catch (err) {
+        currentActivityError.set(String(err));
+    }
+}

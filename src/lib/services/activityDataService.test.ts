@@ -22,6 +22,8 @@ import {
   CHART_COLORS,
   chartData,
   countAppSwitches,
+  currentActivity,
+  currentActivityError,
   dailyTotals,
   dashboard,
   dashboardError,
@@ -36,6 +38,7 @@ import {
   refreshCalendar,
   refreshCategories,
   refreshCategoryDetail,
+  refreshCurrentActivity,
   refreshDashboard,
   refreshData,
   refreshSearch,
@@ -65,6 +68,7 @@ import {
   weeklyReport,
   weekWindowMs,
   type Category,
+  type CurrentActivity,
   type DashboardSummary,
   type DailyTotal,
   type TrendSession,
@@ -157,6 +161,8 @@ beforeEach(() => {
   weeklyReport.set(null);
   weeklyError.set("");
   weeklyLoading.set(true);
+  currentActivity.set(null);
+  currentActivityError.set("");
   selectDay(2026, 1, 15);
 });
 
@@ -1679,5 +1685,46 @@ describe("refreshWeeklyReport", () => {
     release(fresh);
     await pending;
     expect(get(weeklyReport)).toEqual(fresh);
+  });
+});
+
+describe("refreshCurrentActivity", () => {
+  it("loads the newest activity and its category level", async () => {
+    const calls: string[] = [];
+    const distracting: CurrentActivity = {
+      appName: "Twitter",
+      isIdle: false,
+      categoryName: "Social",
+      productivityLevel: "distracting",
+    };
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      return distracting;
+    });
+
+    await refreshCurrentActivity();
+
+    expect(calls).toEqual(["get_current_activity"]);
+    expect(get(currentActivity)).toEqual(distracting);
+    expect(get(currentActivityError)).toBe("");
+  });
+
+  it("treats an empty database as null, not a failure", async () => {
+    mockIPC(() => null);
+
+    await refreshCurrentActivity();
+
+    expect(get(currentActivity)).toBeNull();
+    expect(get(currentActivityError)).toBe("");
+  });
+
+  it("surfaces backend failures in the current-activity error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshCurrentActivity();
+
+    expect(get(currentActivityError)).toContain("db exploded");
   });
 });

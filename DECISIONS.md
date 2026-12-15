@@ -1817,3 +1817,87 @@ without asking, with the reason.
   logged and never retried, and the show call runs outside the DB lock
   (the entry is owned before the send). Success log line:
   `Sent break notification for the run starting <ts>: <title> — <body>`.
+
+## Item 36: focus sessions and the distracting-app warning (M5)
+
+- **The Pomodoro timer is frontend-only; the backend gained exactly one
+  read.** The state machine is pure TypeScript (`src/lib/focus/pomodoro.ts`):
+  phases, boundaries and the completed counter fold through `tick(state, now)`
+  with an injected clock, so the 17 unit tests need no DOM, Tauri or database.
+  The only backend need is "what is in the foreground now, and is its category
+  distracting" — one new command, `get_current_activity`, returning the newest
+  collector row (`WHERE manual IS NOT TRUE ORDER BY start_time DESC LIMIT 1`,
+  the same manual-skip rule as `get_latest_entry`, so a hand-typed row can
+  never pin the focus page's view) LEFT JOINed to its category for the name
+  and productivity level. `CurrentActivity` serializes camelCase
+  (`appName`, `isIdle`, `categoryName`, `productivityLevel`); an empty
+  database is `Ok(None)` — "nothing recorded yet" is not an error, and the
+  page simply has nothing to warn about. No timer state, no persistence, no
+  schema change: the acceptance criteria ask for a tested state machine and a
+  per-category warning, not a durable scheduler.
+- **One transition per tick, no catch-up chaining.** `tick` crosses at most
+  one phase boundary per call; a jump spanning two boundaries (a suspended
+  laptop) crosses the second on the next tick. This matches Playwright's
+  `fastForward` semantics ("only fires due timers at most once") and keeps the
+  fold trivially testable; the cost is at most one heartbeat (≤ 1 s) of extra
+  delay after a long suspension — invisible on a 25-minute timer. The page
+  also re-syncs its display clock (`now = Date.now()`) inside Start/Skip, so
+  a fresh phase never renders one second too long while the heartbeat lags.
+- **No persistence across reload or navigation.** Leaving `/focus` unmounts
+  the component and the run is gone — the card says so. Chosen over
+  localStorage/session storage: a resurrected timer would have to answer "what
+  should the countdown say after an hour away", and the honest answer (restart
+  the phase) is exactly what a fresh mount does anyway.
+- **Fixed classic durations: 25/5/15, long break every fourth focus.** The
+  roadmap asks for "a Pomodoro timer"; the classic scheme is the simplest
+  defensible reading, and the constants are exported and interpolated into the
+  page subtitle so they are discoverable. No settings fields — same reasoning
+  as item 35's hardcoded break threshold: no acceptance criterion asks for
+  configurability, and a `Settings` field would drag the settings UI and
+  validation along.
+- **The warning is an in-app banner, during focus phases only.**
+  `isDistractingActivity` (`src/lib/focus/warning.ts`, 6 unit tests) is a pure
+  predicate: false for a missing activity, false while idle (idle time is
+  already the break — item 35's rationale — and a banner for an unattended
+  machine helps nobody), true only when
+  `productivityLevel === "distracting"`, the exact string of the item-18
+  constants, case-sensitive like every other level comparison in the codebase.
+  The page renders the banner only while `phase === "focus"`: breaks are for
+  stepping away, so a distracting app during a break is never nagged
+  (E2E-pinned). In-app banner over native toast: the warning concerns the app
+  the user is looking at right now, and a toast would compete with the timer
+  UI for attention; the banner sits inside the focus card with `role="alert"`.
+- **Activity polling runs only while a run is active.**
+  `refreshCurrentActivity` fires immediately on Start and then every 5 s —
+  the collector's own cadence, so polling faster would only read a row that
+  has not changed yet. An idle page makes zero IPC calls (E2E-pinned). A
+  failed poll sets `currentActivityError` and the page shows it beside the
+  timer without stopping the countdown (E2E-pinned); the last known activity
+  is kept.
+- **No request-counter guard in `refreshCurrentActivity`.** The timeline's
+  range reloads need one because overlapping queries can return out of order;
+  here the poller is a single interval and each invoke is local IPC settling
+  in milliseconds, so the store is always a latest-activity snapshot applied
+  in arrival order — the worst case is one ≤ 5 s poll of staleness, corrected
+  by the next poll and re-evaluated by the derived warning predicate on every
+  store change.
+- **Known gap: no category/rule management UI.** Categories and rules ship as
+  storage + IPC only (items 16–18, backend-only by their acceptance
+  criteria), so marking an app "distracting" for a real check is a documented
+  storage-layer step in MANUAL_CHECKS.md. Item 36 does not add a UI for it —
+  the criteria cover the warning logic and the focus page, and a management
+  UI is its own feature with no roadmap item behind it yet.
+- **E2E fake-clock pattern for timer tests** (reusable by item 37's
+  quiet-hours tests): `page.clock.install({ time })` installs fake
+  `Date`/timers but the clock keeps ticking with real time; the documented
+  freeze is install → goto → let the page mount → `pauseAt(later)`. `pauseAt`
+  refuses backward moves and the fake clock advances between the read and the
+  call, so the spec reads `Date.now()` and pauses a few seconds ahead — the
+  forward jump only fires the idle heartbeat once, a no-op.
+  `fastForward(ticks)` fires each due timer at most once, which pairs with the
+  one-transition-per-tick fold: jumping a full phase length always crosses the
+  boundary regardless of how much time elapsed before the jump (countdown-
+  precision assertions must account for the elapsed margin; phase assertions
+  need not).
+- **No new dependencies** — the page reuses the Card/Button components and
+  the lucide icon set already in use.

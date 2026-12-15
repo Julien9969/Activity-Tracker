@@ -162,6 +162,22 @@ fn default_productivity_level() -> String {
     "neutral".to_string()
 }
 
+/// The newest **collector-recorded** activity together with its category's
+/// name and productivity level (roadmap item 36). The focus page polls this
+/// while a session runs and warns when the app in front of the user belongs
+/// to a `"distracting"` category. `category_name` and `productivity_level`
+/// are `None` when the row has no category — no judgement has been made, so
+/// the warning must not fire. Manual rows (roadmap item 20) are excluded:
+/// they are not what is on screen right now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentActivity {
+    pub app_name: String,
+    pub is_idle: bool,
+    pub category_name: Option<String>,
+    pub productivity_level: Option<String>,
+}
+
 /// One automatic-categorization rule (roadmap item 17). The three pattern
 /// fields are case-insensitive substring matches against the entry's app
 /// name, process path and window title; a blank pattern does not constrain
