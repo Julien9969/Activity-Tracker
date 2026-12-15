@@ -57,6 +57,8 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: the UI offers a label prompt on idle→active transition without blocking input (E2E with mocked events); skipping is always possible.
 - [x] 22. Website tracking from browser window titles
   - Accept: a unit-tested parser extracts domains from browser window titles; only title parsing is implemented — a browser extension is out of scope unless it can be tested.
+- [ ] 49. Custom app groups: create categories and assign apps with categorization rules
+  - Accept: users can create and manage custom categories and app-matching rules in the UI; rules categorize matching historical and future activity; the category detail page shows combined tracked time for its apps (backend tests and UI/E2E tests).
 
 ## M4. Views and reports
 
@@ -96,14 +98,12 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
 
 ## M6. Desktop polish
 
-- [ ] 38. First-run onboarding that explains what is recorded and where it is stored
-  - Accept: onboarding shows exactly once on a fresh profile (E2E with mocked storage), can be dismissed, and the DB path shown matches the configured location.
 - [ ] 39. Light, dark and system themes
   - Accept: theme toggle persists and applies (E2E); visual appearance in all themes is in `MANUAL_CHECKS.md`.
 - [ ] 40. Tray shows today's total and tracking state
   - Accept: tray tooltip/menu text is generated from a tested function; actual tray rendering is in `MANUAL_CHECKS.md`.
-- [ ] 41. Global keyboard shortcut for pause and resume
-  - Accept: shortcut registration logic is wired to the pause state (test where automatable); the live hotkey is in `MANUAL_CHECKS.md`.
+- [ ] 41. Remove duplicated calendar from main page keeping the one from side bar
+
 - [ ] 42. Accessibility: keyboard navigation, labels, contrast
   - Accept: interactive elements are reachable and labelled (E2E keyboard-navigation checks); contrast/visual audit is in `MANUAL_CHECKS.md`.
 - [ ] 43. Empty, loading and error states on every page
@@ -116,3 +116,4 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: version is set consistently and a CHANGELOG exists; running the installer is in `MANUAL_CHECKS.md` (never claim it works without it).
 - [ ] 47. Remove or disable any settings control that still does nothing
   - Accept: every control on the settings page is wired to persisted state or removed (audit + E2E); no fake toggles remain.
+- [ ] 48. cleanup database migration, only need to be able to migrate from database of commit 972ed6a832eaf3f1c3bef85abcfc8a3f63b3af6b
