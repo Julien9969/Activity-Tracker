@@ -1540,3 +1540,27 @@ without asking, with the reason.
   against an independent copy of the rule (determinism, palette membership,
   rank-order independence, non-constant spread).
 - **No new dependencies** — the hash is ~6 lines of `Math.imul`.
+
+## Build environment: DuckDB rebuilds (M4 close)
+
+- **Always run cargo from `src-tauri/`** — the MSVC 14.5x shim
+  (`[env] CXXFLAGS` in `src-tauri/.cargo/config.toml`, added in `eb739e0`)
+  is only applied when cargo's config discovery finds that file, and
+  discovery walks up from the *current directory*, not from
+  `--manifest-path`. Invoking `cargo test --manifest-path
+  src-tauri/Cargo.toml` from the repository root leaves `CXXFLAGS` unset,
+  which mismatches the value recorded in the libduckdb-sys fingerprint and
+  forces the build script to re-run.
+- **A re-run of the libduckdb-sys build script is a full C++ rebuild** —
+  cc-rs has no staleness skip: every execution recompiles all 275 DuckDB
+  translation units and re-assembles the 2 GB archive (~4.5 min observed
+  on this machine). With the fingerprint fresh (the normal case from
+  `src-tauri/`), clippy and tests skip the C++ build entirely.
+- **The 24-way `cl.exe` fallback is an OOM hazard here** — libduckdb-sys
+  enables cc-rs's `parallel` feature; when jobserver tokens are unavailable
+  cc falls back to `available_parallelism()` (24 on this machine). On a
+  32 GB machine with ~15 GB free, 24 parallel compilations of the heavy
+  DuckDB TUs get processes OOM-killed by Windows — exit code 2 with zero
+  diagnostics, which looks like a compiler error but is not. Keep other
+  heavy loads off the machine during any DuckDB rebuild, and treat silent
+  `cl.exe` exit-2 failures as memory kills first.
