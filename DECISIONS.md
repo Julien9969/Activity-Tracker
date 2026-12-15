@@ -1684,3 +1684,81 @@ without asking, with the reason.
   ~1.8e12) comes within a factor of ~5,000. The progress test now also
   pins the documented id order (`list_goals` → `ORDER BY id`, progress
   keeps it).
+
+## Item 34: native goal notifications (M5)
+
+- **The collector drives notifications, not the UI (Design B).** The tick
+  hook sits after the pause check in `run_collector` and runs every
+  unpaused 5 s tick, independently of the tracking toggle — a reached goal
+  must notify even when tracking is off, and the webview is hidden or
+  throttled most of the time, so a frontend timer would miss periods. The
+  trigger is exactly `get_goal_progress`'s `reached` flag: one code path
+  answers for both `"min"` and `"max"` goals with the same progress the
+  goals page shows, so a notification can never contradict the UI.
+- **Documented exception to item 33's "client owns the calendar":** the
+  backend computes the period anchor itself via `chrono::Local`
+  (`local_calendar_anchors`: week → Monday-start week, day/unknown → local
+  midnight). Item 33's rule holds for *user-facing queries* (the client
+  sends its anchors); a background notifier has no client to send them, so
+  the backend must own the calendar here. Local midnight is DST-robust
+  (`local_midnight_ms` tries 00:00 then 01:00 via `and_local_timezone(Local)
+  .earliest()`; an unreachable-spring-forward day falls back to UTC midnight
+  of the same date — one day can be off by an hour, never by a day). The
+  anchor travels with each due notification (`DueNotification::
+  period_start_ms`) as the dedup key.
+- **Dedup is claim-before-send, at-most-once.** Migration v10 adds
+  `goal_notifications(goal_id, period_start_ms)` with the house table shape
+  (no foreign keys, no UNIQUE, no indexes — ids/links are managed in Rust
+  under the mutex, and a claim row is written by `INSERT` only after a
+  `SELECT` miss). The claim is inserted *before* the native call: a failed
+  send is never retried (a toast the user missed is not the app's to
+  re-shout every 5 s), and a failed claim records nothing, so the next tick
+  can still notify. There is deliberately **no retention purge** of claim
+  rows: pruning by age would resurrect notifications for a period that is
+  still in progress ("the Tuesday bug" — a week goal claimed Monday would
+  re-fire mid-week once Monday's claim aged out). Claims are cleaned when
+  the goal itself is deleted — by `delete_goal` and by `delete_category`
+  (which deletes category-scoped goals; review caught the missed path) —
+  because ids are reused (`MAX(id)+1`): a stale claim would silently
+  swallow the next goal's first notification.
+- **Already-reached-on-create notifies immediately**: the tick recomputes
+  progress from scratch, so a goal created after the fact (or a limit
+  crossed by a manual entry) fires on the next tick rather than waiting for
+  the next natural period boundary.
+- **Dependency: `tauri-plugin-notification = "=2.4.0"` (exact pin).** The
+  toolchain is rustc/cargo 1.88.0 and stays there for the project's life;
+  the plugin's Rust-side path (`app.notification().builder()…show()`) needs
+  no capabilities entries (permissions gate the JS IPC only). Cargo.toml
+  pins exactly because a caret range re-resolved once already during this
+  item (see below) — the lockfile is the contract.
+- **`notify-rust` is pinned to 4.17.0 in Cargo.lock** (`cargo update
+  notify-rust@4.18.2 --precise 4.17.0`, which also downgrades
+  `tauri-winrt-notification` 0.8.1→0.7.3). The plugin depends on
+  `notify-rust = "4.11"` behind a cfg that includes Windows, so the resolver
+  picked 4.18.2, whose MSRV is 1.89.0 — one past the toolchain ceiling
+  (verified per-version via the crates.io API: the bump lands at 4.18.0;
+  4.17.0 and earlier declare 1.63.0). The pin lives only in the lockfile;
+  if a future dependency legitimately needs notify-rust ≥ 4.18, the
+  toolchain must move first.
+- **Quiet hours are item 37's, not this item's.** No settings, no
+  suppression window here: the notification fires whenever a period is
+  reached. Item 37 will add the daily-summary notification and the quiet
+  window, and the suppression decision will apply to both.
+- **`DueNotification::period_start_ms` stays on the struct** even though
+  the lib code no longer reads it after the send: it *is* the per-period
+  anchor logic, the tests assert on it, and the success log carries it
+  (`Sent goal notification for goal <id> (period start <ms>)`) so a
+  manual check can see exactly which period a toast belonged to.
+- **Known approximations, accepted (review findings):** (1) the dedup key
+  is the *local* calendar anchor, so a system timezone change or clock
+  jump mid-period re-anchors the period — the same absolute day can then
+  claim a "new" period (a duplicate toast) or move the anchor backward
+  (a due toast suppressed). DST within one zone is handled; travel and
+  manual clock changes are not, and the at-most-once tolerance makes both
+  outcomes acceptable rather than a bug. (2) Every unpaused tick
+  recomputes full goal progress under the global DB mutex (one `SUM` per
+  goal over `activityRecords`), so lock-hold time grows with goals ×
+  records. The collector never deadlocks (the native `show()` runs after
+  the guard drops, and the collector is the only claim writer) and the
+  workload is small for a single-user desktop app — but a heavy goal set
+  would delay other DB users; revisit only if real data shows it.

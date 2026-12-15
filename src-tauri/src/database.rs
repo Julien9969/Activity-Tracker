@@ -82,6 +82,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 9,
         apply: migrate_v9,
     },
+    Migration {
+        version: 10,
+        apply: migrate_v10,
+    },
 ];
 
 /// Sensible default categories seeded once on a fresh (or upgraded)
@@ -422,6 +426,31 @@ fn migrate_v9(conn: &Connection) -> Result<()> {
         params![Utc::now()],
     )?;
     conn.execute("INSERT INTO schema_meta(version) VALUES (9)", params![])?;
+    Ok(())
+}
+
+/// v10 adds the goal notification dedup table (roadmap item 34): one row
+/// per `(goal, period)` pair whose notification the collector has already
+/// claimed. No UNIQUE constraint on purpose — the claim is a
+/// check-then-insert under the single database mutex with the collector as
+/// the only writer, a duplicate row would be harmless (the lookup still
+/// finds it), while a constraint violation would poison the DuckDB
+/// connection, the failure mode the house rules avoid. `BIGINT` because
+/// the epoch-ms anchors exceed `INTEGER`. No index: the table holds at
+/// most one row per goal per period and is cleaned through
+/// [`Database::delete_goal`] and [`Database::delete_category`], so it
+/// stays tiny. Like every migration the statements are idempotent and the
+/// bookkeeping INSERT runs last.
+fn migrate_v10(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS goal_notifications (
+            goal_id INTEGER NOT NULL,
+            period_start_ms BIGINT NOT NULL,
+            notified_at TIMESTAMP NOT NULL
+        )",
+        params![],
+    )?;
+    conn.execute("INSERT INTO schema_meta(version) VALUES (10)", params![])?;
     Ok(())
 }
 
@@ -875,7 +904,9 @@ impl Database {
     /// different category). The project and tag links (roadmap item 19)
     /// die with it for the same reason, as do the goals scoped to it
     /// (roadmap item 32): a dangling goal would silently start counting
-    /// time for whichever category later reuses the id. Fails with
+    /// time for whichever category later reuses the id — along with their
+    /// notification claims (roadmap item 34): a stale claim would suppress
+    /// the next goal wearing a reused id's first toast. Fails with
     /// [`duckdb::Error::QueryReturnedNoRows`] when `id` does not exist.
     pub fn delete_category(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.require_category(id)?;
@@ -890,6 +921,18 @@ impl Database {
         self.conn.execute(
             "DELETE FROM category_tags WHERE category_id = ?1",
             params![id],
+        )?;
+        // Notification claims die with the goals (roadmap item 34): ids
+        // are reused via `MAX(id) + 1`, and an orphaned claim would
+        // suppress the next goal's first toast. The subquery must run
+        // while the goals still exist.
+        self.conn.execute(
+            "DELETE FROM goal_notifications
+             WHERE goal_id IN (
+                 SELECT id FROM goals
+                 WHERE scope_type = 'category' AND scope_value = ?1
+             )",
+            params![id.to_string()],
         )?;
         self.conn.execute(
             "DELETE FROM goals WHERE scope_type = 'category' AND scope_value = ?1",
@@ -1316,11 +1359,18 @@ impl Database {
 
     /// Deletes a goal. Fails with [`duckdb::Error::QueryReturnedNoRows`]
     /// when `id` does not exist. Recorded time is never touched — a goal
-    /// is a target, not a link.
+    /// is a target, not a link. Its notification claims (roadmap item 34)
+    /// are deleted with it: ids are reused via `MAX(id) + 1`, and a stale
+    /// claim for a reused id would suppress the new goal's first
+    /// notification.
     pub fn delete_goal(&self, id: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.require_goal(id)?;
         self.conn
             .execute("DELETE FROM goals WHERE id = ?1", params![id])?;
+        self.conn.execute(
+            "DELETE FROM goal_notifications WHERE goal_id = ?1",
+            params![id],
+        )?;
         info!("Deleted goal {id}");
         Ok(())
     }
@@ -1741,6 +1791,54 @@ impl Database {
             current_complete,
             &past_counts,
         ))
+    }
+
+    // -----------------------------------------------------------------
+    // Goal notifications (roadmap item 34)
+    // -----------------------------------------------------------------
+
+    /// Claims the notification for `goal_id` in the period starting at
+    /// `period_start_ms`. Returns `true` when no claim row existed and one
+    /// was inserted — the caller should notify — and `false` when the claim
+    /// already existed (this period was already notified). The
+    /// check-then-insert runs under the single database mutex like every
+    /// other write, and the collector task is the only caller, so two
+    /// writers can never claim the same `(goal, period)`.
+    ///
+    /// At-most-once by design: the claim is recorded **before** the OS is
+    /// asked to show anything, so a failed `show()` is logged and not
+    /// retried — a duplicate toast on the next tick would be worse than a
+    /// single missed one.
+    pub fn claim_goal_notification(&self, goal_id: i64, period_start_ms: i64) -> Result<bool> {
+        let claimed: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM goal_notifications WHERE goal_id = ?1 AND period_start_ms = ?2",
+            params![goal_id, period_start_ms],
+            |row| row.get(0),
+        )?;
+        if claimed {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO goal_notifications (goal_id, period_start_ms, notified_at) VALUES (?1, ?2, ?3)",
+            params![goal_id, period_start_ms, Utc::now()],
+        )?;
+        Ok(true)
+    }
+
+    /// Roadmap item 34: the name of the category with `id`, or `None` when
+    /// no such category exists (deleted between the goal's creation and
+    /// the notification check — the collector then falls back to a generic
+    /// label instead of failing the notification).
+    pub fn category_name(&self, id: i64) -> Result<Option<String>> {
+        match self.conn.query_row(
+            "SELECT name FROM categories WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(name) => Ok(Some(name)),
+            Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Roadmap item 17: applies the stored rules to every existing row and
@@ -5554,7 +5652,7 @@ mod tests {
         let sessions = db.search_activity("cod", 50).unwrap();
         let apps: Vec<&str> = sessions.iter().map(|s| s.app_name.as_str()).collect();
         assert_eq!(apps, vec!["Code"]);
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
     }
 
     #[test]
@@ -5659,7 +5757,7 @@ mod tests {
     #[test]
     fn fresh_database_records_schema_version() {
         let (_dir, db) = test_db();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
     }
 
     #[test]
@@ -5705,10 +5803,11 @@ mod tests {
         // categorization rules and the `category_id` link column, v5 adds
         // the categories' productivity level, v6 adds the entry ids,
         // projects, tags and their link tables, v7 adds the `manual`
-        // flag for hand-made entries, v8 adds the goals table, and v9 adds
-        // `goals.created_at` (roadmap item 33).
+        // flag for hand-made entries, v8 adds the goals table, v9 adds
+        // `goals.created_at` (roadmap item 33) and v10 adds the
+        // `goal_notifications` claim table (roadmap item 34).
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -5751,10 +5850,10 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "NewApp");
 
-        // Re-opening is stable: version stays 8, nothing is duplicated.
+        // Re-opening is stable: version stays 10, nothing is duplicated.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         let rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM activityRecords", [], |row| row.get(0))
@@ -5778,14 +5877,14 @@ mod tests {
 
         // The version guard must also not re-run the migrations: exactly one
         // bookkeeping row per applied version (v1 + v2 + v3 + v4 + v5 + v6
-        // + v7 + v8 + v9).
+        // + v7 + v8 + v9 + v10).
         // (MAX() would hide duplicates, so count explicitly; the PRIMARY KEY
         // on schema_meta.version makes this fail loudly too.)
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 9, "re-open must not duplicate schema_meta rows");
+        assert_eq!(meta_rows, 10, "re-open must not duplicate schema_meta rows");
     }
 
     #[test]
@@ -5806,10 +5905,10 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // The retried migration created everything that was missing, and v2
-        // through v9 then applied on top of it.
+        // through v10 then applied on top of it.
         db.insert_activity_entry(&entry(
             "PostCrashApp",
             "2026-01-01T08:00:00Z",
@@ -5826,20 +5925,20 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 9);
+        assert_eq!(meta_rows, 10);
     }
 
     #[test]
     fn migrations_retry_when_the_bookkeeping_rows_are_missing() {
         // Simulate bookkeeping loss after the schema landed (e.g. a crash
         // between a migration's DDL and its INSERT, plus later migrations):
-        // the full v2–v9 schemas exist, but schema_meta still says
+        // the full v2–v10 schemas exist, but schema_meta still says
         // version 1. The next open must retry them safely — CREATE TABLE IF
         // NOT EXISTS is a no-op, the v3 default seeding skips existing rows,
         // the v4–v7 column checks skip the existing columns, the v9 column
         // check skips the existing column, the INSERTs land
         // once — and keep all data. (If only version 2's row were removed,
-        // MAX(version) would still be 9 and nothing would retry, so every
+        // MAX(version) would still be 10 and nothing would retry, so every
         // row above v1 goes.)
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bookkeeping-partial.duckdb");
@@ -5868,7 +5967,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         assert_eq!(
             db.get_latest_entry().unwrap().unwrap().app_name,
             "Survivor",
@@ -5891,7 +5990,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 9);
+        assert_eq!(meta_rows, 10);
     }
 
     #[test]
@@ -6022,8 +6121,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.schema_version().unwrap(),
-            9,
-            "v2 through v9 must apply on top of v1"
+            10,
+            "v2 through v10 must apply on top of v1"
         );
 
         // Every pre-existing row survived.
@@ -6031,13 +6130,13 @@ mod tests {
         assert_eq!(latest.app_name, "OldApp");
         assert_eq!(latest.title, "old title");
 
-        // v1 did not re-run: exactly nine bookkeeping rows (v1
-        // through v9), no duplicates.
+        // v1 did not re-run: exactly ten bookkeeping rows (v1
+        // through v10), no duplicates.
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(meta_rows, 9);
+        assert_eq!(meta_rows, 10);
 
         // The v3 defaults were seeded by the upgrade, and the v5 level
         // column reads back as the neutral default on every one of them.
@@ -6468,7 +6567,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // The pre-existing data survived, and the backfill levelled the
         // column: 'neutral' is stored in the row, not just assumed on read.
@@ -6520,8 +6619,8 @@ mod tests {
 
     /// Roadmap item 17, migration acceptance: a v3-era database (activity
     /// rows, categories, bookkeeping 1–3) is upgraded through v4, v5, v6,
-    /// v7, v8 and v9 without any data loss, and the new features are usable
-    /// right away.
+    /// v7, v8, v9 and v10 without any data loss, and the new features are
+    /// usable right away.
     #[test]
     fn v3_database_is_upgraded_with_rules_and_link_column() {
         let dir = TempDir::new().unwrap();
@@ -6584,7 +6683,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // The pre-existing row survived and simply has no category.
         let latest = db.get_latest_entry().unwrap().unwrap();
@@ -6619,7 +6718,7 @@ mod tests {
 
     /// Roadmap item 19, migration acceptance: a v5-era database (entries
     /// with category_id, categorised categories, bookkeeping 1–5) is
-    /// upgraded to v9 without data loss, every legacy entry gets a unique
+    /// upgraded to v10 without data loss, every legacy entry gets a unique
     /// id, and projects and tags are usable right away.
     #[test]
     fn v5_database_is_upgraded_with_projects_and_tags() {
@@ -6694,7 +6793,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // Both legacy rows survived with their data, and every one of them
         // got a unique id — no NULLs left behind.
@@ -6744,8 +6843,9 @@ mod tests {
     /// `manual` flag is added and defaults every pre-existing row to
     /// FALSE, and the new features (manual rows, edits, links) work on
     /// the upgraded database without a reopen. The fixture hand-builds
-    /// the complete v6-era schema: only v7, v8 and v9 run on a version-6
-    /// database, so every table the later code touches must already exist.
+    /// the complete v6-era schema: only v7, v8, v9 and v10 run on a
+    /// version-6 database, so every table the later code touches must
+    /// already exist.
     #[test]
     fn v6_database_is_upgraded_with_the_manual_flag() {
         let dir = TempDir::new().unwrap();
@@ -6858,7 +6958,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // Both legacy rows survived untouched, and none of them is
         // flagged manual — they were all recorded by the collector.
@@ -7974,8 +8074,8 @@ mod tests {
     /// every v7 table is preserved with its data, and the new goals table
     /// is created and fully usable on the upgraded database without a
     /// reopen. The fixture hand-builds the complete v7-era schema, so v8's
-    /// only work is adding the table and v9's only work is adding its
-    /// `created_at` column.
+    /// only work is adding the goals table, v9's is adding its
+    /// `created_at` column and v10's is adding its claim table.
     #[test]
     fn v7_database_is_upgraded_with_goals() {
         let dir = TempDir::new().unwrap();
@@ -8124,7 +8224,7 @@ mod tests {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // The goals table did not exist before v8: the migration creates it
         // empty, and every v7 table survived the upgrade with its data —
@@ -8147,8 +8247,9 @@ mod tests {
             ("entry_tags", 1),
             ("category_projects", 1),
             ("category_tags", 1),
-            // The fixture's bookkeeping rows 1–7 plus v8's and v9's.
-            ("schema_meta", 9),
+            // The fixture's bookkeeping rows 1–7 plus v8's, v9's and
+            // v10's.
+            ("schema_meta", 10),
         ] {
             let count: i64 = db
                 .conn
@@ -9122,15 +9223,17 @@ mod tests {
     /// — every table the v8 code created, the `goals` rows already
     /// carrying data, bookkeeping 1–8 — is upgraded in place. The fixture
     /// is produced by opening a current database and dropping `goals.
-    /// created_at` plus its bookkeeping row: exactly the v8 state, without
-    /// hand-writing a twelve-table schema the v7 test already covers.
+    /// created_at`, the `goal_notifications` table and their bookkeeping
+    /// rows: exactly the v8 state, without hand-writing a twelve-table
+    /// schema the v7 test already covers.
     #[test]
     fn v8_database_is_upgraded_with_created_at() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("v8.duckdb");
 
-        // Build a v9 database with data, then roll it back to the v8
-        // state: no `created_at` column, no bookkeeping row 9.
+        // Build a current (v10) database with data, then roll it back to
+        // the v8 state: no `created_at` column, no `goal_notifications`
+        // table, no bookkeeping rows 9 and 10.
         let before = Utc::now().timestamp_millis();
         {
             let db = Database::open(&path).unwrap();
@@ -9149,7 +9252,11 @@ mod tests {
             let conn = duckdb::Connection::open(&path).unwrap();
             conn.execute("ALTER TABLE goals DROP COLUMN created_at", params![])
                 .unwrap();
-            conn.execute("DELETE FROM schema_meta WHERE version = 9", params![])
+            conn.execute("DROP TABLE goal_notifications", params![])
+                .unwrap();
+            // Both rows go: with row 10 left in place MAX(version) would
+            // still read 10 and v9 would never re-run.
+            conn.execute("DELETE FROM schema_meta WHERE version >= 9", params![])
                 .unwrap();
             // The fixture really is v8-shaped now.
             let column: i64 = conn
@@ -9160,13 +9267,22 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(column, 0, "the fixture must lack the v9 column");
+            let claims_table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM information_schema.tables \
+                     WHERE table_name = 'goal_notifications'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(claims_table, 0, "the fixture must lack the v10 table");
         }
 
-        // The upgrade: version 9, the goal survives with a backfilled
+        // The upgrade: version 10, the goal survives with a backfilled
         // `created_at`, and the entry is untouched.
         let after = Utc::now().timestamp_millis();
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         let goals = db.list_goals().unwrap();
         assert_eq!(goals.len(), 1);
         assert_eq!(goals[0].scope_value, "Code");
@@ -9215,22 +9331,226 @@ mod tests {
             .unwrap();
         assert_eq!(streaks.len(), 2);
 
-        // Crash retry: bookkeeping row 9 lost but the column present —
-        // the rerun is a no-op DDL and the row lands exactly once.
+        // Crash retry: bookkeeping rows 9 and 10 lost but the schema
+        // present — the reruns are no-op DDL and each row lands exactly
+        // once.
         db.conn
-            .execute("DELETE FROM schema_meta WHERE version = 9", params![])
+            .execute("DELETE FROM schema_meta WHERE version >= 9", params![])
             .unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         let meta_rows: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM schema_meta", params![], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(meta_rows, 9, "the rerun must not duplicate bookkeeping");
+        assert_eq!(meta_rows, 10, "the rerun must not duplicate bookkeeping");
         let goals = db.list_goals().unwrap();
         assert_eq!(goals.len(), 2, "goals survive the retry");
+    }
+
+    // -----------------------------------------------------------------
+    // Goal notifications (roadmap item 34)
+    // -----------------------------------------------------------------
+
+    /// Migration acceptance for roadmap item 34: a database frozen at v9
+    /// — every table the v9 code created, the `goals` rows already carrying
+    /// data, bookkeeping 1–9 — is upgraded in place. Same fixture recipe
+    /// as the v8 test: open a current database, then drop the v10 table
+    /// and its bookkeeping row, which is exactly the v9 state.
+    #[test]
+    fn v9_database_is_upgraded_with_goal_notifications() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v9.duckdb");
+
+        // Build a v10 database with data, then roll it back to the v9
+        // state: no `goal_notifications` table, no bookkeeping row 10.
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_activity_entry(&entry(
+                "Code",
+                "2026-01-07T09:00:00Z",
+                "2026-01-07T10:00:00Z",
+                false,
+            ))
+            .unwrap();
+            let goal = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+            assert_eq!(goal.id, 1);
+            drop(db);
+        }
+        {
+            let conn = duckdb::Connection::open(&path).unwrap();
+            conn.execute("DROP TABLE IF EXISTS goal_notifications", params![])
+                .unwrap();
+            conn.execute("DELETE FROM schema_meta WHERE version = 10", params![])
+                .unwrap();
+            // The fixture really is v9-shaped now.
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'goal_notifications'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 0, "the fixture must lack the v10 table");
+        }
+
+        // The upgrade: version 10, the goal and the entry untouched, and
+        // the claim machinery works on the upgraded database.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+        let goals = db.list_goals().unwrap();
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0].scope_value, "Code");
+        assert_eq!(db.get_latest_entry().unwrap().unwrap().app_name, "Code");
+        assert!(
+            db.claim_goal_notification(1, 1_767_577_200_000).unwrap(),
+            "the first claim fires on the upgraded database"
+        );
+        assert!(!db.claim_goal_notification(1, 1_767_577_200_000).unwrap());
+
+        // Crash retry: bookkeeping row 10 lost but the table present —
+        // the rerun is a no-op DDL and the row lands exactly once.
+        db.conn
+            .execute("DELETE FROM schema_meta WHERE version = 10", params![])
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+        let meta_rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_meta", params![], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(meta_rows, 10, "the rerun must not duplicate bookkeeping");
+        assert!(
+            !db.claim_goal_notification(1, 1_767_577_200_000).unwrap(),
+            "the claim survives the retry"
+        );
+    }
+
+    /// The claim is the dedup heart of item 34: first claim for a
+    /// `(goal, period)` fires, a repeat does not, and the period and the
+    /// goal are independent keys.
+    #[test]
+    fn claim_goal_notification_fires_once_per_period() {
+        let (_dir, db) = test_db();
+        let first = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+        let second = db
+            .create_goal("max", "app", "Browser", "week", 600)
+            .unwrap();
+        assert_eq!((first.id, second.id), (1, 2));
+
+        // Opaque epoch-ms keys: the calendar math that produces them
+        // lives in the collector and is tested there.
+        const PERIOD_A: i64 = 1_767_577_200_000;
+        const PERIOD_B: i64 = PERIOD_A + 86_400_000;
+
+        assert!(db.claim_goal_notification(1, PERIOD_A).unwrap());
+        assert!(
+            !db.claim_goal_notification(1, PERIOD_A).unwrap(),
+            "the same period never claims twice"
+        );
+        assert!(
+            db.claim_goal_notification(1, PERIOD_B).unwrap(),
+            "the next period claims independently"
+        );
+        assert!(
+            db.claim_goal_notification(2, PERIOD_A).unwrap(),
+            "another goal claims independently"
+        );
+        assert!(!db.claim_goal_notification(2, PERIOD_A).unwrap());
+
+        let rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM goal_notifications",
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 3, "one row per distinct (goal, period) claim");
+        let unstamped: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM goal_notifications WHERE notified_at IS NULL",
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unstamped, 0, "every claim is stamped");
+    }
+
+    /// `delete_goal` takes the claims with it: ids are reused via
+    /// `MAX(id) + 1`, and a stale claim for a reused id would suppress
+    /// the new goal's first notification.
+    #[test]
+    fn delete_goal_clears_notification_claims() {
+        let (_dir, db) = test_db();
+        let goal = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+        assert_eq!(goal.id, 1);
+        const PERIOD: i64 = 1_767_577_200_000;
+        assert!(db.claim_goal_notification(1, PERIOD).unwrap());
+
+        db.delete_goal(1).unwrap();
+        let rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM goal_notifications WHERE goal_id = 1",
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "claims die with their goal");
+
+        // The deleted id is the next one handed out — and the new goal
+        // claiming the same period must fire again.
+        let fresh = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+        assert_eq!(fresh.id, 1, "ids are reused via MAX(id) + 1");
+        assert!(
+            db.claim_goal_notification(1, PERIOD).unwrap(),
+            "a reused id claims again"
+        );
+    }
+
+    /// `delete_category` deletes category-scoped goals, so their claims
+    /// must die with them — the same id-reuse hazard as `delete_goal`:
+    /// the deleted goal's id is handed to the next goal created, and a
+    /// stale claim would suppress that goal's first notification.
+    #[test]
+    fn delete_category_clears_notification_claims() {
+        let (_dir, db) = test_db();
+        let category = db
+            .create_category("Focus", "#16a34a", "productive")
+            .unwrap();
+        let goal = db
+            .create_goal("min", "category", &category.id.to_string(), "day", 90)
+            .unwrap();
+        assert_eq!(goal.id, 1);
+        const PERIOD: i64 = 1_767_577_200_000;
+        assert!(db.claim_goal_notification(1, PERIOD).unwrap());
+
+        db.delete_category(category.id).unwrap();
+        let rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM goal_notifications WHERE goal_id = 1",
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "claims die with their goal's category");
+
+        // The deleted goal's id is the next one handed out — and the new
+        // goal claiming the same period must fire again.
+        let fresh = db.create_goal("min", "app", "Code", "day", 90).unwrap();
+        assert_eq!(fresh.id, 1, "ids are reused via MAX(id) + 1");
+        assert!(
+            db.claim_goal_notification(1, PERIOD).unwrap(),
+            "a reused id claims again"
+        );
     }
 }

@@ -1,13 +1,14 @@
 use crate::database::{Database, DbState};
-use crate::shared::structs::{ActivityEntry, Settings};
+use crate::shared::structs::{ActivityEntry, Goal, GoalProgress, Settings};
 use active_win_pos_rs::{get_active_window, ActiveWindow};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone, Utc};
 use std::path::PathBuf;
 use system_idle_time::get_idle_time;
 use tokio::time::{interval, Duration};
 use tracing::{debug, error, info, trace};
 
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
+use tauri_plugin_notification::NotificationExt;
 
 use super::audio::get_audio_playing_apps;
 use super::fullscreen::is_active_window_fullscreen;
@@ -303,6 +304,258 @@ pub(crate) fn collect_tick(
     }
 }
 
+// ---------------------------------------------------------------------
+// Goal notifications (roadmap item 34)
+// ---------------------------------------------------------------------
+
+/// A goal notification due on this tick: the reached progress plus the
+/// period anchor the dedup claim records and the display name resolved
+/// for the toast body.
+pub(crate) struct DueNotification {
+    pub goal: Goal,
+    pub current_ms: i64,
+    pub period_start_ms: i64,
+    pub scope_display: String,
+}
+
+/// The local-calendar anchors of `now`: the ms epoch of today's local
+/// midnight and of this week's Monday local midnight — the same
+/// Monday-first calendar the client-side goal windows use.
+///
+/// This is the documented exception to the client-owns-calendar decision
+/// (DECISIONS.md, item 33): a notification must reach the user even when
+/// the webview is hidden or throttled (Chromium hides timers; the app
+/// hides to the tray on close), so the collector — the only component
+/// that runs regardless of window state — computes the anchors itself.
+/// Both sides resolve to local midnight, so they agree except at DST
+/// boundaries, where both are DST-approximate by design (the goal
+/// windows themselves are fixed-length steps).
+pub(crate) fn local_calendar_anchors(now: DateTime<Local>) -> (i64, i64) {
+    let date = now.date_naive();
+    let day_start_ms = local_midnight_ms(date);
+    let monday = date - TimeDelta::days(i64::from(date.weekday().num_days_from_monday()));
+    let week_start_ms = local_midnight_ms(monday);
+    (day_start_ms, week_start_ms)
+}
+
+/// The ms epoch of local midnight on `date` — total (never panics on real
+/// zone data) and DST-robust:
+///
+/// - `Single`/`Ambiguous` resolve directly; `earliest()` picks the first
+///   occurrence when a DST fall-back repeats midnight.
+/// - `None` means the zone's clock skipped midnight entirely (a handful
+///   of zones start DST at 00:00); the first instant of the day is then
+///   an hour later, so that candidate is tried.
+/// - The last resort — local midnight *and* 01:00 both nonexistent — has
+///   no instance in any current zone; it falls back to the same date at
+///   UTC midnight, a bounded anchor `get_goal_progress` accepts, so even
+///   that shape degrades to a shifted window instead of a panic inside
+///   the collector task.
+fn local_midnight_ms(date: NaiveDate) -> i64 {
+    let midnight = date.and_hms_opt(0, 0, 0).expect("00:00:00 is a valid time");
+    for hour in [0i64, 1] {
+        let candidate = midnight + TimeDelta::hours(hour);
+        if let Some(start) = candidate.and_local_timezone(Local).earliest() {
+            return start.timestamp_millis();
+        }
+    }
+    Utc.with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
+        .single()
+        .expect("UTC midnight always exists")
+        .timestamp_millis()
+}
+
+/// The database operations the notification check needs. `Database`
+/// implements it; tests inject stores that fail on demand, exactly like
+/// [`ActivityStore`].
+pub(crate) trait GoalNotificationStore {
+    /// Progress of every goal against its current period — item 33's
+    /// single definition of "how far the goal has come", anchors included.
+    fn goal_progress(
+        &self,
+        day_start_ms: i64,
+        week_start_ms: i64,
+    ) -> std::result::Result<Vec<GoalProgress>, Box<dyn std::error::Error>>;
+    /// Claims the `(goal, period)` notification; `true` when the claim is
+    /// new (notify), `false` when it already existed (stay quiet).
+    fn claim_goal_notification(&self, goal_id: i64, period_start_ms: i64) -> duckdb::Result<bool>;
+    /// The name of the category behind a category-scoped goal, `None`
+    /// when the category is gone.
+    fn category_name(&self, id: i64) -> duckdb::Result<Option<String>>;
+}
+
+impl GoalNotificationStore for Database {
+    fn goal_progress(
+        &self,
+        day_start_ms: i64,
+        week_start_ms: i64,
+    ) -> std::result::Result<Vec<GoalProgress>, Box<dyn std::error::Error>> {
+        Database::get_goal_progress(self, day_start_ms, week_start_ms)
+    }
+    fn claim_goal_notification(&self, goal_id: i64, period_start_ms: i64) -> duckdb::Result<bool> {
+        Database::claim_goal_notification(self, goal_id, period_start_ms)
+    }
+    fn category_name(&self, id: i64) -> duckdb::Result<Option<String>> {
+        Database::category_name(self, id)
+    }
+}
+
+/// Roadmap item 34: the goal notifications due on this tick. Every goal
+/// whose current-period progress `reached` — item 33's trigger: target
+/// met for `"min"`, limit hit for `"max"` — is claimed for its period,
+/// and a **new** claim makes the goal due. The period anchor per goal:
+/// week goals key on this week's Monday, day goals (and any unknown
+/// period — the same reading [`Database::goal_period_window`] gives it)
+/// on today.
+///
+/// A goal created already reached notifies on the first tick — `created_at`
+/// deliberately plays no part: the goal applies to its period, and the
+/// period's time may well predate the goal's creation (the user can log
+/// time through the manual entry, which is exactly why this check runs
+/// even with tracking disabled).
+///
+/// Failures degrade to a log line and an empty list — a broken
+/// notification check must never cost a tracking tick. The clock is
+/// injected so the calendar math is testable without waiting for
+/// midnight.
+pub(crate) fn check_goal_notifications(
+    store: &impl GoalNotificationStore,
+    now: impl FnOnce() -> DateTime<Local>,
+) -> Vec<DueNotification> {
+    let now = now();
+    let (day_start_ms, week_start_ms) = local_calendar_anchors(now);
+    let progress = match store.goal_progress(day_start_ms, week_start_ms) {
+        Ok(progress) => progress,
+        Err(e) => {
+            error!("Error reading goal progress for notifications: {e}");
+            return Vec::new();
+        }
+    };
+    let mut due = Vec::new();
+    for p in progress {
+        if !p.reached {
+            continue;
+        }
+        let period_start_ms = if p.goal.period == "week" {
+            week_start_ms
+        } else {
+            day_start_ms
+        };
+        match store.claim_goal_notification(p.goal.id, period_start_ms) {
+            Ok(true) => {
+                let scope_display = scope_display_name(store, &p.goal);
+                due.push(DueNotification {
+                    goal: p.goal,
+                    current_ms: p.current_ms,
+                    period_start_ms,
+                    scope_display,
+                });
+            }
+            Ok(false) => {
+                debug!(
+                    "Goal {} already notified for period {period_start_ms}",
+                    p.goal.id
+                );
+            }
+            Err(e) => {
+                error!(
+                    "Error claiming goal notification for goal {}: {e}",
+                    p.goal.id
+                );
+            }
+        }
+    }
+    due
+}
+
+/// The display name of a goal's scope in notification text (roadmap
+/// item 34): an app-scoped goal shows the app name as-is; a category-
+/// scoped goal resolves its id to the category name, degrading to
+/// `category {id}` when the id does not parse, the category is gone, or
+/// the lookup fails — one bad label must not cost the notification.
+fn scope_display_name(store: &impl GoalNotificationStore, goal: &Goal) -> String {
+    if goal.scope_type != "category" {
+        return goal.scope_value.clone();
+    }
+    let fallback = format!("category {}", goal.scope_value);
+    let Ok(id) = goal.scope_value.parse::<i64>() else {
+        return fallback;
+    };
+    match store.category_name(id) {
+        Ok(Some(name)) => name,
+        Ok(None) => fallback,
+        Err(e) => {
+            error!(
+                "Error looking up category {} for a goal notification: {e}",
+                goal.scope_value
+            );
+            fallback
+        }
+    }
+}
+
+/// Roadmap item 34: the duration wording for notification text — whole
+/// minutes, hours abbreviated above 60 (`45 min`, `1 h`, `2 h 30 min`).
+/// Pure and unit-tested; the UI has its own formatter.
+fn format_duration_minutes(minutes: i64) -> String {
+    let hours = minutes / 60;
+    let mins = minutes % 60;
+    if hours == 0 {
+        format!("{mins} min")
+    } else if mins == 0 {
+        format!("{hours} h")
+    } else {
+        format!("{hours} h {mins} min")
+    }
+}
+
+/// The notification text for a due goal (roadmap item 34) — pure, so the
+/// wording is unit-tested without any OS or DB access. A `"min"` goal
+/// announces the target met, a `"max"` goal the limit exceeded; the body
+/// carries the scope, the tracked duration and the period word.
+fn notification_text(goal: &Goal, current_ms: i64, scope_display: &str) -> (String, String) {
+    let period_word = if goal.period == "week" {
+        "this week"
+    } else {
+        "today"
+    };
+    let (title, bound) = if goal.kind == "min" {
+        ("Goal reached", "target")
+    } else {
+        ("Limit exceeded", "limit")
+    };
+    let body = format!(
+        "{scope_display}: {} {} ({bound}: {})",
+        format_duration_minutes(current_ms / 60_000),
+        period_word,
+        format_duration_minutes(goal.target_minutes),
+    );
+    (title.to_string(), body)
+}
+
+/// Shows one due goal notification through the native OS channel
+/// (roadmap item 34). The plugin's Rust-side path needs no capability
+/// entry — permissions gate the JS IPC, not the backend. Failures are
+/// logged and **never retried**: the claim was recorded before the show
+/// attempt, so a duplicate toast on the next tick would be worse than
+/// this single miss (at-most-once, DECISIONS.md).
+fn send_goal_notification(app: &AppHandle, due: &DueNotification) {
+    let (title, body) = notification_text(&due.goal, due.current_ms, &due.scope_display);
+    match app
+        .notification()
+        .builder()
+        .title(title.clone())
+        .body(body.clone())
+        .show()
+    {
+        Ok(()) => info!(
+            "Sent goal notification for goal {} (period start {}): {title} — {body}",
+            due.goal.id, due.period_start_ms,
+        ),
+        Err(e) => error!("Error showing goal notification: {e}"),
+    }
+}
+
 pub async fn run_collector(app: AppHandle) {
     let db = app.state::<DbState>();
     // Roadmap item 9: the same pause state the tray menu toggles.
@@ -340,6 +593,22 @@ pub async fn run_collector(app: AppHandle) {
         }
         if is_paused {
             continue;
+        }
+
+        // Roadmap item 34: goal notifications, checked on every unpaused
+        // tick — independently of the tracking toggle (a manual entry can
+        // push a goal over) and before sampling (a failed environment read
+        // must not swallow a due notification). The collector is the only
+        // component that runs regardless of window state, which is exactly
+        // where a notification has to live: the webview may be hidden or
+        // throttled. The lock is released before the OS show call; every
+        // failure degrades to a log line (see `check_goal_notifications`).
+        let due = {
+            let store = db.lock().unwrap_or_else(|e| e.into_inner());
+            check_goal_notifications(&*store, Local::now)
+        };
+        for notification in due {
+            send_goal_notification(&app, &notification);
         }
 
         // Read the configured idle threshold before sampling, so the
@@ -480,14 +749,19 @@ fn is_user_idle(threshold_secs: u64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_idle, collect_tick, counts_as_active, is_excluded, is_time_continuous,
-        next_session_end, next_session_start, should_extend_session, ActivityStore, Sample,
+        check_goal_notifications, classify_idle, collect_tick, counts_as_active,
+        format_duration_minutes, is_excluded, is_time_continuous, local_calendar_anchors,
+        local_midnight_ms, next_session_end, next_session_start, notification_text,
+        scope_display_name, should_extend_session, ActivityStore, GoalNotificationStore, Sample,
         SESSION_GAP_TOLERANCE,
     };
     use crate::database::Database;
-    use crate::shared::structs::{ActivityEntry, Settings};
-    use chrono::{TimeDelta, TimeZone, Utc};
-    use std::cell::Cell;
+    use crate::shared::structs::{ActivityEntry, Goal, GoalProgress, Settings};
+    use chrono::{
+        DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone, Timelike, Utc, Weekday,
+    };
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn sample(app: &str, is_idle: bool, is_audio_playing: bool) -> ActivityEntry {
@@ -1354,5 +1628,412 @@ mod tests {
             t + TimeDelta::hours(6),
             "the far-future manual row must not move either"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Roadmap item 34: goal notifications — local-calendar anchors,
+    // due/dedup logic, wording, and the end-to-end path against a real
+    // database.
+    // -----------------------------------------------------------------
+
+    /// A [`GoalNotificationStore`] with in-memory progress, a claim log
+    /// with real dedup semantics, and failure injection on all three
+    /// operations — the same pattern as `FakeStore` for `ActivityStore`.
+    #[derive(Default)]
+    struct FakeGoalStore {
+        progress: Vec<GoalProgress>,
+        categories: Vec<(i64, String)>,
+        claimed: RefCell<HashSet<(i64, i64)>>,
+        fail_progress: bool,
+        fail_claim: bool,
+        fail_category: bool,
+    }
+
+    impl GoalNotificationStore for FakeGoalStore {
+        fn goal_progress(
+            &self,
+            _day_start_ms: i64,
+            _week_start_ms: i64,
+        ) -> std::result::Result<Vec<GoalProgress>, Box<dyn std::error::Error>> {
+            if self.fail_progress {
+                return Err("injected progress failure".into());
+            }
+            Ok(self.progress.clone())
+        }
+
+        fn claim_goal_notification(
+            &self,
+            goal_id: i64,
+            period_start_ms: i64,
+        ) -> duckdb::Result<bool> {
+            if self.fail_claim {
+                return Err(injected_failure());
+            }
+            Ok(self.claimed.borrow_mut().insert((goal_id, period_start_ms)))
+        }
+
+        fn category_name(&self, id: i64) -> duckdb::Result<Option<String>> {
+            if self.fail_category {
+                return Err(injected_failure());
+            }
+            Ok(self
+                .categories
+                .iter()
+                .find(|(category_id, _)| *category_id == id)
+                .map(|(_, name)| name.clone()))
+        }
+    }
+
+    /// A goal fixture for the notification tests.
+    fn goal(
+        id: i64,
+        kind: &str,
+        scope_type: &str,
+        scope_value: &str,
+        period: &str,
+        target_minutes: i64,
+    ) -> Goal {
+        Goal {
+            id,
+            kind: kind.to_string(),
+            scope_type: scope_type.to_string(),
+            scope_value: scope_value.to_string(),
+            period: period.to_string(),
+            target_minutes,
+        }
+    }
+
+    fn progress_of(goal: Goal, current_ms: i64, reached: bool) -> GoalProgress {
+        GoalProgress {
+            goal,
+            current_ms,
+            reached,
+        }
+    }
+
+    /// An instant interpreted as UTC then converted to local — every
+    /// assertion below derives from `now` itself, so the tests hold on
+    /// any machine's time zone.
+    fn local_at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .unwrap()
+            .with_timezone(&Local)
+    }
+
+    /// The anchors track the instant's *local* day and Monday-first week
+    /// in any time zone: the assertions are properties of `now`, never
+    /// absolute values, so they hold on any machine.
+    #[test]
+    fn calendar_anchors_track_the_local_day_and_week() {
+        for (hour, minute) in [(0u32, 30u32), (5, 0), (13, 45), (23, 59)] {
+            let now = local_at(2026, 1, 7, hour, minute);
+            let (day_start, week_start) = local_calendar_anchors(now);
+            let now_ms = now.timestamp_millis();
+
+            // The day anchor is at or before now, and today's — the
+            // local-midnight fallback can push it an hour later, and a
+            // DST-stretched day is 25 h, hence the 26 h bound.
+            assert!(day_start <= now_ms, "the day anchor precedes now");
+            assert!(
+                now_ms - day_start < 26 * 3_600_000,
+                "the day anchor is today's"
+            );
+
+            // The week anchor is at or before the day anchor and holds
+            // the day: Monday through Sunday spans at most 7 days.
+            assert!(
+                week_start <= day_start,
+                "the week starts no later than the day"
+            );
+            assert!(
+                day_start - week_start < 7 * 86_400_000,
+                "the week holds the day"
+            );
+
+            // Converting the anchors back lands on the right local
+            // dates: the day anchor's date is `now`'s date at midnight
+            // (one hour later at worst when the zone skipped midnight),
+            // and the week anchor's date is that week's Monday.
+            let day_dt = Local.timestamp_millis_opt(day_start).single().unwrap();
+            assert_eq!(day_dt.date_naive(), now.date_naive());
+            assert!(
+                day_dt.time().hour() <= 1,
+                "the day anchor is local midnight"
+            );
+            let week_dt = Local.timestamp_millis_opt(week_start).single().unwrap();
+            let expected_monday = now.date_naive()
+                - TimeDelta::days(i64::from(now.date_naive().weekday().num_days_from_monday()));
+            assert_eq!(week_dt.date_naive(), expected_monday);
+            assert_eq!(
+                week_dt.weekday(),
+                Weekday::Mon,
+                "the week anchor is a Monday"
+            );
+        }
+    }
+
+    /// The week anchor is stable within a local week and rolls over to a
+    /// strictly later Monday across it — the sweep covers 10 days of
+    /// instants 90 minutes apart, so at least one Monday boundary is
+    /// crossed in any time zone.
+    #[test]
+    fn the_week_anchor_rolls_over_on_monday() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 4, 12, 0, 0).unwrap();
+        let mut prev_start: Option<i64> = None;
+        let mut prev_monday: Option<NaiveDate> = None;
+        let mut distinct: HashSet<i64> = HashSet::new();
+        for step in 0..160 {
+            let now = (start + TimeDelta::minutes((step as i64) * 90)).with_timezone(&Local);
+            let (day_start, week_start) = local_calendar_anchors(now);
+            let now_ms = now.timestamp_millis();
+            assert!(day_start <= now_ms && now_ms - day_start < 26 * 3_600_000);
+            assert!(week_start <= day_start && day_start - week_start < 7 * 86_400_000);
+
+            let week_dt = Local.timestamp_millis_opt(week_start).single().unwrap();
+            let expected_monday = now.date_naive()
+                - TimeDelta::days(i64::from(now.date_naive().weekday().num_days_from_monday()));
+            assert_eq!(week_dt.weekday(), Weekday::Mon);
+            assert_eq!(week_dt.date_naive(), expected_monday);
+
+            distinct.insert(week_start);
+            if let Some(prev) = prev_start {
+                if prev != week_start {
+                    // A new anchor: the Monday only ever rolls forward.
+                    assert!(
+                        week_dt.date_naive() > prev_monday.unwrap(),
+                        "the week only rolls forward, never back"
+                    );
+                }
+            }
+            prev_start = Some(week_start);
+            prev_monday = Some(week_dt.date_naive());
+        }
+        // 10 days of instants span at least one Monday boundary in any
+        // zone: more than one distinct anchor must have appeared.
+        assert!(distinct.len() >= 2, "the sweep crossed a Monday boundary");
+    }
+
+    #[test]
+    fn duration_wording_follows_whole_minutes() {
+        assert_eq!(format_duration_minutes(0), "0 min");
+        assert_eq!(format_duration_minutes(45), "45 min");
+        assert_eq!(format_duration_minutes(59), "59 min");
+        assert_eq!(format_duration_minutes(60), "1 h");
+        assert_eq!(format_duration_minutes(120), "2 h");
+        assert_eq!(format_duration_minutes(150), "2 h 30 min");
+        assert_eq!(format_duration_minutes(1_440), "24 h");
+    }
+
+    #[test]
+    fn notification_text_announces_targets_and_limits() {
+        // A min goal met today: the target wording, the day word, the
+        // scope and both durations.
+        let g = goal(1, "min", "app", "Code", "day", 120);
+        let (title, body) = notification_text(&g, 150 * 60_000, "Code");
+        assert_eq!(title, "Goal reached");
+        assert_eq!(body, "Code: 2 h 30 min today (target: 2 h)");
+
+        // A max goal hit this week: the limit wording, the week word.
+        let g = goal(2, "max", "app", "Browser", "week", 60);
+        let (title, body) = notification_text(&g, 60 * 60_000, "Browser");
+        assert_eq!(title, "Limit exceeded");
+        assert_eq!(body, "Browser: 1 h this week (limit: 1 h)");
+
+        // Sub-hour targets keep whole minutes on both sides.
+        let g = goal(3, "min", "app", "Reading", "day", 45);
+        let (title, body) = notification_text(&g, 45 * 60_000, "Reading");
+        assert_eq!(title, "Goal reached");
+        assert_eq!(body, "Reading: 45 min today (target: 45 min)");
+    }
+
+    #[test]
+    fn check_returns_reached_goals_with_their_period_anchor() {
+        let store = FakeGoalStore {
+            progress: vec![
+                // Reached: a day goal (due) and a week goal (due); two
+                // not-reached goals stay quiet.
+                progress_of(goal(1, "min", "app", "Code", "day", 60), 90 * 60_000, true),
+                progress_of(
+                    goal(2, "max", "app", "Browser", "week", 60),
+                    75 * 60_000,
+                    true,
+                ),
+                progress_of(
+                    goal(3, "min", "app", "Notes", "day", 120),
+                    30 * 60_000,
+                    false,
+                ),
+                progress_of(
+                    goal(4, "min", "category", "1", "week", 60),
+                    61 * 60_000,
+                    false,
+                ),
+            ],
+            categories: vec![(1, "Work".to_string())],
+            ..Default::default()
+        };
+        let now = local_at(2026, 1, 7, 12, 0);
+        let (day_start, week_start) = local_calendar_anchors(now);
+
+        let due = check_goal_notifications(&store, || now);
+        assert_eq!(due.len(), 2, "only the reached goals are due");
+        assert_eq!(due[0].goal.id, 1);
+        assert_eq!(due[0].current_ms, 90 * 60_000);
+        assert_eq!(due[0].scope_display, "Code");
+        assert_eq!(
+            due[0].period_start_ms, day_start,
+            "a day goal keys on today"
+        );
+        assert_eq!(due[1].goal.id, 2);
+        assert_eq!(
+            due[1].period_start_ms, week_start,
+            "a week goal keys on Monday"
+        );
+    }
+
+    #[test]
+    fn check_dedups_each_period_once() {
+        let store = FakeGoalStore {
+            progress: vec![progress_of(
+                goal(1, "min", "app", "Code", "day", 60),
+                90 * 60_000,
+                true,
+            )],
+            ..Default::default()
+        };
+        let now = local_at(2026, 1, 7, 12, 0);
+
+        // First tick: due. Every later tick within the same period: quiet
+        // — the claim is recorded before the toast, at-most-once.
+        assert_eq!(check_goal_notifications(&store, || now).len(), 1);
+        for _ in 0..5 {
+            assert!(check_goal_notifications(&store, || now).is_empty());
+        }
+
+        // The next period claims again — the anchor is part of the key.
+        let next_day = now + TimeDelta::days(1);
+        assert_eq!(check_goal_notifications(&store, || next_day).len(), 1);
+    }
+
+    #[test]
+    fn check_degrades_on_store_failures() {
+        let now = local_at(2026, 1, 7, 12, 0);
+        let reached = progress_of(goal(1, "min", "app", "Code", "day", 60), 90 * 60_000, true);
+
+        // A failing progress read yields no notifications — and no panic:
+        // a broken check must never cost a tracking tick.
+        let store = FakeGoalStore {
+            progress: vec![reached.clone()],
+            fail_progress: true,
+            ..Default::default()
+        };
+        assert!(check_goal_notifications(&store, || now).is_empty());
+
+        // A failing claim records nothing, so the tick stays quiet — but
+        // the next tick (with the failure gone) still claims normally:
+        // only a *successful* claim suppresses a later notification.
+        let mut store = FakeGoalStore {
+            progress: vec![reached],
+            fail_claim: true,
+            ..Default::default()
+        };
+        assert!(check_goal_notifications(&store, || now).is_empty());
+        assert!(
+            store.claimed.borrow().is_empty(),
+            "a failed claim records nothing"
+        );
+        store.fail_claim = false;
+        assert_eq!(
+            check_goal_notifications(&store, || now).len(),
+            1,
+            "the next tick claims normally"
+        );
+    }
+
+    #[test]
+    fn scope_display_resolves_categories_with_fallbacks() {
+        let store = FakeGoalStore {
+            categories: vec![(1, "Work".to_string())],
+            ..Default::default()
+        };
+
+        // App scope: the app name as-is.
+        let g = goal(1, "min", "app", "Code", "day", 60);
+        assert_eq!(scope_display_name(&store, &g), "Code");
+
+        // Category scope: the resolved name.
+        let g = goal(2, "min", "category", "1", "day", 60);
+        assert_eq!(scope_display_name(&store, &g), "Work");
+
+        // A deleted category: the generic label, not a failure.
+        let g = goal(3, "min", "category", "99", "day", 60);
+        assert_eq!(scope_display_name(&store, &g), "category 99");
+
+        // A hand-edited non-numeric category scope: same fallback.
+        let g = goal(4, "min", "category", "not-an-id", "day", 60);
+        assert_eq!(scope_display_name(&store, &g), "category not-an-id");
+
+        // A failing lookup degrades to the fallback too.
+        let broken = FakeGoalStore {
+            categories: vec![(1, "Work".to_string())],
+            fail_category: true,
+            ..Default::default()
+        };
+        let g = goal(5, "min", "category", "1", "day", 60);
+        assert_eq!(scope_display_name(&broken, &g), "category 1");
+    }
+
+    /// Roadmap item 34: the whole trigger path against a real database —
+    /// stored entries push goals over, the check fires once per period,
+    /// and week goals key on the Monday anchor. (Delivery to the OS is
+    /// manual — see MANUAL_CHECKS.md.)
+    #[test]
+    fn real_database_triggers_and_dedups_goal_notifications() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("notify.duckdb")).unwrap();
+        let now = Local::now();
+
+        // Two hours of active "Code" inside today's local day. The entry
+        // starts at local midnight and may end after "now" — harmless:
+        // the goal window is the period, not the clock, so the session
+        // counts in full at any hour and the test is deterministic.
+        let midnight = Local
+            .timestamp_millis_opt(local_midnight_ms(now.date_naive()))
+            .single()
+            .unwrap();
+        db.insert_activity_entry(&ActivityEntry {
+            start_time: midnight.with_timezone(&Utc),
+            end_time: midnight.with_timezone(&Utc) + TimeDelta::hours(2),
+            title: "Code title".to_string(),
+            process_path: PathBuf::from("C:\\Code\\Code.exe"),
+            app_name: "Code".to_string(),
+            is_idle: false,
+            is_audio_playing: false,
+        })
+        .unwrap();
+
+        // A 60-minute day goal on "Code": reached by the 2 h session. A
+        // max goal on "Browser" with no tracked time: not reached, quiet.
+        let day_goal = db.create_goal("min", "app", "Code", "day", 60).unwrap();
+        let _limit_goal = db.create_goal("max", "app", "Browser", "day", 60).unwrap();
+
+        let (day_start, week_start) = local_calendar_anchors(now);
+        let due = check_goal_notifications(&db, || now);
+        assert_eq!(due.len(), 1, "only the reached goal is due");
+        assert_eq!(due[0].goal.id, day_goal.id);
+        assert_eq!(due[0].current_ms, 2 * 3_600_000);
+        assert_eq!(due[0].scope_display, "Code");
+        assert_eq!(due[0].period_start_ms, day_start);
+
+        // Every later tick within the period: deduped.
+        assert!(check_goal_notifications(&db, || now).is_empty());
+
+        // A week goal on "Code" keys on the Monday anchor and fires once.
+        let week_goal = db.create_goal("min", "app", "Code", "week", 60).unwrap();
+        let due = check_goal_notifications(&db, || now);
+        assert_eq!(due.len(), 1, "the new week goal is due");
+        assert_eq!(due[0].goal.id, week_goal.id);
+        assert_eq!(due[0].period_start_ms, week_start);
+        assert!(check_goal_notifications(&db, || now).is_empty());
     }
 }

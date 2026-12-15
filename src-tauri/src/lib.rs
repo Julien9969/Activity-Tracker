@@ -54,6 +54,10 @@ pub fn run() {
         // Roadmap item 14: the native save dialog that chooses the export
         // file path. Only `dialog:allow-save` is granted (capabilities).
         .plugin(tauri_plugin_dialog::init())
+        // Roadmap item 34: native goal notifications, shown from the
+        // collector task via the Rust-side path — permissions gate the
+        // JS IPC only, so no capability entry is needed.
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // A second launch was attempted: focus the running instance
             // instead, so exactly one process ever runs a collector and
