@@ -74,7 +74,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: detail routes exist and render per-app/per-category breakdowns from tested queries (temp-DB tests + E2E).
 - [x] 29. Search across apps and window titles
   - Accept: parameterized search query returns matching entries and nothing else (temp-DB test, including SQL-injection attempts); search UI works (E2E).
-- [ ] 30. Weekly report page, exportable
+- [x] 30. Weekly report page, exportable
   - Accept: weekly aggregation is unit/temp-DB tested; the page renders it (E2E); export produces a file matching the report data (test).
 - [ ] 31. Donut chart center label and consistent colors
   - Accept: the "TODO ?" placeholder is replaced with a meaningful center label (E2E); colors are stable per app (unit test on the assignment function).

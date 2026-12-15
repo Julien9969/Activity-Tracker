@@ -20,8 +20,20 @@
 //! - [`entries_from_json`] parses that JSON back (roadmap item 15's import):
 //!   anything that is not a valid export document is rejected with a
 //!   descriptive error rather than silently imported.
+//!
+//! Roadmap item 30 adds the weekly report's two formats, serialized from
+//! the same [`WeeklyReport`] the page renders:
+//! - [`weekly_report_to_csv`] is a **long format** — one `kind,key,value_ms`
+//!   row per fact — because a report is not a table of rows: scalar totals,
+//!   one row per day (keyed by the day's local midnight in epoch ms), and
+//!   the tracked-time top lists. Text keys go through [`csv_field`], so an
+//!   app or category name containing a comma survives spreadsheet import;
+//!   numbers stay bare integers.
+//! - [`weekly_report_to_json`] is the pretty-printed report object itself
+//!   (the same camelCase shape the frontend receives over IPC), so an
+//!   exported JSON file and the rendered page can never disagree.
 
-use crate::shared::structs::ActivityEntry;
+use crate::shared::structs::{ActivityEntry, WeeklyReport};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::path::PathBuf;
 
@@ -135,9 +147,72 @@ pub fn entries_from_json(text: &str) -> Result<Vec<ActivityEntry>, String> {
         .collect()
 }
 
+/// The weekly report's CSV header row, without its trailing newline. The
+/// column names are snake_case because this long format is not a projection
+/// of the JSON's camelCase fields — `value_ms` names the unit of every
+/// number in the column, and the day rows' `key` is the day's local
+/// midnight in epoch ms (documented in DECISIONS.md).
+const WEEKLY_CSV_HEADER: &str = "kind,key,value_ms";
+
+/// One `kind,key,value_ms` CSV line, text keys RFC 4180-quoted. Numeric
+/// keys (the day rows' epoch ms) and every value pass through the same
+/// quoting rule — for digits it is a no-op, but keeping one path means a
+/// future key that is text cannot sneak past the quoting.
+fn weekly_csv_row(kind: &str, key: &str, value_ms: i64) -> String {
+    format!(
+        "{},{},{}\n",
+        csv_field(kind),
+        csv_field(key),
+        csv_field(&value_ms.to_string())
+    )
+}
+
+/// Serializes a [`WeeklyReport`] to the long-format CSV: the header, then
+/// the four scalar totals (`total`, `active`, `idle`, `prev_total`, with an
+/// empty key), then one `day` row per day of the week (keyed by the day's
+/// local midnight in epoch ms), then the `app` and `category` tracked-time
+/// lists in their report order. LF endings, trailing newline included.
+pub fn weekly_report_to_csv(report: &WeeklyReport) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(WEEKLY_CSV_HEADER);
+    out.push('\n');
+
+    out.push_str(&weekly_csv_row("total", "", report.total_ms));
+    out.push_str(&weekly_csv_row("active", "", report.active_ms));
+    out.push_str(&weekly_csv_row("idle", "", report.idle_ms));
+    out.push_str(&weekly_csv_row("prev_total", "", report.prev_total_ms));
+
+    for day in &report.days {
+        out.push_str(&weekly_csv_row(
+            "day",
+            &day.day_start_ms.to_string(),
+            day.total_ms,
+        ));
+    }
+    for entry in &report.top_apps {
+        out.push_str(&weekly_csv_row("app", &entry.name, entry.total_ms));
+    }
+    for entry in &report.top_categories {
+        out.push_str(&weekly_csv_row("category", &entry.name, entry.total_ms));
+    }
+
+    out
+}
+
+/// Serializes a [`WeeklyReport`] to pretty-printed JSON — the report object
+/// itself, the same camelCase shape the frontend receives over IPC, so an
+/// exported file and the rendered page can never disagree. Serialization of
+/// these plain values cannot fail; a panic here would be a bug in this
+/// function, not a runtime condition to recover from.
+pub fn weekly_report_to_json(report: &WeeklyReport) -> String {
+    serde_json::to_string_pretty(report)
+        .expect("plain weekly report values always serialize to JSON")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::structs::{DailyTotal, GroupedEntry};
     use std::path::PathBuf;
 
     fn ts(rfc3339: &str) -> DateTime<Utc> {
@@ -320,5 +395,94 @@ mod tests {
         let rows = entries_from_json(minimal).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].is_idle && !rows[0].is_audio_playing);
+    }
+
+    /// A report exercising every row kind, with a comma in an app name (the
+    /// quoting case the long format must survive) and a zero day.
+    fn sample_weekly_report() -> WeeklyReport {
+        WeeklyReport {
+            days: vec![
+                DailyTotal {
+                    day_start_ms: 1000,
+                    total_ms: 7000,
+                },
+                DailyTotal {
+                    day_start_ms: 87_400_000,
+                    total_ms: 0,
+                },
+            ],
+            total_ms: 7000,
+            active_ms: 6000,
+            idle_ms: 1000,
+            prev_total_ms: 12_345,
+            top_apps: vec![
+                GroupedEntry {
+                    name: "Acme, Inc.".to_string(),
+                    total_ms: 4000,
+                },
+                GroupedEntry {
+                    name: "Editor".to_string(),
+                    total_ms: 3000,
+                },
+            ],
+            top_categories: vec![GroupedEntry {
+                name: "Work".to_string(),
+                total_ms: 5000,
+            }],
+        }
+    }
+
+    #[test]
+    fn weekly_report_csv_is_the_exact_long_format_with_quoted_text_keys() {
+        let report = sample_weekly_report();
+        // The exact bytes: header, four scalar rows with an empty key, one
+        // day row per day (numeric key, bare), then app and category rows —
+        // the comma-bearing app name RFC 4180-quoted, everything else bare.
+        assert_eq!(
+            weekly_report_to_csv(&report),
+            "kind,key,value_ms\n\
+             total,,7000\n\
+             active,,6000\n\
+             idle,,1000\n\
+             prev_total,,12345\n\
+             day,1000,7000\n\
+             day,87400000,0\n\
+             app,\"Acme, Inc.\",4000\n\
+             app,Editor,3000\n\
+             category,Work,5000\n"
+        );
+    }
+
+    #[test]
+    fn empty_weekly_report_exports_only_the_scalar_zero_rows() {
+        let report = WeeklyReport {
+            days: Vec::new(),
+            total_ms: 0,
+            active_ms: 0,
+            idle_ms: 0,
+            prev_total_ms: 0,
+            top_apps: Vec::new(),
+            top_categories: Vec::new(),
+        };
+        assert_eq!(
+            weekly_report_to_csv(&report),
+            "kind,key,value_ms\ntotal,,0\nactive,,0\nidle,,0\nprev_total,,0\n"
+        );
+    }
+
+    #[test]
+    fn weekly_report_json_is_the_report_object_itself() {
+        let report = sample_weekly_report();
+        let json = weekly_report_to_json(&report);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // The file is the report itself: re-serializing the report yields
+        // exactly what the file contains (camelCase keys included).
+        assert_eq!(parsed, serde_json::to_value(&report).unwrap());
+        assert_eq!(parsed["totalMs"], serde_json::json!(7000));
+        assert_eq!(parsed["days"][0]["dayStartMs"], serde_json::json!(1000));
+        assert_eq!(
+            parsed["topApps"][0]["name"],
+            serde_json::json!("Acme, Inc.")
+        );
     }
 }

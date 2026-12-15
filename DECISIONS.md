@@ -1471,3 +1471,47 @@ without asking, with the reason.
   windows.
 - **No new dependencies** — search is one parameterized DuckDB query;
   nothing else was needed.
+
+## Weekly report (roadmap item 30)
+
+- **The week is Monday-first and page state** — `weekWindowMs(anchor)`
+  computes the seven local midnights from `(getDay() + 6) % 7`, exactly
+  like the calendar's week logic; the backend receives `day_starts` and
+  `end_ms` and never derives calendar boundaries itself. Navigation shifts
+  the anchor by whole weeks (`new Date(y, m, d ± 7)` — the Date
+  constructor handles month/year overflow), so any anchor lands on the
+  same weekday. DST is absorbed by the same local-midnight construction:
+  a 23h or 25h day is simply the day whose span differs, pinned by the
+  `weekWindowMs` DST tests (the spring-forward day is the week's *last*
+  day, so its length is `endMs − dayStarts[6]`).
+- **Clear-at-start staleness guard** — unlike the dashboard's
+  request-id-only guard, `refreshWeeklyReport` clears `weeklyReport` to
+  `null` and sets `weeklyLoading` at request start, because navigation
+  changes *which week* is shown: a late response from the previous week
+  must never render under the new week's label. The requestId guard still
+  drops out-of-order responses entirely.
+- **CSV is long format (`kind,key,value_ms`)** — one row per scalar
+  (total/active/idle/prev_total), per day, per app and per category, with
+  RFC 4180 quoting on text keys. A wide per-day matrix would need a new
+  column per week and break on any schema change; the long format is
+  self-describing, diff-friendly and matches how the existing export
+  already quotes text fields. Pinned by
+  `weekly_report_csv_is_the_exact_long_format_with_quoted_text_keys`.
+- **JSON is the report object itself** — `serde_json::to_string_pretty`
+  of the same `WeeklyReport` the UI renders (camelCase), so a JSON export
+  round-trips to the page's data with no translation layer. Pinned by
+  `weekly_report_json_is_the_report_object_itself`.
+- **Exports are window-parameterized and return the day count** —
+  `export_weekly_report_csv/json` take the same `day_starts`/`end_ms` the
+  page queried with and return the number of days written (7), which the
+  page renders as "Exported 7 days to …". The export re-queries at click
+  time rather than re-serializing stale UI state, so the file always
+  matches the database for the window shown.
+- **Top lists slice client-side** — `get_grouped_entry` has no LIMIT
+  (the trends and dashboard queries share it), so the page slices TOP_N =
+  5 exactly like DashboardStats; the backend keeps returning every group.
+- **"Uncategorized" stays a plain text row** — the virtual bucket has no
+  category id and therefore no detail page; the same rule as the
+  dashboard applies on the weekly page.
+- **No new dependencies** — the page reuses the Card/Button components,
+  the trends bar pattern and the settings export flow verbatim.

@@ -39,6 +39,7 @@ import {
   refreshSearch,
   refreshTimeline,
   refreshTrends,
+  refreshWeeklyReport,
   SEARCH_RESULT_LIMIT,
   searchError,
   searchLoading,
@@ -57,10 +58,15 @@ import {
   trendsLoading,
   trendsSessions,
   trendsWindowMs,
+  weeklyError,
+  weeklyLoading,
+  weeklyReport,
+  weekWindowMs,
   type Category,
   type DashboardSummary,
   type DailyTotal,
   type TrendSession,
+  type WeeklyReport,
 } from "./activityDataService";
 
 type GroupedDataArgs = { groupBy: string; startTime: number; endTime: number };
@@ -75,6 +81,7 @@ type CategoryDetailArgs = {
   endTime: number;
 };
 type SearchArgs = { term: string; limit: number };
+type WeeklyArgs = { dayStarts: number[]; endMs: number };
 
 function trend(
   appName: string,
@@ -88,6 +95,18 @@ function trend(
 function selectDay(year: number, month: number, day: number) {
   const day1 = new CalendarDate(year, month, day);
   selectedRange.set({ start: day1, end: day1 });
+}
+
+function weekly(totalMs: number): WeeklyReport {
+  return {
+    days: [{ dayStartMs: new Date(2026, 0, 12).getTime(), totalMs }],
+    totalMs,
+    activeMs: totalMs,
+    idleMs: 0,
+    prevTotalMs: 0,
+    topApps: [],
+    topCategories: [],
+  };
 }
 
 beforeEach(() => {
@@ -119,6 +138,9 @@ beforeEach(() => {
   searchResults.set([]);
   searchError.set("");
   searchLoading.set(false);
+  weeklyReport.set(null);
+  weeklyError.set("");
+  weeklyLoading.set(true);
   selectDay(2026, 1, 15);
 });
 
@@ -1432,5 +1454,152 @@ describe("refreshSearch", () => {
     release([trend("Code", 2, 60_000)]);
     await pending;
     expect(get(searchResults)).toEqual([trend("Code", 2, 60_000)]);
+  });
+});
+
+// Roadmap item 30: the Monday-first week window, the refresh path and the
+// store discipline the weekly page relies on.
+describe("weekWindowMs", () => {
+  it("starts the week containing a mid-week anchor on its Monday", () => {
+    // Thursday 2026-01-15 14:30 → Monday 2026-01-12 … Sunday 2026-01-18.
+    const { dayStarts, endMs } = weekWindowMs(new Date(2026, 0, 15, 14, 30));
+    expect(dayStarts).toHaveLength(7);
+    expect(dayStarts[0]).toBe(new Date(2026, 0, 12).getTime());
+    expect(dayStarts[6]).toBe(new Date(2026, 0, 18).getTime());
+    expect(endMs).toBe(new Date(2026, 0, 19).getTime());
+    // Every entry is a local midnight, and the week starts on Monday.
+    for (const ms of dayStarts) {
+      const d = new Date(ms);
+      expect([d.getHours(), d.getMinutes(), d.getSeconds()]).toEqual([0, 0, 0]);
+    }
+    expect(new Date(dayStarts[0]).getDay()).toBe(1);
+  });
+
+  it("rolls a Sunday anchor back to the previous Monday", () => {
+    // Sunday 2026-01-11 23:00 → Monday 2026-01-05 … endMs Monday 2026-01-12.
+    const { dayStarts, endMs } = weekWindowMs(new Date(2026, 0, 11, 23, 0));
+    expect(dayStarts[0]).toBe(new Date(2026, 0, 5).getTime());
+    expect(endMs).toBe(new Date(2026, 0, 12).getTime());
+  });
+
+  it("rolls a month boundary back into the previous month", () => {
+    // Thursday 2026-01-01 → the week starts on 2025-12-29.
+    const { dayStarts, endMs } = weekWindowMs(new Date(2026, 0, 1, 12, 0));
+    expect(dayStarts[0]).toBe(new Date(2025, 11, 29).getTime());
+    expect(endMs).toBe(new Date(2026, 0, 5).getTime());
+  });
+
+  it("rolls a year boundary back into the previous year", () => {
+    // Wednesday 2025-01-01 → the week starts on 2024-12-30.
+    const { dayStarts, endMs } = weekWindowMs(new Date(2025, 0, 1, 12, 0));
+    expect(dayStarts[0]).toBe(new Date(2024, 11, 30).getTime());
+    expect(dayStarts[6]).toBe(new Date(2025, 0, 5).getTime());
+    expect(endMs).toBe(new Date(2025, 0, 6).getTime());
+  });
+
+  it("uses real DST-correct day lengths (Europe/Paris)", () => {
+    const HOUR = 3_600_000;
+    // The DST day is the week's last (Sunday), so it spans
+    // dayStarts[6] → endMs: spring forward gives 23 h, fall back 25 h.
+    // Spring forward: Sunday March 30, 2025.
+    const march = weekWindowMs(new Date(2025, 2, 30, 12, 0));
+    expect(march.endMs - march.dayStarts[6]).toBe(23 * HOUR);
+    // Fall back: Sunday October 26, 2025.
+    const october = weekWindowMs(new Date(2025, 9, 26, 12, 0));
+    expect(october.endMs - october.dayStarts[6]).toBe(25 * HOUR);
+  });
+});
+
+describe("refreshWeeklyReport", () => {
+  it("queries the week's day windows and fills the stores", async () => {
+    const calls: Array<{ cmd: string; args: WeeklyArgs }> = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as WeeklyArgs });
+      return weekly(8 * 3_600_000);
+    });
+
+    await refreshWeeklyReport(new Date(2026, 0, 15, 14, 30));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("get_weekly_report");
+    // The Monday-first window of the anchor's week, exactly like the page
+    // computes it: 7 local midnights plus the next Monday.
+    expect(calls[0].args.dayStarts).toHaveLength(7);
+    expect(calls[0].args.dayStarts[0]).toBe(new Date(2026, 0, 12).getTime());
+    expect(calls[0].args.endMs).toBe(new Date(2026, 0, 19).getTime());
+
+    expect(get(weeklyReport)).toEqual(weekly(8 * 3_600_000));
+    expect(get(weeklyLoading)).toBe(false);
+    expect(get(weeklyError)).toBe("");
+  });
+
+  it("surfaces backend failures in the weekly error store", async () => {
+    mockIPC(() => {
+      throw new Error("db exploded");
+    });
+
+    await refreshWeeklyReport(new Date(2026, 0, 15, 14, 30));
+
+    expect(get(weeklyError)).toContain("db exploded");
+    expect(get(weeklyReport)).toBeNull();
+    expect(get(weeklyLoading)).toBe(false);
+  });
+
+  it("ignores a stale response when a newer reload is in flight", async () => {
+    const fresh = weekly(20);
+    let resolveStale!: (report: WeeklyReport) => void;
+    let calls = 0;
+    mockIPC(() => {
+      calls++;
+      if (calls === 1) {
+        // The first query stays pending until the test resolves it — a
+        // slow response that lands after a newer one must not win.
+        return new Promise<WeeklyReport>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return fresh;
+    });
+
+    const first = refreshWeeklyReport(new Date(2026, 0, 15, 14, 30));
+    const second = refreshWeeklyReport(new Date(2026, 0, 22, 14, 30));
+
+    await second;
+    expect(get(weeklyReport)).toEqual(fresh);
+
+    resolveStale(weekly(10));
+    await first;
+
+    // The late stale response is dropped instead of overwriting the fresh
+    // week's report.
+    expect(get(weeklyReport)).toEqual(fresh);
+    expect(get(weeklyLoading)).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  it("clears the previous week's report when a new request starts", async () => {
+    // Simulates a route change: the module-level store still holds the
+    // previous week's report when the new page starts loading.
+    weeklyReport.set(weekly(999));
+
+    let release!: (report: WeeklyReport) => void;
+    mockIPC(
+      () =>
+        new Promise<WeeklyReport>((resolve) => {
+          release = resolve;
+        })
+    );
+
+    const pending = refreshWeeklyReport(new Date(2026, 0, 15, 14, 30));
+
+    // While the request is in flight the old report must be gone, or the
+    // page renders another week's totals under this week's header.
+    expect(get(weeklyReport)).toBeNull();
+    expect(get(weeklyLoading)).toBe(true);
+
+    const fresh = weekly(7);
+    release(fresh);
+    await pending;
+    expect(get(weeklyReport)).toEqual(fresh);
   });
 });

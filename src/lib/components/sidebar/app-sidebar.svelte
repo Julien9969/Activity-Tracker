@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AudioWaveformIcon from "@lucide/svelte/icons/audio-waveform";
+	import CalendarDaysIcon from "@lucide/svelte/icons/calendar-days";
 	import ChartLineIcon from "@lucide/svelte/icons/chart-line";
 	import CommandIcon from "@lucide/svelte/icons/command";
 	import GalleryVerticalEndIcon from "@lucide/svelte/icons/gallery-vertical-end";
@@ -57,6 +58,11 @@
 				title: "Trends",
 				url: "/trends",
 				icon: ChartLineIcon,
+			},
+			{
+				title: "Weekly",
+				url: "/weekly",
+				icon: CalendarDaysIcon,
 			},
 			{
 				title: "Search",

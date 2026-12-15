@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod details;
+pub mod report;
 pub mod search;
 pub mod timeline;
 pub mod trends;
@@ -6973,5 +6974,304 @@ mod tests {
         let listed = db.list_categorization_rules().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, 1);
+    }
+
+    // ---- Weekly report (roadmap item 30) ----
+    // The report is composed entirely from primitives that are each tested
+    // on their own (get_daily_totals, time_split, get_grouped_entry,
+    // category_breakdown — see database/report.rs), so these tests check
+    // the *composition*: the week window, the previous-week comparison
+    // window, and the file the export writes matching the report it came
+    // from. Windows are client-computed epoch milliseconds of local
+    // midnights, exactly like every other calendar-aware aggregate; the
+    // tests use plain UTC midnights because the arithmetic is identical.
+
+    /// Seven consecutive local-midnight day starts, Monday 2026-01-05
+    /// through Sunday 2026-01-11, with the exclusive end at Jan 12.
+    fn test_week() -> (Vec<i64>, i64) {
+        let day_starts: Vec<i64> = (0..7)
+            .map(|d| ts(&format!("2026-01-{:02}T00:00:00Z", d + 5)).timestamp_millis())
+            .collect();
+        let end_ms = ts("2026-01-12T00:00:00Z").timestamp_millis();
+        (day_starts, end_ms)
+    }
+
+    #[test]
+    fn weekly_report_aggregates_a_full_week() {
+        let (_dir, db) = test_db();
+        // "Focus", not "Work": the initial schema seeds a default "Work"
+        // category, and names are unique.
+        let focus = db
+            .create_category("Focus", "#16a34a", "productive")
+            .unwrap();
+        // Any app containing "code" lands in Focus; inserted entries are
+        // categorized through the same rule path as the collector.
+        db.create_categorization_rule(1, "Code", "", "", focus.id)
+            .unwrap();
+
+        let (day_starts, end_ms) = test_week();
+
+        // --- Current week ------------------------------------------------
+        // 20 minutes of active Code on Monday.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-05T10:00:00Z",
+            "2026-01-05T10:20:00Z",
+            false,
+        ))
+        .unwrap();
+        // 5 minutes plain idle on Monday: in the totals, out of the lists.
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-05T11:00:00Z",
+            "2026-01-05T11:05:00Z",
+            true,
+        ))
+        .unwrap();
+        // 2 hours of Code straddling the Mon/Tue midnight: one hour per day.
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-06T23:00:00Z",
+            "2026-01-07T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+        // 3 minutes idle Spotify with audio on Thursday: in the totals and
+        // the tracked lists, uncategorized (no rule matches).
+        let mut audio = entry(
+            "Spotify",
+            "2026-01-08T12:00:00Z",
+            "2026-01-08T12:03:00Z",
+            true,
+        );
+        audio.is_audio_playing = true;
+        db.insert_activity_entry(&audio).unwrap();
+        // 1 hour of Boundary straddling the week's own start: the
+        // Jan 4 23:00–00:00 part belongs to the *previous* week, the
+        // Jan 5 00:00–01:00 part to this one.
+        db.insert_activity_entry(&entry(
+            "Boundary",
+            "2026-01-04T23:00:00Z",
+            "2026-01-05T01:00:00Z",
+            false,
+        ))
+        .unwrap();
+
+        // --- Previous week only ------------------------------------------
+        // 45 minutes inside [Dec 29, Jan 5).
+        db.insert_activity_entry(&entry(
+            "Old",
+            "2025-12-30T10:00:00Z",
+            "2025-12-30T10:45:00Z",
+            false,
+        ))
+        .unwrap();
+
+        let report = db.get_weekly_report(&day_starts, end_ms).unwrap();
+
+        // The split counts all recorded time: 20m + 5m + 2h + 3m + 1h.
+        assert_eq!(report.total_ms, 208 * 60 * 1000);
+        assert_eq!(report.active_ms, 200 * 60 * 1000);
+        assert_eq!(report.idle_ms, 8 * 60 * 1000);
+        assert_eq!(
+            report.active_ms + report.idle_ms,
+            report.total_ms,
+            "the split is an exact partition of the total"
+        );
+        // The previous week is the same-length window right before: 45m of
+        // Old plus the 23:00–00:00 part of Boundary.
+        assert_eq!(report.prev_total_ms, 105 * 60 * 1000);
+
+        // Seven day rows, Monday first, each keyed by its requested start.
+        assert_eq!(report.days.len(), 7);
+        let day_minutes: Vec<i64> = report.days.iter().map(|d| d.total_ms / 60_000).collect();
+        assert_eq!(
+            day_minutes,
+            vec![85, 60, 60, 3, 0, 0, 0],
+            "Mon 85m (20 Code + 5 idle + 1h Boundary), Tue 1h, Wed 1h, Thu 3m, rest empty"
+        );
+        for (day, start) in report.days.iter().zip(day_starts.iter()) {
+            assert_eq!(day.day_start_ms, *start);
+        }
+        // The days partition the week total — the same invariant the
+        // calendar card holds against the dashboard tile.
+        let day_sum: i64 = report.days.iter().map(|d| d.total_ms).sum();
+        assert_eq!(day_sum, report.total_ms);
+
+        // Top apps follow the tracked predicate: Firefox (plain idle) is
+        // out; Code's two sessions merge; ordered biggest first.
+        let apps: Vec<(&str, i64)> = report
+            .top_apps
+            .iter()
+            .map(|g| (g.name.as_str(), g.total_ms))
+            .collect();
+        assert_eq!(
+            apps,
+            vec![
+                ("Code", 140 * 60 * 1000),
+                ("Boundary", 60 * 60 * 1000),
+                ("Spotify", 3 * 60 * 1000),
+            ]
+        );
+        // Categories: Code under Focus, everything tracked-but-uncategorised
+        // (Spotify + Boundary) under "Uncategorized".
+        let categories: Vec<(&str, i64)> = report
+            .top_categories
+            .iter()
+            .map(|g| (g.name.as_str(), g.total_ms))
+            .collect();
+        assert_eq!(
+            categories,
+            vec![
+                ("Focus", 140 * 60 * 1000),
+                ("Uncategorized", 63 * 60 * 1000)
+            ]
+        );
+    }
+
+    #[test]
+    fn weekly_report_of_an_empty_database_is_zeroed_but_complete() {
+        let (_dir, db) = test_db();
+        let (day_starts, end_ms) = test_week();
+        let report = db.get_weekly_report(&day_starts, end_ms).unwrap();
+
+        // A week with no data still renders: seven complete days of zero,
+        // zeroed totals, empty lists — never an error, never missing days.
+        assert_eq!(report.days.len(), 7);
+        assert!(report.days.iter().all(|d| d.total_ms == 0));
+        assert_eq!(report.total_ms, 0);
+        assert_eq!(report.active_ms, 0);
+        assert_eq!(report.idle_ms, 0);
+        assert_eq!(report.prev_total_ms, 0);
+        assert!(report.top_apps.is_empty());
+        assert!(report.top_categories.is_empty());
+    }
+
+    #[test]
+    fn weekly_report_rejects_an_inverted_window_and_tolerates_no_days() {
+        let (_dir, db) = test_db();
+        let (day_starts, end_ms) = test_week();
+
+        // Same validation as get_daily_totals: a non-increasing end fails
+        // loudly instead of returning a misleading zeroed report.
+        let inverted = db
+            .get_weekly_report(&day_starts, day_starts[0])
+            .unwrap_err();
+        assert!(
+            inverted
+                .to_string()
+                .contains("must be after the last day start"),
+            "unexpected error: {inverted}"
+        );
+        // The end must beat the *last* day start, not the first: a window
+        // that ends before Sunday's midnight but after Monday's is still
+        // rejected, exactly like the calendar's.
+        let partial = db
+            .get_weekly_report(&day_starts, day_starts[6])
+            .unwrap_err();
+        assert!(partial
+            .to_string()
+            .contains("must be after the last day start"));
+
+        // An empty day list is the tolerated degenerate input: a zeroed
+        // report with no days, mirroring get_daily_totals' empty result.
+        let empty = db.get_weekly_report(&[], end_ms).unwrap();
+        assert!(empty.days.is_empty());
+        assert_eq!(empty.total_ms, 0);
+        assert!(empty.top_apps.is_empty());
+    }
+
+    /// Roadmap item 30 acceptance: the export produces a file that matches
+    /// the report data — serialize, write to a real file, read it back and
+    /// check every fact against the report the file was built from.
+    #[test]
+    fn weekly_report_export_files_match_the_report() {
+        use crate::core::export::{weekly_report_to_csv, weekly_report_to_json};
+
+        let (dir, db) = test_db();
+        // A comma in the app name pins the quoting case end to end: the
+        // exported CSV must survive a spreadsheet import.
+        db.insert_activity_entry(&entry(
+            "Acme, Inc.",
+            "2026-01-05T10:00:00Z",
+            "2026-01-05T10:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Firefox",
+            "2026-01-06T09:00:00Z",
+            "2026-01-06T09:10:00Z",
+            true,
+        ))
+        .unwrap();
+
+        let (day_starts, end_ms) = test_week();
+        let report = db.get_weekly_report(&day_starts, end_ms).unwrap();
+
+        // --- CSV: write, read back, every row matches the report --------
+        let csv_path = dir.path().join("weekly.csv");
+        std::fs::write(&csv_path, weekly_report_to_csv(&report)).unwrap();
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some("kind,key,value_ms"));
+
+        // The four scalar rows, in order, with the report's own numbers.
+        assert_eq!(
+            lines.next(),
+            Some(format!("total,,{}", report.total_ms).as_str())
+        );
+        assert_eq!(
+            lines.next(),
+            Some(format!("active,,{}", report.active_ms).as_str())
+        );
+        assert_eq!(
+            lines.next(),
+            Some(format!("idle,,{}", report.idle_ms).as_str())
+        );
+        assert_eq!(
+            lines.next(),
+            Some(format!("prev_total,,{}", report.prev_total_ms).as_str())
+        );
+
+        // One day row per day, keyed by the requested day start.
+        for day in &report.days {
+            assert_eq!(
+                lines.next(),
+                Some(format!("day,{},{}", day.day_start_ms, day.total_ms).as_str())
+            );
+        }
+
+        // The tracked-time lists, in report order — the comma-bearing app
+        // name arrives RFC 4180-quoted, untouched.
+        assert_eq!(
+            lines.next(),
+            Some("app,\"Acme, Inc.\",1800000"),
+            "30 minutes of active time under a quoted name"
+        );
+        assert_eq!(
+            lines.next(),
+            Some("category,Uncategorized,1800000"),
+            "the only tracked row has no category"
+        );
+        assert_eq!(
+            lines.next(),
+            None,
+            "the file ends after the last fact — nothing extra"
+        );
+
+        // --- JSON: write, read back, the file IS the report -------------
+        let json_path = dir.path().join("weekly.json");
+        std::fs::write(&json_path, weekly_report_to_json(&report)).unwrap();
+        let json = std::fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, serde_json::to_value(&report).unwrap());
+        // Spot-check the camelCase shape the frontend consumes.
+        assert_eq!(parsed["totalMs"], serde_json::json!(report.total_ms));
+        assert_eq!(parsed["days"].as_array().unwrap().len(), 7);
+        assert_eq!(
+            parsed["topApps"][0]["name"],
+            serde_json::json!("Acme, Inc.")
+        );
     }
 }

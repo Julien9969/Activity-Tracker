@@ -271,6 +271,38 @@ it and the same results re-run.
 → Expected: rows stay readable (titles truncate, duration badge keeps its
 width) and nothing overflows in every theme.
 
+### Weekly report (item 30)
+The aggregation, window math and export file contents are fully tested
+(Rust over a temp DB, vitest store/window behaviour, E2E with mocked IPC);
+the real save dialog, real-data weeks and the visual layout are not.
+1. `npm run tauri dev`; open Weekly from the sidebar with real tracked
+   data.
+→ Expected: the header shows a Monday–Sunday label for the current week;
+tiles show Total/Active/Idle with a delta line against the previous week
+(or "no activity in the previous week"); the day chart has seven bars
+with tooltips; top apps/categories lists link to their detail pages
+("Uncategorized" is plain text).
+2. Click Previous/Next week several times, crossing a month boundary.
+→ Expected: the label and the numbers change together; no week's numbers
+ever appear under another week's label; navigating back to the current
+week restores it.
+3. Click Export CSV, accept the default path in the native save dialog,
+   then open the file.
+→ Expected: the dialog suggests `weekly-report-<Monday's date>.csv`; the
+file opens as `kind,key,value_ms` rows — four scalars, seven day rows,
+then app and category rows; totals match the page.
+4. Repeat with Export JSON.
+→ Expected: the file is the pretty-printed report object (camelCase
+`days`, `totalMs`, `topApps`, …) matching the page's numbers.
+5. Cancel the save dialog.
+→ Expected: no file is written and the status line stays clear.
+6. Check a DST week (e.g. the week of 2025-03-30 or 2025-10-26 in
+   Europe/Paris) and a week with no activity at all.
+→ Expected: the DST day renders with its true 23h/25h share; an empty
+week shows "No activity recorded this week." with no bars.
+7. Repeat in light/dark/system themes and at a narrow window width.
+→ Expected: tiles, bars and lists stay readable; nothing overflows.
+
 ### Visual polish / accessibility (items 42, 43)
 1. Tab through every page; check focus rings, labels on icon-only buttons,
    contrast of muted text.
