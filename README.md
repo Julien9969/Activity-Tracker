@@ -69,6 +69,15 @@ Behaviour that cannot be automated (real window tracking, audio-session detectio
 - **Weekly report, exportable** — a Monday-first week page with CSV and JSON export; the exported files match the report data (test).
 - **Donut chart with a meaningful center label** — the center shows tracked time, and per-app colors are stable across renders (unit-tested assignment).
 
+## Features (M5 — Goals and focus)
+
+- **Daily and weekly goals** — minimum or maximum time per app or per category, per day or per week; validated CRUD with duplicate rejection and cleanup of a deleted category's goals (temp-DB tests).
+- **Progress, history and streaks** — per-period progress, goal history and streak counting are unit-tested against synthetic data including missed days and resets.
+- **Native notifications on goal events** — a toast when a minimum goal is reached or a maximum limit is exceeded, checked on every unpaused tick; one toast per goal per period via a persistent at-most-once claim that survives restarts (trigger logic unit-tested, delivery in MANUAL_CHECKS.md).
+- **Break reminders** — one tracked session (same app and state, gaps ≤ 15 s) reaching 60 continuous minutes triggers a "Time for a break" toast, at most once per run; threshold and scheduling logic unit-tested, delivery in MANUAL_CHECKS.md.
+- **Focus sessions (Pomodoro)** — a 25/5/15 timer with a long break every fourth session and a distracting-app warning banner driven by the category productivity level; the state machine is a tested pure fold (17 unit tests + E2E with mocked IPC).
+- **Daily summary with quiet hours** — a morning-recap toast for yesterday's recorded total, at most once per day via a persistent claim; quiet hours (local 22:00–07:00, wrapping midnight) defer every proactive notification without consuming it, so nothing is ever lost (window logic unit-tested including an every-minute sweep, delivery in MANUAL_CHECKS.md).
+
 ## Development
 
 ```bash
