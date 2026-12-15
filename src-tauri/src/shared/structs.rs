@@ -212,6 +212,48 @@ pub const GOAL_PERIODS: [&str; 2] = ["day", "week"];
 /// counts time for one app (by name) or one category (by id).
 pub const GOAL_SCOPE_TYPES: [&str; 2] = ["app", "category"];
 
+/// How far a goal has come in its current period (roadmap item 33).
+/// `current_ms` is the tracked time in the goal's scope within the period,
+/// in milliseconds — the unit every aggregate in this crate uses — clipped
+/// to `[period start, period end)`. `reached` is
+/// `current_ms >= target_minutes * 60_000`: for a `"min"` goal that means
+/// the target is met, for a `"max"` goal the limit has been hit. Percentages
+/// are deliberately not computed here — the UI derives them from these two
+/// numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalProgress {
+    pub goal: Goal,
+    pub current_ms: i64,
+    pub reached: bool,
+}
+
+/// One day of a goal's history (roadmap item 33): the tracked ms in the
+/// goal's scope within `[day_start_ms, day_start_ms + 86_400_000)`. Always
+/// per-day, for both goal kinds — a weekly goal's history is the daily
+/// contributions that add up to its week. Points come back in the order of
+/// the `day_starts` the caller passed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalHistoryPoint {
+    pub day_start_ms: i64,
+    pub total_ms: i64,
+}
+
+/// A goal's current streak (roadmap item 33): how many consecutive periods
+/// ending at the queried moment count — the target met for a `"min"` goal,
+/// the limit not reached for a `"max"` goal. An in-progress period that has
+/// not counted yet neither adds to nor breaks the streak (grace: the day is
+/// not over); a completed period that did not count breaks it, and the
+/// streak restarts from 0. The walk back stops at the goal's creation, so
+/// pre-creation history never inflates a `"max"` goal's streak.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalStreak {
+    pub goal_id: i64,
+    pub current_streak: i64,
+}
+
 /// A project entries and categories can be grouped under (roadmap item 19).
 /// Projects are plain user-created containers: no colour, no defaults —
 /// the user decides what a project means. Linking is many-to-many through
