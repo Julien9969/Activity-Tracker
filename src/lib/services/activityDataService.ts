@@ -54,14 +54,31 @@ export type DailyTotal = {
     totalMs: number;
 };
 
-// TODO should assign per apps (maybe generate using app name hash)
-const CHART_COLORS = [
+export const CHART_COLORS = [
     "var(--chart-1)",
     "var(--chart-2)",
     "var(--chart-3)",
     "var(--chart-4)",
     "var(--chart-5)",
 ];
+
+/**
+ * Stable per-app chart color (roadmap item 31): the app name is hashed
+ * (FNV-1a, 32-bit) onto the palette, so an app keeps the same color across
+ * refreshes, range changes and rank shifts — color follows the entity, never
+ * its position in the top list. The five slots mean two apps can share a
+ * color; that is accepted (the palette is the design system's chart tokens,
+ * and the legend/tooltip name every slice anyway). "Other" hashes as a name
+ * like any other and therefore also keeps a fixed color.
+ */
+export function appColor(app: string): string {
+    let hash = 2166136261; // FNV-1a 32-bit offset basis
+    for (let i = 0; i < app.length; i++) {
+        hash ^= app.charCodeAt(i);
+        hash = Math.imul(hash, 16777619); // FNV-1a 32-bit prime
+    }
+    return CHART_COLORS[(hash >>> 0) % CHART_COLORS.length];
+}
 
 const localTimeZone = getLocalTimeZone();
 const todayLocal = today(localTimeZone);
@@ -262,10 +279,10 @@ export async function refreshData(): Promise<void> {
         const otherMs = entries.slice(7).reduce((sum, e) => sum + e.totalMs, 0);
         if (otherMs > 0) top.push({ name: "Other", totalMs: otherMs });
 
-        const items = top.map((entry, index) => ({
+        const items = top.map((entry) => ({
             app: entry.name,
             duration: Math.round(entry.totalMs / 60000),
-            color: CHART_COLORS[index % CHART_COLORS.length],
+            color: appColor(entry.name),
         }));
 
         chartData.set(items);

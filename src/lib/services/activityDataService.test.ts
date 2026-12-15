@@ -4,6 +4,7 @@ import type { DateRange } from "bits-ui";
 import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  appColor,
   appDetailError,
   appDetailLoading,
   appDetailSessions,
@@ -18,6 +19,7 @@ import {
   categoryDetailError,
   categoryDetailLoading,
   categoryDetailSessions,
+  CHART_COLORS,
   chartData,
   countAppSwitches,
   dailyTotals,
@@ -95,6 +97,20 @@ function trend(
 function selectDay(year: number, month: number, day: number) {
   const day1 = new CalendarDate(year, month, day);
   selectedRange.set({ start: day1, end: day1 });
+}
+
+// A reference copy of the FNV-1a assignment appColor uses, so the tests pin
+// the algorithm itself: any divergent hash (FNV-1 instead of FNV-1a, a wrong
+// basis or prime, a dropped `>>> 0`, a wrong modulo base) fails against it.
+// Because a copy can drift along with the implementation, the determinism
+// test below also anchors one value to a first-principles ground truth.
+function expectedColor(app: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < app.length; i++) {
+    hash ^= app.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return CHART_COLORS[(hash >>> 0) % CHART_COLORS.length];
 }
 
 function weekly(totalMs: number): WeeklyReport {
@@ -175,9 +191,11 @@ describe("refreshData", () => {
     expect([end.getHours(), end.getMinutes(), end.getSeconds()]).toEqual([0, 0, 0]);
     expect(args.endTime).toBeGreaterThan(args.startTime);
 
+    // Colors follow the app name (roadmap item 31), not the list position:
+    // the expected values come from the reference FNV-1a implementation.
     expect(get(chartData)).toEqual([
-      { app: "Code", duration: 10, color: "var(--chart-1)" },
-      { app: "Firefox", duration: 3, color: "var(--chart-2)" },
+      { app: "Code", duration: 10, color: expectedColor("Code") },
+      { app: "Firefox", duration: 3, color: expectedColor("Firefox") },
     ]);
     expect(get(totalMinutes)).toBe(13);
     expect(get(isLoading)).toBe(false);
@@ -230,6 +248,66 @@ describe("refreshData", () => {
 
     expect(get(error)).toContain("db exploded");
     expect(get(isLoading)).toBe(false);
+  });
+});
+
+describe("appColor", () => {
+  it("is deterministic and always lands on a palette color", () => {
+    const names = ["Code", "Firefox", "Other", "Spotify", "Acme, Inc.", ""];
+    for (const name of names) {
+      expect(appColor(name)).toBe(expectedColor(name));
+      expect(CHART_COLORS).toContain(appColor(name));
+    }
+    expect(appColor("Code")).toBe(appColor("Code"));
+    // First-principles anchor, independent of the reference copy above: the
+    // empty string processes no bytes, so its hash is the FNV-1a offset
+    // basis, and 2166136261 % 5 = 1 → palette slot 1.
+    expect(appColor("")).toBe("var(--chart-2)");
+  });
+
+  it("is not constant: distinct names spread across the palette", () => {
+    const names = [
+      "Code",
+      "Firefox",
+      "Chrome",
+      "Svelte",
+      "Docker",
+      "Slack",
+      "Telegram",
+      "Vim",
+      "Emacs",
+      "Zoom",
+    ];
+    // The ten names hit every palette slot (verified by hand against the
+    // FNV-1a values), so a collapsing hash — even a merely weakly spread
+    // one — fails here.
+    const distinct = new Set(names.map(appColor));
+    expect(distinct.size).toBe(5);
+  });
+
+  it("assigns each app the same color regardless of rank order", async () => {
+    mockIPC(() => [
+      { name: "Code", totalMs: 30 * 60_000 },
+      { name: "Firefox", totalMs: 20 * 60_000 },
+      { name: "Spotify", totalMs: 10 * 60_000 },
+    ]);
+    await refreshData();
+    const first = new Map(get(chartData).map((i) => [i.app, i.color]));
+
+    // Same data, different rank order: the color must follow the app, not
+    // the slot it happens to land in (the bug index-based assignment had).
+    mockIPC(() => [
+      { name: "Spotify", totalMs: 10 * 60_000 },
+      { name: "Code", totalMs: 30 * 60_000 },
+      { name: "Firefox", totalMs: 20 * 60_000 },
+    ]);
+    await refreshData();
+    const second = new Map(get(chartData).map((i) => [i.app, i.color]));
+
+    for (const app of ["Code", "Firefox", "Spotify"]) {
+      expect(first.get(app)).toBe(expectedColor(app));
+      expect(second.get(app)).toBe(first.get(app));
+    }
   });
 });
 

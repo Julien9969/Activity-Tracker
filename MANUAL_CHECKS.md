@@ -203,6 +203,17 @@ dismissing it does not show it again.
    mode.
 → Expected: charts, tooltips and text stay readable in every theme.
 
+### Dashboard donut (item 31)
+The label text and the color assignment are tested (E2E + vitest); how the
+center label looks and how stable the colors feel with real data is not.
+1. `npm run tauri dev`, open the dashboard with enough real data for the
+   donut to fill, wait for an auto-refresh (60 s) or change the range.
+→ Expected: the center shows the tracked total with "tracked" underneath,
+both fitting inside the donut hole without clipping or colliding in both
+themes; an app keeps the same slice color when ranks shift between refreshes
+or when the range changes; the tooltip names every slice, so shared colors
+(a five-slot palette can collide) never leave identity ambiguous.
+
 ### Trends charts (item 27)
 The trends data path is fully tested (Rust aggregation over synthetic data,
 vitest bucketing, E2E with mocked IPC); the charts' look is not.
