@@ -98,7 +98,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
 
 ## M6. Desktop polish
 
-- [ ] 39. Light, dark and system themes
+- [x] 39. Light, dark and system themes
   - Accept: theme toggle persists and applies (E2E); visual appearance in all themes is in `MANUAL_CHECKS.md`.
 - [ ] 40. Tray shows today's total and tracking state
   - Accept: tray tooltip/menu text is generated from a tested function; actual tray rendering is in `MANUAL_CHECKS.md`.

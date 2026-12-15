@@ -3,6 +3,7 @@
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import { Minus, SquareIcon, X } from "@lucide/svelte";
   import Button from "./ui/button/button.svelte";
+  import ThemeModeToggle from "./ThemeModeToggle.svelte";
 
   const appWindow = getCurrentWindow();
 
@@ -16,6 +17,7 @@
     <Sidebar.Trigger class="titlebar-sidebar-trigger" />
     <span class="titlebar-title font-bold" data-tauri-drag-region>Activity Tracker</span>
   </div>
+  <ThemeModeToggle class="mr-2" />
   <div class="titlebar-controls">
     <Button
       class="titlebar-button"
