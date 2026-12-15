@@ -54,6 +54,7 @@ Work through the milestones in order.
 20. Manual time entries and editing of recorded entries
 21. When returning from idle, offer to label the away time (never block the app)
 22. Website tracking from browser window titles. A browser extension talking over localhost is optional, only if it can be tested
+49. Custom app groups: create categories and assign apps with categorization rules
 
 ### M4. Views and reports
 23. Dashboard: today's total, active vs idle, top apps and categories, comparison with the previous period
@@ -78,13 +79,14 @@ Work through the milestones in order.
 38. First-run onboarding that explains what is recorded and where it is stored
 39. Light, dark and system themes
 40. Tray shows today's total and tracking state
-41. Global keyboard shortcut for pause and resume
+41. remove duplicated calendar from main page keeping only the one from sidebar
 42. Accessibility: keyboard navigation, labels, contrast
 43. Empty, loading and error states on every page
 44. Low resource use: measure CPU and memory while idle, and add a performance test on a large database
 45. Better icon storage, and icon extraction beyond Windows
 46. Installer build that succeeds, with a version number and changelog
 47. Remove or disable any settings control that still does nothing
+48. cleanup database migration
 
 ### Out of scope
 Screenshots, keystroke logging, webcam or microphone recording, cloud sync, accounts, team monitoring, telemetry, auto-update, forced app blocking and mobile apps. Do not attempt database encryption unless existing data can be migrated safely and a test proves it.
