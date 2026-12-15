@@ -53,6 +53,17 @@ impl PauseState {
     pub fn is_paused(&self, now_ms: i64) -> bool {
         self.manual.load(Ordering::SeqCst) || self.snoozed_until_ms.load(Ordering::SeqCst) > now_ms
     }
+
+    /// The Unix ms the last snooze was set to expire at, or `0` when no
+    /// snooze has ever been set. An *expired* snooze leaves its stale
+    /// deadline in the field until `resume()` or a new `snooze()`
+    /// overwrites it — callers comparing it against the current time
+    /// (the tray tooltip does) tell an active snooze from a stale one.
+    /// Roadmap item 40: the tray tooltip distinguishes a snooze countdown
+    /// from a plain manual pause with this.
+    pub fn snoozed_until(&self) -> i64 {
+        self.snoozed_until_ms.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +121,21 @@ mod tests {
         state.resume();
         assert!(!state.is_paused(NOW));
         assert!(!state.is_paused(NOW + 29 * MINUTE_MS));
+    }
+
+    #[test]
+    fn snoozed_until_exposes_the_deadline_for_display() {
+        // Roadmap item 40: the tray tooltip reads the raw deadline.
+        let state = PauseState::default();
+        assert_eq!(state.snoozed_until(), 0);
+        state.snooze(Duration::from_secs(15 * 60), NOW);
+        assert_eq!(state.snoozed_until(), NOW + 15 * MINUTE_MS);
+        // A manual pause leaves the snooze field untouched (it may still
+        // be in the future); only `resume` clears it.
+        state.pause();
+        assert_eq!(state.snoozed_until(), NOW + 15 * MINUTE_MS);
+        state.resume();
+        assert_eq!(state.snoozed_until(), 0);
     }
 
     #[test]

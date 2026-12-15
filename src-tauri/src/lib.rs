@@ -20,18 +20,20 @@ use crate::commands::{
     set_entry_projects, set_entry_tags, set_settings, update_categorization_rule, update_category,
     update_entry, update_goal, update_project, update_tag,
 };
-use crate::core::collector::run_collector;
+use crate::core::collector::{local_calendar_anchors, run_collector};
 use crate::core::pause::PauseState;
+use crate::core::tray_text::tray_tooltip;
 use crate::database as db;
+use crate::database::DbState;
 use crate::shared::paths;
 use crate::tracing_init::init_tracing;
-use chrono::Utc;
+use chrono::{Local, Utc};
 use std::error::Error;
 use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    AppHandle, Manager, WindowEvent,
 };
 use tauri_plugin_autostart::MacosLauncher;
 use tracing::info;
@@ -159,6 +161,18 @@ pub fn run() {
             // Build the system tray menu and event handlers
             build_system_tray(app)?;
 
+            // Roadmap item 40: keep the tooltip current without user
+            // interaction — the recorded total grows while the tray sits
+            // in the taskbar. Once a minute is cheap (one indexed query).
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    ticker.tick().await;
+                    update_tray_tooltip(&handle);
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -220,10 +234,16 @@ fn build_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn Error + 'static
     let click_pause_item = pause_item;
     let click_resume_item = resume_item;
 
-    TrayIconBuilder::new()
+    // Roadmap item 40: the tooltip is generated from the tested
+    // `tray_text` functions — today's recorded total plus the tracking
+    // state. A database hiccup degrades to a zero total, never a crash
+    // or a missing tooltip.
+    let tooltip = tray_tooltip_text(app.handle());
+
+    TrayIconBuilder::with_id("main-tray")
         .icon(app.default_window_icon().unwrap().clone())
         .menu(&menu)
-        .tooltip("Activity Tracker")
+        .tooltip(tooltip)
         .on_menu_event(move |app, event| {
             let pause_state = app.state::<PauseState>();
             match event.id.as_ref() {
@@ -262,6 +282,9 @@ fn build_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn Error + 'static
                 &menu_pause_item,
                 &menu_resume_item,
             );
+            // Roadmap item 40: refresh the tooltip after every menu action
+            // so a pause/resume/snooze shows up immediately.
+            update_tray_tooltip(app);
         })
         .on_tray_icon_event(move |tray, event| {
             // Sync the enabled states on every tray event: a snooze may
@@ -272,6 +295,9 @@ fn build_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn Error + 'static
                 &click_pause_item,
                 &click_resume_item,
             );
+            // No tooltip refresh here: tray events fire on every hover,
+            // and each refresh would run a full dashboard aggregation.
+            // Menu actions and the 60 s task cover every state change.
 
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -299,4 +325,41 @@ fn sync_pause_items<R: tauri::Runtime>(
 ) {
     let _ = pause_item.set_enabled(!paused);
     let _ = resume_item.set_enabled(paused);
+}
+
+/// Today's recorded total plus the current tracking state, rendered by
+/// the tested [`tray_tooltip`] function (roadmap item 40). A database
+/// failure degrades to a zero total — the tooltip is never missing.
+fn tray_tooltip_text<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
+    let pause_state = app.state::<PauseState>();
+    let now_ms = Utc::now().timestamp_millis();
+    // `into_inner` on a poisoned lock, exactly like the collector: a
+    // panic elsewhere must not pin the tooltip at "0m" forever.
+    let total_ms = app
+        .state::<DbState>()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_dashboard_summary(
+            // The collector's local-calendar anchors (item 34): today's
+            // local midnight through now.
+            local_calendar_anchors(Local::now()).0,
+            now_ms,
+        )
+        .ok()
+        .map(|summary| summary.total_ms)
+        .unwrap_or(0);
+    tray_tooltip(
+        total_ms,
+        pause_state.is_paused(now_ms),
+        pause_state.snoozed_until(),
+        now_ms,
+    )
+}
+
+/// Pushes the current tooltip onto the tray (roadmap item 40). A no-op
+/// while the tray does not exist.
+fn update_tray_tooltip<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(tray_tooltip_text(app)));
+    }
 }

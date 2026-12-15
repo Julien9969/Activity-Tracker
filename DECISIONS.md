@@ -2021,3 +2021,39 @@ missing until now. This item builds the management layer on top:
 - **No new dependencies.** The page reuses the existing shadcn-style Card,
   Button, Input, Badge, and Label components plus the lucide icons already in
   the project.
+
+## Item 40: Tray shows today's total and tracking state (M6)
+
+- **The text generator is pure and lives in its own module.**
+  `src-tauri/src/core/tray_text.rs` holds `format_duration_short` and
+  `tray_tooltip`; both take plain values (total ms, paused flag, snooze
+  deadline, `now_ms`) and return a `String`. No database, no wall clock, no
+  tray — every wording choice (recording / paused / snoozed countdown, the
+  sub-minute "less than a minute left" case, negative-total clamping, the
+  expired-snooze-falls-back-to-paused case) is unit-tested with a fake
+  clock, mirroring how `PauseState` itself is tested. The acceptance line
+  ("generated from a tested function") is satisfied by those tests; actual
+  tray rendering goes to `MANUAL_CHECKS.md`.
+- **Snooze is shown as a countdown, not an absolute time.** A relative
+  countdown ("Snoozed, 12m left") keeps the function free of timezone
+  formatting, so the tests need no TZ fixtures. `PauseState` gained a
+  `snoozed_until()` accessor (with its own test) so the tray can tell a
+  snooze from a plain manual pause; an expired snooze under a still-active
+  manual pause correctly falls back to "Paused".
+- **The tooltip refreshes on interaction and once a minute.** Menu events
+  and tray events push a fresh tooltip immediately (so pause/resume/snooze
+  show up at once), and a background task re-renders it every 60 s because
+  the recorded total grows while the app sits in the taskbar. The tray was
+  given the id `main-tray` (`TrayIconBuilder::with_id`) so the event
+  closures can fetch it back via `app.tray_by_id("main-tray")`.
+- **A database failure never removes the tooltip.** A poisoned lock is
+  recovered with `into_inner()` (the collector's established pattern, so a
+  panic elsewhere can't pin the tooltip at "0m" forever) and a query error
+  degrades the total to 0 — the tracking state is still shown, which matters
+  more than the number. Refreshing on every tray *hover* event was
+  deliberately dropped: each refresh runs a full dashboard aggregation, and
+  menu actions plus the 60 s task already cover every state change.
+- **No new dependencies.** `chrono` and `tokio` were already in use; the
+  today-window anchor reuses the collector's tested
+  `local_calendar_anchors` (item 34) instead of reimplementing local
+  midnight.
