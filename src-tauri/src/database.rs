@@ -7,9 +7,9 @@ pub mod trends;
 
 use crate::core::categorize;
 use crate::shared::structs::{
-    ActivityEntry, CategorizationRule, Category, DashboardSummary, Goal, GoalHistoryPoint,
-    GoalProgress, GoalStreak, GroupedEntry, Project, Settings, Tag, GOAL_KINDS, GOAL_PERIODS,
-    GOAL_SCOPE_TYPES, PRODUCTIVITY_LEVELS,
+    ActivityEntry, CategorizationRule, Category, CurrentActivity, DashboardSummary, Goal,
+    GoalHistoryPoint, GoalProgress, GoalStreak, GroupedEntry, Project, Settings, Tag, GOAL_KINDS,
+    GOAL_PERIODS, GOAL_SCOPE_TYPES, PRODUCTIVITY_LEVELS,
 };
 use chrono::{DateTime, Utc};
 use duckdb::{params, Connection, Result};
@@ -2548,6 +2548,42 @@ impl Database {
         }
     }
 
+    /// Roadmap item 36: the newest collector-recorded row, joined with its
+    /// category's name and productivity level (`None` on either side when
+    /// the row has no category). Same "skip manual rows" rule as
+    /// [`Self::get_latest_entry`], so a hand-typed row that ends in the
+    /// future can never pin the focus page's view of "what is open now".
+    pub fn get_current_activity(&self) -> Result<Option<CurrentActivity>> {
+        let current = self.conn.query_row(
+            "SELECT r.app_name, r.is_idle, c.name, c.productivity_level
+             FROM activityRecords r
+             LEFT JOIN categories c ON r.category_id = c.id
+             WHERE r.manual IS NOT TRUE
+             ORDER BY r.start_time DESC LIMIT 1",
+            [],
+            |row| {
+                Ok(CurrentActivity {
+                    app_name: row.get(0)?,
+                    is_idle: row.get(1)?,
+                    category_name: row.get(2)?,
+                    productivity_level: row.get(3)?,
+                })
+            },
+        );
+
+        match current {
+            Ok(activity) => Ok(Some(activity)),
+            Err(duckdb::Error::QueryReturnedNoRows) => {
+                debug!("No recorded activity yet");
+                Ok(None)
+            }
+            Err(e) => {
+                warn!("Error fetching current activity: {}", e);
+                Err(e)
+            }
+        }
+    }
+
     /// Every recorded row, oldest first. This is the export source for
     /// roadmap item 14: chronological order matches how the CSV/JSON files
     /// are meant to be read.
@@ -3161,6 +3197,83 @@ mod tests {
 
         let latest = db.get_latest_entry().unwrap().unwrap();
         assert_eq!(latest.app_name, "New");
+    }
+
+    /// Roadmap item 36, storage acceptance: the current-activity read
+    /// joins the newest recorded row with its category, so the focus
+    /// page can warn about distracting apps without a second round-trip.
+    #[test]
+    fn current_activity_joins_the_latest_row_with_its_category() {
+        let (_dir, db) = test_db();
+        assert!(db.get_current_activity().unwrap().is_none());
+
+        let social = db
+            .create_category("Social", "#e0245e", "distracting")
+            .unwrap();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T09:00:00Z",
+            "2026-01-01T09:30:00Z",
+            false,
+        ))
+        .unwrap();
+        db.insert_activity_entry(&entry(
+            "Twitter",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        db.create_categorization_rule(1, "twitter", "", "", social.id)
+            .unwrap();
+        assert_eq!(db.backfill_categorization().unwrap(), 1);
+
+        let current = db.get_current_activity().unwrap().unwrap();
+        assert_eq!(current.app_name, "Twitter");
+        assert!(!current.is_idle);
+        assert_eq!(current.category_name.as_deref(), Some("Social"));
+        assert_eq!(current.productivity_level.as_deref(), Some("distracting"));
+    }
+
+    #[test]
+    fn current_activity_carries_no_category_for_uncategorised_rows_and_an_idle_flag() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Mystery",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            true,
+        ))
+        .unwrap();
+
+        let current = db.get_current_activity().unwrap().unwrap();
+        assert_eq!(current.app_name, "Mystery");
+        assert!(current.is_idle);
+        assert_eq!(current.category_name, None);
+        assert_eq!(current.productivity_level, None);
+    }
+
+    #[test]
+    fn current_activity_skips_manual_rows() {
+        let (_dir, db) = test_db();
+        db.insert_activity_entry(&entry(
+            "Code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            false,
+        ))
+        .unwrap();
+        // A manual row that starts later must not become "what is open".
+        db.insert_manual_entry(
+            ts("2026-01-01T11:00:00Z"),
+            ts("2026-01-01T11:30:00Z"),
+            "typed by hand",
+            "Notepad",
+        )
+        .unwrap();
+
+        let current = db.get_current_activity().unwrap().unwrap();
+        assert_eq!(current.app_name, "Code");
     }
 
     #[test]

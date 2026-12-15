@@ -88,8 +88,10 @@ test("timeline renders recorded sessions and drops the fake demo data", async ({
   await expect(page.getByText("25m", { exact: true })).toBeVisible();
   await expect(page.getByText("50m", { exact: true })).toBeVisible();
 
-  // Categories are the joined names from the query.
-  await expect(page.getByText("Focus", { exact: true })).toBeVisible();
+  // Categories are the joined names from the query. Scoped to <main>: the
+  // sidebar nav also renders a "Focus" link (focus page, item 36), and a
+  // page-wide locator would hit both in strict mode.
+  await expect(page.locator("main").getByText("Focus", { exact: true })).toBeVisible();
   await expect(page.getByText("Uncategorized", { exact: true })).toBeVisible();
   await expect(page.getByText("Work", { exact: true })).toBeVisible();
 
@@ -199,9 +201,11 @@ test("clicking a session expands its details and collapses on second click", asy
   const endTime = await browserTime(page, only.endMs);
   await expect(page.getByText(endTime, { exact: true })).toBeVisible();
   // Duration and title now render twice: card badge/detail plus details row.
+  // The category count is scoped to <main> because the sidebar nav item
+  // also renders the text "Focus" — outside the page content it stays 1.
   await expect(page.getByText("1h 30m", { exact: true })).toHaveCount(2);
   await expect(page.getByText("main.rs refactor", { exact: true })).toHaveCount(2);
-  await expect(page.getByText("Focus", { exact: true })).toHaveCount(2);
+  await expect(page.locator("main").getByText("Focus", { exact: true })).toHaveCount(2);
 
   // Second click collapses: the panel rows are gone, the session card stays.
   await page.getByText("main.rs refactor").first().click();

@@ -262,6 +262,67 @@ DECISIONS.md).
    Quiet hours do **not** exist in item 35 (item 37 owns them) — a toast
    suppressed by time-of-day at this stage is a bug.
 
+### Focus sessions and Pomodoro timer (item 36)
+The state machine, the warning predicate and the page behaviour are tested
+(17 + 6 vitest tests; 6 E2E tests with mocked IPC). What cannot be verified
+automatically is the real path: real foreground-app tracking feeding
+`get_current_activity`, and how the page behaves across real minutes.
+
+**Prerequisite — make an app "distracting".** The app has no category or rule
+management UI yet (categories ship as storage + IPC in items 16–18), so this
+is a one-time storage-layer step. Quit the app first (DuckDB holds the file
+while it runs), then edit the database next to the executable (dev builds:
+`src-tauri/target/debug/activity_records.duckdb`) with the DuckDB CLI or any
+DuckDB tool:
+
+```sql
+-- Mark the seeded "Other" category as distracting.
+UPDATE categories SET productivity_level = 'distracting' WHERE name = 'Other';
+-- Route one app you will test with (replace 'spotify' with a real app name
+-- on this machine). Blank patterns match anything, so this is an app-only
+-- rule; the id just has to be free.
+INSERT INTO categorization_rules
+  (id, priority, app_pattern, process_pattern, title_pattern, category_id)
+VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM categorization_rules),
+        1, 'spotify', '', '', 6);
+```
+
+Restart the app and switch to that app once — the rule categorizes rows
+inserted *after* it is created, and a session row is written within one
+collector tick (~5 s).
+
+1. Open **Focus** from the sidebar and press **Start focus session**.
+   → Expected: the card title becomes "Focus", the countdown starts at 25:00
+   and visibly decreases each second; "Sessions completed this run: 0" shows.
+2. While the focus phase runs, switch to the app you marked distracting (and
+   back to a normal app a few seconds later).
+   → Expected: within ~5–10 s (one collector tick + one poll) the warning
+   banner appears naming the app and its category; switching back clears it.
+   The banner must not appear during a break phase.
+3. Use **Skip focus** / **Skip break** and **Stop**.
+   → Expected: Skip moves to the next phase without counting a session; Stop
+   returns to "Not focusing" / 0:00, and polling stops (no more
+   `get_current_activity` calls — check in the devtools network panel if
+   unsure).
+4. Navigate to another page mid-run, then come back.
+   → Expected: the run is gone — the card states this ("The timer lives in
+   memory — leaving this page stops it."). That is the documented
+   no-persistence decision (DECISIONS.md), not a bug.
+5. Let one full focus phase elapse once. Fast path: temporarily lower
+   `FOCUS_MINUTES` in `src/lib/focus/pomodoro.ts` to 1, reload, and restore it
+   afterwards — the page interpolates the constants, so the subtitle confirms
+   the change took.
+   → Expected: at 0:00 the phase flips to a 5:00 short break and the completed
+   count rises to 1; on the fourth completed focus it is a 15:00 long break
+   instead.
+6. If the banner never appears with a distracting app focused, check the log
+   at `<exe dir>/logs/activity-watch.log.<date>` for rows being written while
+   that app is focused, and confirm the rule/category with the same DuckDB
+   tool (`SELECT * FROM categorization_rules;`,
+   `SELECT id, name, productivity_level FROM categories;`). A row whose
+   `category_id` does not point at the distracting category cannot warn —
+   that is a data-layer gap, not a timer bug.
+
 ### Daily summary notification and quiet hours (item 37)
 1. Trigger the daily-summary condition, then cover its time with a quiet
    window.
