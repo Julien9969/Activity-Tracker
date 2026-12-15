@@ -7,6 +7,7 @@
 	import HouseIcon from "@lucide/svelte/icons/house";
 	import SearchIcon from "@lucide/svelte/icons/search";
 	import Settings2Icon from "@lucide/svelte/icons/settings-2";
+	import ShapesIcon from "@lucide/svelte/icons/shapes";
 	import TimelineIcon from "@lucide/svelte/icons/timeline";
 	import TimerIcon from "@lucide/svelte/icons/timer";
 	import { page } from "$app/state";
@@ -64,6 +65,11 @@
 				title: "Weekly",
 				url: "/weekly",
 				icon: CalendarDaysIcon,
+			},
+			{
+				title: "Categories",
+				url: "/categories",
+				icon: ShapesIcon,
 			},
 			{
 				title: "Focus",

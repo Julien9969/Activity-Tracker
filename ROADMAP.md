@@ -57,7 +57,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: the UI offers a label prompt on idle→active transition without blocking input (E2E with mocked events); skipping is always possible.
 - [x] 22. Website tracking from browser window titles
   - Accept: a unit-tested parser extracts domains from browser window titles; only title parsing is implemented — a browser extension is out of scope unless it can be tested.
-- [ ] 49. Custom app groups: create categories and assign apps with categorization rules
+- [x] 49. Custom app groups: create categories and assign apps with categorization rules
   - Accept: users can create and manage custom categories and app-matching rules in the UI; rules categorize matching historical and future activity; the category detail page shows combined tracked time for its apps (backend tests and UI/E2E tests).
 
 ## M4. Views and reports

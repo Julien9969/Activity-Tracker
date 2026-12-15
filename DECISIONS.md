@@ -1977,3 +1977,47 @@ without asking, with the reason.
   tuple entry in the v7 upgrade test was caught by the suite, not by grep.
 - **No new dependencies** — the notification reuses the existing Tauri
   notification builder and the collector's own lock scope.
+
+## Item 49: Custom app groups (categories and rules management UI)
+
+The backend for categories and categorization rules shipped complete with
+items 16–18 (database schema, CRUD commands, backfill), but the UI was
+missing until now. This item builds the management layer on top:
+
+- **Service layer owns the writes.** Following the settingsService precedent,
+  `activityDataService.ts` exports thin wrappers (`createCategory`,
+  `updateCategory`, `deleteCategory`, `createCategorizationRule`,
+  `updateCategorizationRule`, `deleteCategorizationRule`,
+  `backfillCategorization`) that cross IPC and let backend validation errors
+  propagate as rejections. The page-level status messages live in the route,
+  not the service, matching the settings page's two-step-delete pattern.
+- **Placement and naming.** The route is `/categories/+page.svelte` (the
+  existing `/categories/[name]` detail page already lives in that folder).
+  The sidebar entry is titled "Categories" with the `shapes` icon from
+  lucide, placed between Weekly and Focus to group it with the views rather
+  than the settings.
+- **Two-step delete confirmation.** Both category and rule deletions go
+  through the same pattern as settings: clicking Delete shows an inline
+  confirmation modal; only the Confirm button triggers the backend call. The
+  modal is plain markup (no Dialog component yet) to stay consistent with the
+  house pattern and avoid a new dependency.
+- **Preset color palette.** The UI offers the six seed colors from
+  `database.rs:101-107` (Work blue, Meetings purple, Communication cyan,
+  Learning amber, Personal green, Other gray) plus four extras (#e0245e,
+  #16a34a, #f97316, #0ea5e9) for variety. The backend accepts any hex string,
+  so the palette is a UI convenience, not a constraint.
+- **Priority is a free-number field.** The backend orders rules by priority
+  (lowest first, ties by id), so the UI lets users enter any integer. A new
+  rule defaults to 100, leaving room for fine-grained ordering without
+  renumbering existing rules.
+- **Backfill surfaces the count.** The backfill button shows "No rows needed
+  re-categorization." or "Re-categorized N row(s)." depending on the count
+  returned by the backend, making the effect of a rule change visible.
+- **Category detail page already shows combined time.** Criterion 4 of item
+  49 ("the category detail page shows combined tracked time for its apps") was
+  satisfied when the detail page shipped with item 28 — it already sums all
+  sessions routed to the category and is pinned by the E2E tests in
+  `detail-pages.spec.ts`. No change was needed there.
+- **No new dependencies.** The page reuses the existing shadcn-style Card,
+  Button, Input, Badge, and Label components plus the lucide icons already in
+  the project.
