@@ -430,6 +430,7 @@
                 max={60}
                 min={1}
                 step={1}
+                thumbLabel="Idle timeout (minutes)"
               />
               <div class="flex justify-between text-xs text-muted-foreground">
                 <span>1m</span>
@@ -748,7 +749,7 @@
                 </p>
               </div>
               <div class="flex items-center gap-2">
-                <Input class="w-20 text-center" value="06:00" />
+                <Input class="w-20 text-center" value="06:00" aria-label="Productive work target time" />
                 <span class="text-muted-foreground">hrs</span>
               </div>
             </div>
@@ -770,7 +771,7 @@
                 </p>
               </div>
               <div class="flex items-center gap-2">
-                <Input class="w-20 text-center" value="02:00" />
+                <Input class="w-20 text-center" value="02:00" aria-label="Entertainment limit time" />
                 <span class="text-muted-foreground">hrs</span>
               </div>
             </div>

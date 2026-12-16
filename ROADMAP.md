@@ -104,7 +104,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: tray tooltip/menu text is generated from a tested function; actual tray rendering is in `MANUAL_CHECKS.md`.
 - [x] 41. Remove duplicated calendar from main page keeping the one from side bar
 
-- [ ] 42. Accessibility: keyboard navigation, labels, contrast
+- [x] 42. Accessibility: keyboard navigation, labels, contrast
   - Accept: interactive elements are reachable and labelled (E2E keyboard-navigation checks); contrast/visual audit is in `MANUAL_CHECKS.md`.
 - [ ] 43. Empty, loading and error states on every page
   - Accept: every route renders defined empty/loading/error states (E2E per route with mocked IPC returning empty and failing responses).

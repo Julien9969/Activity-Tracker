@@ -95,7 +95,7 @@
   }
 </script>
 
-<div class="flex flex-1 flex-col gap-4 p-4 md:p-6">
+<main class="flex flex-1 flex-col gap-4 p-4 md:p-6">
   <header class="flex flex-col gap-1">
     <h1 class="text-2xl font-semibold tracking-tight">Focus</h1>
     <p class="text-sm text-muted-foreground">
@@ -166,4 +166,4 @@
       {/if}
     </Card.Content>
   </Card.Root>
-</div>
+</main>

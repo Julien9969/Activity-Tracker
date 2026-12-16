@@ -507,13 +507,42 @@ week shows "No activity recorded this week." with no bars.
 7. Repeat in light/dark/system themes and at a narrow window width.
 → Expected: tiles, bars and lists stay readable; nothing overflows.
 
-### Visual polish / accessibility (items 42, 43)
-1. Tab through every page; check focus rings, labels on icon-only buttons,
-   contrast of muted text.
-2. Force empty data, slow backend and failing backend (see E2E scenarios) and
-   eyeball each page.
-→ Expected: every page has sane empty/loading/error states; nothing is
-keyboard-unreachable.
+### Accessibility: labels, keyboard, contrast (item 42)
+Automated: `tests/e2e/accessibility.spec.ts` sweeps all 10 routes for
+interactive elements without an accessible name, tabs through the
+categories page, and exercises the delete dialog (role, aria-modal,
+Escape, Tab wrap, focus moving in and back out). The following is the
+part that cannot be verified automatically — never claim it passes
+without doing it:
+
+1. Open every page in light and dark themes and Tab through the whole page.
+→ Expected: a visible focus ring on every control; icon-only buttons
+  (row delete buttons, title-bar controls) announce a name via screen
+  reader or tooltip; no control is Tab-skipped.
+2. Sample text-on-background contrast with a tool (browser devtools
+  contrast checker or a colour-contrast analyzer) on /, /timeline,
+  /categories and /settings in both themes: body text, muted/secondary
+  text (`text-muted-foreground`), card borders, and the delete dialog's
+  dimmed overlay.
+→ Expected: body text ≥ 4.5:1 and large text ≥ 3:1 (WCAG AA). Muted text
+  is the likely weak spot — if it measures below threshold, adjust the
+  token in the theme CSS rather than individual components, then re-check.
+3. On /categories, open a category row's delete dialog (click its delete
+   button, or Tab to it and press Enter).
+→ Expected: a screen reader announces a modal dialog with the title
+  ("Delete category?") and the cascade description; focus lands on
+  Cancel; Tab cycles only between Cancel and Delete; Escape closes the
+  dialog and returns focus to the row's delete button; after confirming,
+  focus lands on "New Category" (the deleted row is gone, so its button
+  cannot receive focus).
+4. Enable the Windows high-contrast theme and open every page.
+→ Expected: controls remain visible and distinguishable; focus rings
+  still read against the system colours.
+
+### Empty/loading/error states (item 43)
+1. Force empty data, slow backend and failing backend (see E2E scenarios)
+   and eyeball each page.
+→ Expected: every page has sane empty/loading/error states.
 
 ### Away-time label prompt (item 21)
 The prompt logic and its non-blocking behaviour are E2E-tested with mocked

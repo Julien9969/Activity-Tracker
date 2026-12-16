@@ -74,6 +74,11 @@
     | { kind: "rule"; id: number; name: string }
     | null
   >(null);
+  // Focus management for the delete dialog (item 42): remember the element
+  // that opened it so focus returns there on close, and hold the dialog
+  // panel element so opening can move focus inside.
+  let deleteModalTrigger = $state<HTMLElement | null>(null);
+  let dialogEl = $state<HTMLElement | null>(null);
 
   const PRODUCTIVITY_LEVELS = [
     { value: "productive", label: "Productive" },
@@ -257,6 +262,13 @@
   }
 
   function confirmDelete(kind: "category" | "rule", id: number, name: string) {
+    // WebKit (macOS WKWebView, Linux webkit2gtk) does not focus buttons on
+    // mouse click — document.activeElement stays <body> there — so only a
+    // real element is worth remembering; <body>/null routes the close to
+    // the fallback button instead.
+    const active = document.activeElement;
+    deleteModalTrigger =
+      active instanceof HTMLElement && active !== document.body ? active : null;
     pendingDelete = { kind, id, name };
     status = null;
   }
@@ -264,7 +276,85 @@
   function cancelDelete() {
     pendingDelete = null;
     status = null;
+    refocusDeleteTrigger();
   }
+
+  function refocusDeleteTrigger() {
+    const trigger = deleteModalTrigger;
+    deleteModalTrigger = null;
+    // Confirming a delete unmounts the trigger (the deleted category's row
+    // leaves the list), so fall back to the New Category button rather than
+    // dropping focus to <body>.
+    const fallback = document.querySelector<HTMLButtonElement>(
+      "button[data-focus-fallback]"
+    );
+    const target = trigger?.isConnected === true ? trigger : (fallback ?? null);
+    // Queue a microtask so the focus call lands after Svelte's flush has
+    // unmounted the dialog (the state write schedules its own microtask
+    // first).
+    if (target) queueMicrotask(() => target.focus());
+  }
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if (!pendingDelete) return;
+
+    if (e.key === "Escape") {
+      // Ignored while a delete is in flight: the dialog cannot unmount
+      // mid-request without orphaning the in-flight status update.
+      if (!deleting) {
+        e.preventDefault();
+        cancelDelete();
+      }
+      return;
+    }
+
+    // Tab containment (item 42): the overlay is the last element in the
+    // DOM and the background is not inert, so native Tab would walk out
+    // of the dialog into the page behind it. Wrap between the dialog's
+    // first and last focusable control instead, and pull focus back in
+    // if it lands outside (e.g. on <body> after the Delete button is
+    // disabled at request start). While a delete is in flight both
+    // buttons are disabled, the list comes up empty, and native Tab is
+    // left alone — there is nothing focusable inside the dialog.
+    if (e.key !== "Tab" || !dialogEl) return;
+
+    const focusables = Array.from(
+      dialogEl.querySelectorAll<HTMLElement>(
+        "button:not([disabled]), a[href], input:not([disabled])," +
+          " select:not([disabled]), textarea:not([disabled])," +
+          ' [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) return;
+
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    const inside = active instanceof HTMLElement && dialogEl.contains(active);
+
+    if (!inside) {
+      e.preventDefault();
+      first.focus();
+      return;
+    }
+    if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  // Item 42 (accessibility): move focus to Cancel when the dialog opens so
+  // keyboard users land inside the modal, and let Escape dismiss it.
+  $effect(() => {
+    if (pendingDelete && dialogEl) {
+      dialogEl
+        .querySelector<HTMLButtonElement>("button[data-modal-cancel]")
+        ?.focus();
+    }
+  });
 
   async function executeDelete() {
     if (!pendingDelete) return;
@@ -288,6 +378,21 @@
       status = { ok: false, text: String(err) };
     } finally {
       deleting = false;
+      if (!pendingDelete) {
+        // Success: the dialog closed and focus returns to the trigger
+        // (or the fallback button when the trigger unmounted).
+        refocusDeleteTrigger();
+      } else {
+        // Error: the dialog stays open, but the Delete button that was
+        // focused got disabled at request start and focus fell to
+        // <body>; pull it back to Cancel. Queued so it lands after the
+        // flush that re-enables the buttons.
+        queueMicrotask(() => {
+          dialogEl
+            ?.querySelector<HTMLButtonElement>("button[data-modal-cancel]")
+            ?.focus();
+        });
+      }
     }
   }
 
@@ -341,7 +446,12 @@
           Categories
         </Card.Title>
         <Card.Action>
-          <Button size="sm" onclick={startCreateCategory} disabled={$categoriesLoading}>
+          <Button
+            size="sm"
+            onclick={startCreateCategory}
+            disabled={$categoriesLoading}
+            data-focus-fallback=""
+          >
             <CirclePlus class="h-4 w-4" />
             New Category
           </Button>
@@ -614,12 +724,23 @@
   </div>
 </main>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 {#if pendingDelete}
   <!-- Deletion Confirmation Modal (simple, no dialog component yet) -->
   <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-    <div class="w-full max-w-md rounded-lg border bg-background p-6 shadow-lg">
-      <h2 class="text-lg font-semibold">Delete {pendingDelete.kind}?</h2>
-      <p class="mt-2 text-sm text-muted-foreground">
+    <div
+      bind:this={dialogEl}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-dialog-title"
+      aria-describedby="delete-dialog-desc"
+      class="w-full max-w-md rounded-lg border bg-background p-6 shadow-lg"
+    >
+      <h2 id="delete-dialog-title" class="text-lg font-semibold">
+        Delete {pendingDelete.kind}?
+      </h2>
+      <p id="delete-dialog-desc" class="mt-2 text-sm text-muted-foreground">
         Are you sure you want to delete "{pendingDelete.name}"?
         {#if pendingDelete.kind === "category"}
           This will also remove any rules that route to this category, and any
@@ -631,7 +752,12 @@
         <Button variant="destructive" onclick={executeDelete} disabled={deleting}>
           {deleting ? "Deleting..." : "Delete"}
         </Button>
-        <Button variant="outline" onclick={cancelDelete} disabled={deleting}>
+        <Button
+          variant="outline"
+          onclick={cancelDelete}
+          disabled={deleting}
+          data-modal-cancel=""
+        >
           Cancel
         </Button>
       </div>

@@ -2147,3 +2147,66 @@ claim/implementation gaps. All fixes are frontend-only; no new dependencies.
   (demo avatar, "Upgrade to Pro") still calls `toggleMode` from its
   "Theme: Light/Dark" item. It is template leftover for the cleanup pass,
   so it was left alone rather than half-migrated.
+
+## Item 42: Accessibility — labels, keyboard navigation, dialog semantics (M6)
+
+- **Nameless controls got names.** The dashboard's greet input relied on
+  placeholder text alone (placeholders vanish while typing and are not
+  reliably announced): it now carries `aria-label="Your name"`. The two
+  dead time inputs on /settings (target/limit fields — item 47 removal
+  targets) got `aria-label`s so they announce correctly until removed.
+  `tests/e2e/accessibility.spec.ts` sweeps all 10 routes (the eight
+  top-level pages plus the category and app detail routes) and fails on
+  any visible interactive element without an accessible name (resolved
+  from aria-label, aria-labelledby, `label[for]`, a wrapping label, or
+  text content).
+- **The delete dialog is a labelled modal.** The categories page's
+  confirmation overlay gained `role="dialog"`, `aria-modal="true"`, and
+  `aria-labelledby`/`aria-describedby` pointing at its title and cascade
+  description. Escape cancels (ignored while a delete is in flight),
+  focus moves to Cancel when the dialog opens, and focus returns to the
+  triggering button when it closes. WebKit (macOS WKWebView, Linux
+  webkit2gtk) does not focus buttons on mouse click, so there the
+  trigger is not remembered (`<body>` is excluded from the capture) and
+  closing falls back to the "New Category" button; Chromium and Firefox
+  get exact focus return.
+- **Focus fallback when the trigger unmounts.** Confirming a delete
+  removes the row whose button opened the dialog, so focus cannot return
+  to it; it falls back to the "New Category" button (marked
+  `data-focus-fallback`) instead of dropping to `<body>`. The E2E suite
+  pins both paths (Escape → trigger focused; confirm → fallback focused).
+  A rejected delete keeps the dialog open and pulls focus back to Cancel
+  (disabling the focused Delete button drops it to `<body>`); a pinned
+  E2E test covers that path too.
+- **The dialog traps Tab.** The overlay is the last element in the DOM
+  and the background is not inert, so native Tab would walk out of the
+  dialog into the page behind. `handleGlobalKeydown` wraps Tab between
+  the dialog's first and last focusable control (Delete ↔ Cancel with
+  the current two buttons; a third control would simply join the cycle)
+  and pulls focus back in if it lands outside — e.g. on `<body>` after
+  the Delete button is disabled. Pinned in both directions by the E2E
+  suite.
+- **Every route exposes exactly one `<main>` landmark.** /focus was the
+  one page without one; its root element is now `<main>` like the rest.
+  The sweep's ready-waits are scoped to `main` so they cannot be
+  satisfied by sidebar text with the same wording. Diagnosing that fix
+  also surfaced a second, pre-existing violation: the vendored
+  `Sidebar.Inset` rendered `<main>` around every route's own `<main>`,
+  so every page had nested `<main>` elements — invalid per the HTML
+  spec. Inset now renders a `<div>`; its class list forces the same
+  flex layout, no caller binds its ref, and no CSS selector targets
+  `main`, so the change is visually inert.
+- **The slider wrapper exposes `thumbLabel`.** The settings sweep
+  caught a real defect: the Idle Timeout slider's thumb
+  (`role="slider"`, made focusable by bits-ui) had no accessible name.
+  The name could not be fixed at the call site by spreading an
+  `aria-label` onto `<Slider>` — the wrapper forwards `restProps` to
+  `Slider.Root`, but the role-bearing element is each Thumb, and
+  bits-ui's `SliderThumbLabel` is visual-only with no ARIA wiring.
+  The wrapper therefore accepts a `thumbLabel` prop and puts it as
+  `aria-label` on every Thumb.
+- **Contrast is a manual audit.** Contrast depends on rendered colours
+  per theme and OS setting; the automated suite covers names and
+  reachability only. Concrete steps — including the WCAG AA thresholds,
+  the muted-text token as the likely weak spot, and a high-contrast-theme
+  pass — are in MANUAL_CHECKS.md. No contrast claim is made here.

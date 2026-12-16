@@ -27,9 +27,10 @@
       </Card.Header>
       <Card.Content>
         <form onsubmit={greet} class="flex gap-2">
-          <Input 
-            placeholder="Enter a name..." 
+          <Input
+            placeholder="Enter a name..."
             bind:value={name}
+            aria-label="Your name"
             class="flex-1"
           />
           <Button type="submit">Greet</Button>
