@@ -597,6 +597,12 @@ test("a failed autostart toggle is visible and rolls the switch back", async ({
   await expect(page.getByRole("alert")).toContainText(
     "Could not update Launch on Startup: registry denied"
   );
+  // The write was actually attempted with the optimistic value — without
+  // this the test could not tell a rollback from "no write ever happened".
+  const calls = await ipcCalls(page);
+  const autostartWrites = calls.filter((c) => c.cmd === "set_autostart");
+  expect(autostartWrites).toHaveLength(1);
+  expect(autostartWrites[0].args).toEqual({ enabled: true });
   // The switch returns to the last known state while the banner is up.
   await expect(toggle).toHaveAttribute("aria-checked", "false");
 });

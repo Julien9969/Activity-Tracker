@@ -54,9 +54,10 @@
   let lastSyncedSettings = $state<Settings | null>(null);
 
   // Visible failure state for the whole page (roadmap item 43): every async
-  // operation here used to fail silently into console.error. `domain` tags
-  // which half of the page failed so a success in one half never hides the
-  // other half's error; the banner's "Try again" re-runs both loads.
+  // operation here used to fail silently into console.error. The banner is
+  // a single slot, so when both halves fail the latest failure is the one
+  // shown; `domain` scopes clearing, so a success in one half never hides
+  // the other half's error. "Try again" re-runs both loads.
   let settingsError = $state<{
     domain: "settings" | "autostart";
     text: string;
