@@ -224,6 +224,35 @@ test("an empty day shows the no-activity message", async ({ page }) => {
   await expect(page.getByText("0 sessions")).toBeVisible();
 });
 
+test("filtering away every loaded session shows the filter empty state", async ({
+  page,
+}) => {
+  const base = todayMidnight();
+  // Both sessions are idle: with the Idle toggle on everything shows, and
+  // turning it off hides every row. That is the second empty state —
+  // sessions exist in the store but the filters exclude them all — and it
+  // must not be confused with "nothing recorded".
+  await mockTauriIPC(page, {
+    get_timeline_sessions: [
+      session(1, base + 9 * HOUR, 60 * MINUTE, "Code", "refactor", true, "Focus"),
+      session(2, base + 11 * HOUR, 30 * MINUTE, "Firefox", "docs", true, "Uncategorized"),
+    ],
+  });
+
+  await page.goto("/timeline");
+  await expect(page.getByText("2 sessions")).toBeVisible();
+
+  await page.getByRole("button", { name: "Idle" }).click();
+
+  await expect(
+    page.getByText("No sessions match the current filters.")
+  ).toBeVisible();
+  await expect(
+    page.getByText("No activity recorded for the selected day.")
+  ).toHaveCount(0);
+  await expect(page.getByText("0 sessions")).toBeVisible();
+});
+
 test("timeline surfaces backend failures", async ({ page }) => {
   await mockTauriIPC(page, {
     get_timeline_sessions: { __throws: "timeline exploded" },
@@ -231,7 +260,8 @@ test("timeline surfaces backend failures", async ({ page }) => {
 
   await page.goto("/timeline");
 
-  // refreshTimeline stores String(err), which is "Error: timeline exploded".
+  // The store holds the command's raw rejection string (Tauri rejects with
+  // the `Err(String)` payload as-is) and the branch renders it bare.
   await expect(page.getByText("timeline exploded")).toBeVisible();
   await expect(page.getByText("Loading sessions…")).toHaveCount(0);
   await expect(page.getByText("No activity recorded for the selected day.")).toHaveCount(0);

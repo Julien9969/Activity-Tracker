@@ -207,7 +207,8 @@ test("a failing activity check is surfaced without stopping the timer", async ({
   });
   await page.getByRole("button", { name: "Start focus session" }).click();
 
-  // refreshCurrentActivity stores String(err) → "Error: db exploded".
+  // The store holds the raw rejection string; /focus is the one site that
+  // adds its own context in front ("Could not check the current app: …").
   await expect(page.getByText("db exploded")).toBeVisible();
   await expect(countdown(page)).toHaveText("25:00");
 

@@ -500,6 +500,106 @@ test("a failed save rolls the UI back to the last known-good document", async ({
     "true"
   );
 });
+
+// --- Roadmap item 43: the settings failures are visible, not console-only ---
+
+test("a failed load shows a visible error banner and retry recovers", async ({
+  page,
+}) => {
+  await mockTauriIPC(page, {
+    get_settings: { __throws: "settings exploded" },
+    get_autostart_status: false,
+  });
+  await page.goto("/settings");
+
+  // The failure is on the page, not just in the console.
+  const banner = page.getByRole("alert");
+  await expect(banner).toContainText("Could not load settings: settings exploded");
+
+  // The placeholder guard still holds while the banner is up: nothing was
+  // written over the (unknown) real document.
+  expect((await ipcCalls(page)).filter((c) => c.cmd === "set_settings")).toHaveLength(0);
+
+  // The backend recovers: "Try again" re-runs the loads, the document
+  // renders, and the banner clears.
+  await updateScenario(page, { get_settings: PERSISTED });
+  await page.getByRole("button", { name: "Try again" }).click();
+
+  await expect(banner).toHaveCount(0);
+  await expect(page.getByText("10 min")).toBeVisible();
+  // The recovered UI mirrors the loaded document exactly, so the auto-save
+  // effect has nothing to write — no placeholder document is persisted.
+  expect((await ipcCalls(page)).filter((c) => c.cmd === "set_settings")).toHaveLength(0);
+});
+
+test("a failed save shows a visible error banner next to the rollback", async ({
+  page,
+}) => {
+  await openSettings(page);
+  await updateScenario(page, { set_settings: { __throws: "disk full" } });
+
+  await page.getByRole("switch", { name: "Active Window Tracking" }).click();
+
+  await expect(page.getByRole("alert")).toContainText("Could not save settings: disk full");
+  // The rollback contract is unchanged: the switch returns to the persisted
+  // document while the banner explains the failure.
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toHaveAttribute(
+    "aria-checked",
+    "true"
+  );
+
+  // A later successful save clears the banner.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, activeWindowTracking: false },
+  });
+  await page.getByRole("switch", { name: "Active Window Tracking" }).click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("switch", { name: "Active Window Tracking" })).toHaveAttribute(
+    "aria-checked",
+    "false"
+  );
+});
+
+test("a failed autostart status read is visible and writes nothing on mount", async ({
+  page,
+}) => {
+  await mockTauriIPC(page, {
+    get_settings: PERSISTED,
+    get_autostart_status: { __throws: "registry read failed" },
+  });
+  await page.goto("/settings");
+
+  // The settings half loaded fine; the banner is about the autostart read.
+  await expect(page.getByRole("alert")).toContainText(
+    "Could not read the startup status: registry read failed"
+  );
+  await expect(page.getByText("10 min")).toBeVisible();
+
+  // The placeholder must not be written back as a "fix": the write effect
+  // treats the placeholder as the sync baseline, so no set_autostart call
+  // fires on mount.
+  await page.waitForTimeout(300);
+  const calls = await ipcCalls(page);
+  expect(calls.filter((c) => c.cmd === "set_autostart")).toHaveLength(0);
+  expect(calls.filter((c) => c.cmd === "set_settings")).toHaveLength(0);
+});
+
+test("a failed autostart toggle is visible and rolls the switch back", async ({
+  page,
+}) => {
+  await openSettings(page);
+  await updateScenario(page, { set_autostart: { __throws: "registry denied" } });
+
+  const toggle = page.getByRole("switch", { name: "Launch on Startup" });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.click();
+
+  await expect(page.getByRole("alert")).toContainText(
+    "Could not update Launch on Startup: registry denied"
+  );
+  // The switch returns to the last known state while the banner is up.
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+});
 // --- Roadmap item 14: CSV/JSON export through the native save dialog ---
 
 test("exporting CSV goes through the save dialog and reports the row count", async ({

@@ -56,6 +56,30 @@ test.describe("Categories management page", () => {
     await expect(page.locator("text=No rules yet")).toBeVisible();
   });
 
+  test("renders the error state when a list fails to load", async ({
+    page,
+  }) => {
+    await mockTauriIPC(page, {
+      get_categories: { __throws: "list exploded" },
+      get_categorization_rules: { __throws: "rules exploded" },
+    });
+
+    await page.goto("/categories");
+
+    // The stores hold the command's raw rejection string (Tauri rejects with
+    // the `Err(String)` payload as-is) and the branches render it bare — the
+    // literal "Error: " prefix these paragraphs used to add is gone, so the
+    // exact text carries no doubled prefix (item 43 audit fixed that here).
+    await expect(
+      page.locator("p.text-red-600", { hasText: "list exploded" })
+    ).toHaveText("list exploded");
+    await expect(
+      page.locator("p.text-red-600", { hasText: "rules exploded" })
+    ).toHaveText("rules exploded");
+    await expect(page.locator("text=No categories yet")).toHaveCount(0);
+    await expect(page.locator("text=No rules yet")).toHaveCount(0);
+  });
+
   test("renders categories and rules when data exists", async ({ page }) => {
     await mockTauriIPC(page, {
       get_categories: CATEGORIES,

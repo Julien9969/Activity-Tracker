@@ -53,6 +53,29 @@
   let lastSyncedAutostart = $state<boolean | null>(null);
   let lastSyncedSettings = $state<Settings | null>(null);
 
+  // Visible failure state for the whole page (roadmap item 43): every async
+  // operation here used to fail silently into console.error. `domain` tags
+  // which half of the page failed so a success in one half never hides the
+  // other half's error; the banner's "Try again" re-runs both loads.
+  let settingsError = $state<{
+    domain: "settings" | "autostart";
+    text: string;
+  } | null>(null);
+
+  function failSettings(error: unknown, context: string) {
+    settingsError = { domain: "settings", text: `${context}: ${String(error)}` };
+  }
+
+  function failAutostart(error: unknown, context: string) {
+    settingsError = { domain: "autostart", text: `${context}: ${String(error)}` };
+  }
+
+  function clearError(domain: "settings" | "autostart") {
+    if (settingsError?.domain === domain) {
+      settingsError = null;
+    }
+  }
+
   function applySettings(settings: Settings) {
     activeWindowTracking = settings.activeWindowTracking;
     idleTimeoutMinutes = [Math.round(settings.idleTimeoutSeconds / 60)];
@@ -78,7 +101,7 @@
     };
   }
 
-  onMount(async () => {
+  async function loadSettings() {
     try {
       const settings = await fetchSettings();
       applySettings(settings);
@@ -87,19 +110,40 @@
       // UI keeps placeholder defaults and must NOT write them over the real
       // document on the first effect run.
       settingsLoaded = true;
+      clearError("settings");
     } catch (error) {
       console.error("Failed to load settings:", error);
+      failSettings(error, "Could not load settings");
     }
+  }
 
+  async function loadAutostartStatus() {
     try {
       const status = await invoke<boolean>("get_autostart_status");
       autostartEnabled = status;
       lastSyncedAutostart = status;
+      clearError("autostart");
     } catch (error) {
       console.error("Failed to get autostart status:", error);
+      // Treat the placeholder `false` as the sync baseline: without it the
+      // write effect below would fire `set_autostart(false)` on mount — an
+      // unwanted write the user never asked for — and a failed later toggle
+      // would have nothing to roll back to.
+      lastSyncedAutostart = false;
+      failAutostart(error, "Could not read the startup status");
     } finally {
       autostartLoaded = true;
     }
+  }
+
+  async function retrySettings() {
+    await loadSettings();
+    await loadAutostartStatus();
+  }
+
+  onMount(async () => {
+    await loadSettings();
+    await loadAutostartStatus();
   });
 
   // Writes are serialized on a single promise chain: a slider drag emits many
@@ -128,8 +172,10 @@
         const saved = await saveSettings(next);
         applySettings(saved);
         lastSyncedSettings = saved;
+        clearError("settings");
       } catch (error) {
         console.error("Failed to save settings:", error);
+        failSettings(error, "Could not save settings");
         if (lastSyncedSettings !== null) {
           applySettings(lastSyncedSettings);
         }
@@ -150,8 +196,10 @@
         });
         autostartEnabled = status;
         lastSyncedAutostart = status;
+        clearError("autostart");
       } catch (error) {
         console.error("Failed to update autostart:", error);
+        failAutostart(error, "Could not update Launch on Startup");
         if (lastSyncedAutostart !== null) {
           autostartEnabled = lastSyncedAutostart;
         }
@@ -355,6 +403,18 @@
           behavior.
         </p>
       </header>
+
+      {#if settingsError}
+        <div
+          class="flex items-start justify-between gap-3 rounded-md border border-destructive/50 p-3 text-sm text-destructive"
+          role="alert"
+        >
+          <span class="flex-1">{settingsError.text}</span>
+          <Button variant="outline" size="sm" onclick={retrySettings}>
+            Try again
+          </Button>
+        </div>
+      {/if}
 
       <div class="grid gap-6 lg:grid-cols-2">
         <!-- Tracking Rules Panel -->

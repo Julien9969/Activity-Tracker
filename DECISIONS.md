@@ -2210,3 +2210,80 @@ claim/implementation gaps. All fixes are frontend-only; no new dependencies.
   reachability only. Concrete steps — including the WCAG AA thresholds,
   the muted-text token as the likely weak spot, and a high-contrast-theme
   pass — are in MANUAL_CHECKS.md. No contrast claim is made here.
+
+## Item 43: Empty, loading and error states on every page (M6)
+
+An audit of all ten routes found every applicable state already
+defined; the work was pinning the gaps in tests, giving /settings a
+visible failure state of its own, and fixing two defects the audit
+exposed (a doubled error prefix and a silent autostart write).
+
+- **The state matrix.** Every data route renders a loading state
+  (`Loading…`/`Loading sessions…`/`Loading trends…`/`Loading week…`/
+  `Loading categories...`), an empty state (per-route wording such as
+  "No activity recorded today.", "No categories yet.", "No matches
+  for …"), and an error state fed by the shared service stores
+  (`dashboardError`, `error` for the donut, `timelineError`,
+  `trendsError`, `weeklyError`, `categoriesError`,
+  `categorizationRulesError`, `categoryDetailError`, `appDetailError`,
+  `searchError`, `currentActivityError`), which hold `String(err)` of
+  the failing `invoke` rejection. `calendarError` also exists but is
+  dead code — the dashboard calendar was removed in c275d18 and no
+  component renders the store (unit tests still pin its service-side
+  behaviour); removing it belongs to item 47. Routes without async data
+  on load define what applies: /focus is an in-memory timer (initial
+  "Start a session…" state, `currentActivityError` surfaced during a
+  run), /settings is a form (see below), and the dashboard's Activity
+  Status card is event-driven ("Waiting for status updates…" until the
+  first `status-update` event).
+- **Error text is the backend's raw string, rendered bare.** Every
+  command returns `Result<T, String>` (e.g. "Error loading categories:
+  …") and Tauri rejects the JS promise with that payload as-is, so the
+  stores hold the message verbatim — context included, no "Error: "
+  prefix. Eleven render sites display the store verbatim; /focus is the
+  one site that deliberately adds its own context ("Could not check the
+  current app: …") because a bare store string reads oddly mid-run.
+- **The `/categories` error branches doubled the prefix.** The two
+  error paragraphs there added their own literal `Error: ` in front of
+  the store, which in production would have rendered "Error: Error
+  loading categories: …". (In the E2E suite the doubling had been
+  masked by the mocks themselves: `{ __throws }` used to reject with
+  `new Error(msg)`, whose `String()` carries an "Error: " prefix. The
+  mocks now reject with the bare string, matching production, and the
+  tests assert the exact text — `toHaveText("list exploded")` — so the
+  doubling cannot return.)
+- **/settings failures are now visible.** Every async path there —
+  load, autostart-status read, save, autostart write — used to fail
+  silently into `console.error`; a failed load left the placeholder
+  defaults indistinguishable from the real document. The page now keeps
+  one `settingsError` banner (`role="alert"`) tagged with the failing
+  domain ("settings" vs "autostart") so a success in one half never
+  hides the other half's error, with a "Try again" button that re-runs
+  both loads. The save rollback and the autostart rollback contracts
+  are unchanged. One latent bug fixed along the way: when the autostart
+  status read failed, the write effect treated the placeholder `false`
+  as "differs from the known state" and would fire
+  `set_autostart(false)` on mount — an unwanted write; the failed read
+  now sets the placeholder as the sync baseline, so nothing is written
+  until the user actually toggles (and a failed toggle then rolls back
+  to what the user saw).
+- **Loading *appearance* is not directly asserted.** A mocked IPC
+  round-trip can resolve before the first paint, so asserting the
+  loading text is visible would be flaky by construction. The suite
+  instead pins the resolved contract: data/empty/error state visible
+  and the loading marker gone (`toHaveCount(0)`), which still fails if
+  the loading branch ever stops clearing or the final state regresses.
+- **Gaps the audit found and closed.** Three defined error branches had
+  no failing-IPC test: the dashboard donut's own path (fresh
+  `get_grouped_data` failure, distinct from the stats-tile failure),
+  the /categories category-list and rules-list branches (one test
+  fails both loads at once), and the category-detail page's
+  `get_categories` branch (asserting the session query is never sent
+  when the name can never resolve). The timeline's second empty state
+  ("No sessions match the current filters.", reachable when the idle
+  toggle hides every loaded session) gained a test as well. Everything
+  else — empty states for all routes, failing-IPC tests for
+  timeline/trends/weekly/search/focus/detail-pages/settings — was
+  already pinned by the per-route specs, which together satisfy the
+  "E2E per route with mocked empty and failing responses" acceptance
+  criterion.
