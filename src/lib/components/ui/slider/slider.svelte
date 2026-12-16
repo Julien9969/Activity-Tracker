@@ -7,8 +7,14 @@
 		value = $bindable(),
 		orientation = "horizontal",
 		class: className,
+		// The element carrying role="slider" is each thumb, so an
+		// aria-label spread on Root (via restProps) never reaches it;
+		// this prop puts the accessible name on the thumbs themselves.
+		thumbLabel,
 		...restProps
-	}: WithoutChildrenOrChild<SliderPrimitive.RootProps> = $props();
+	}: WithoutChildrenOrChild<SliderPrimitive.RootProps> & {
+		thumbLabel?: string;
+	} = $props();
 </script>
 
 <!--
@@ -45,6 +51,7 @@ get along, so we shut typescript up by casting `value` to `never`.
 			<SliderPrimitive.Thumb
 				data-slot="slider-thumb"
 				index={thumb}
+				aria-label={thumbLabel}
 				class="border-primary ring-ring/50 block size-4 shrink-0 rounded-full border bg-white shadow-sm transition-[color,box-shadow] hover:ring-4 focus-visible:ring-4 focus-visible:outline-hidden disabled:pointer-events-none disabled:opacity-50"
 			/>
 		{/each}

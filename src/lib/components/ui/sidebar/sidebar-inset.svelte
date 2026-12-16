@@ -10,11 +10,17 @@
 	}: WithElementRef<HTMLAttributes<HTMLElement>> = $props();
 </script>
 
-<main
+<!--
+ Deliberately a <div>, not the upstream bits-ui <main>: every route page
+ renders its own <main> landmark, and HTML forbids nesting one <main>
+ inside another. The classes force flex layout either way, so the element
+ type changes nothing visually.
+-->
+<div
 	bind:this={ref}
 	data-slot="sidebar-inset"
 	class={cn("bg-background md:peer-data-[variant=inset]:m-2 md:peer-data-[variant=inset]:ml-0 md:peer-data-[variant=inset]:rounded-xl md:peer-data-[variant=inset]:shadow-sm md:peer-data-[variant=inset]:peer-data-[state=collapsed]:ml-2 relative flex w-full flex-1 flex-col", className)}
 	{...restProps}
 >
 	{@render children?.()}
-</main>
+</div>
