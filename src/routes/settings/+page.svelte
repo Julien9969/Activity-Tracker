@@ -6,12 +6,8 @@
   import { Badge } from "$lib/components/ui/badge";
   import * as Card from "$lib/components/ui/card";
   import {
-    Briefcase,
-    Flag,
-    Gamepad2,
     ListChecks,
     Plus,
-    CirclePlus,
     Shield,
     SlidersVertical,
     X,
@@ -781,66 +777,6 @@
                 </p>
               {/if}
             </div>
-          </Card.Content>
-        </Card.Root>
-
-        <!-- Goals Panel -->
-        <Card.Root>
-          <Card.Header>
-            <Card.Title class="flex items-center gap-2">
-              <Flag class="h-4 w-4 text-secondary" />
-              Daily Goals & Limits
-            </Card.Title>
-          </Card.Header>
-          <Card.Content class="space-y-3 text-sm">
-            <div
-              class="flex items-center justify-between gap-4 rounded-md border p-3"
-            >
-              <div class="flex items-center gap-3">
-                <span
-                  class="grid h-9 w-9 place-items-center rounded-full bg-primary/20 text-primary"
-                >
-                  <Briefcase class="h-4 w-4" />
-                </span>
-                <p>
-                  <span class="font-semibold block">Productive Work</span>
-                  <span class="text-muted-foreground block"
-                    >Target minimum active time</span
-                  >
-                </p>
-              </div>
-              <div class="flex items-center gap-2">
-                <Input class="w-20 text-center" value="06:00" aria-label="Productive work target time" />
-                <span class="text-muted-foreground">hrs</span>
-              </div>
-            </div>
-
-            <div
-              class="flex items-center justify-between gap-4 rounded-md border p-3"
-            >
-              <div class="flex items-center gap-3">
-                <span
-                  class="grid h-9 w-9 place-items-center rounded-full bg-destructive/20 text-destructive"
-                >
-                  <Gamepad2 class="h-4 w-4" />
-                </span>
-                <p>
-                  <span class="font-semibold block">Entertainment Limit</span>
-                  <span class="text-muted-foreground block"
-                    >Maximum allowed time</span
-                  >
-                </p>
-              </div>
-              <div class="flex items-center gap-2">
-                <Input class="w-20 text-center" value="02:00" aria-label="Entertainment limit time" />
-                <span class="text-muted-foreground">hrs</span>
-              </div>
-            </div>
-
-            <Button variant="outline">
-              <CirclePlus class="h-4 w-4" />
-              Create New Goal
-            </Button>
           </Card.Content>
         </Card.Root>
 

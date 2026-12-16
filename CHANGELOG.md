@@ -92,5 +92,15 @@ autostart, visual appearance — is covered by the manual checks in
   upgrade path; consistent 0.1.0 version across all manifests and
   installers that build successfully.
 
+### Removed — M6. Desktop polish
+
+- Dead template scaffolding from the settings page and sidebar: the
+  non-functional "Daily Goals & Limits" card (static inputs and a
+  handler-less "Create New Goal" button — goals are managed by the backend
+  API and surface through native notifications, never on a settings card),
+  the fake demo user and team data with their dead footer menu, and
+  unused scaffold routes. The sidebar header now shows the app name, and
+  the theme switch remains in the title bar.
+
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html

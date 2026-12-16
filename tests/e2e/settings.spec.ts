@@ -58,6 +58,48 @@ test("settings page renders the persisted document, not placeholders", async ({ 
     .toBe(true);
 });
 
+test("the idle timeout slider persists through set_settings", async ({ page }) => {
+  await openSettings(page);
+
+  // The persisted document says 600 s; the badge shows it as 10 min and
+  // the thumb carries the accessible name (bits-ui puts aria-label on the
+  // thumb, not the root).
+  await expect(page.getByText("10 min")).toBeVisible();
+  const thumb = page.getByRole("slider", { name: "Idle timeout (minutes)" });
+  await expect(thumb).toBeVisible();
+
+  // Prime set_settings like the real backend: it persists the document and
+  // returns it. Without this the call rejects ("No mock defined") and the
+  // save chain rolls the slider back — the poll below would still see the
+  // 660 s attempt, but the badge would snap back to 10 min.
+  await updateScenario(page, {
+    set_settings: { ...PERSISTED, idleTimeoutSeconds: 660 },
+  });
+
+  // One step right → 11 min → the auto-save chain writes 660 s back.
+  await thumb.press("ArrowRight");
+  await expect
+    .poll(async () => (await settingsSaves(page)).some((s) => s.idleTimeoutSeconds === 660))
+    .toBe(true);
+  await expect(page.getByText("11 min")).toBeVisible();
+  await expect(page.getByText("10 min")).toHaveCount(0);
+});
+
+test("the settings page carries no dead template controls", async ({ page }) => {
+  await openSettings(page);
+
+  // Positive control: the page rendered.
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+
+  // Roadmap item 47: the template's "Daily Goals & Limits" card was dead
+  // scaffold — two static inputs with no binding and a "Create New Goal"
+  // button with no handler. It is gone; the real goals API is backend-side
+  // (roadmap items 32–34, temp-DB tested).
+  await expect(page.getByLabel("Productive work target time")).toHaveCount(0);
+  await expect(page.getByLabel("Entertainment limit time")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Create New Goal" })).toHaveCount(0);
+});
+
 test("toggling active window tracking writes the change through set_settings", async ({
   page,
 }) => {

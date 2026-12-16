@@ -2443,3 +2443,60 @@ exposed (a doubled error prefix and a silent autostart write).
 - **CHANGELOG.md created** (Keep a Changelog 1.1.0). Honest framing: the
   project is unreleased; features are grouped by ROADMAP milestone, not by
   release date, and nothing that requires a manual check is claimed.
+
+## Item 47: Dead controls removed — settings audit, sidebar demo data, scaffold routes (M6)
+
+- **Settings audit result.** Every control on `/settings` is wired to
+  persisted state: Active Window Tracking, Audio/Fullscreen, Record Window
+  Titles, the Idle Timeout slider, Excluded Apps add/remove, Excluded Title
+  Patterns add/remove, Export CSV/JSON, Data retention, Delete Everything,
+  Delete Date Range, Delete by App, Confirm/Cancel Delete, the "Try again"
+  error banner, and Launch on Startup (direct `set_autostart` IPC). The one
+  exception was the template's "Daily Goals & Limits" card: two static
+  inputs (`value="06:00"`, `value="02:00"`, no binding) and a "Create New
+  Goal" button with no handler. It was deleted rather than wired — the
+  acceptance allows either, and building a goals UI is not this item's
+  scope. The backend goals API (items 32–34) stays; its acceptance was
+  always temp-DB/unit tests, never a settings-page card. Goals have no
+  management UI anywhere in the app — they surface through native
+  notifications (item 34), and the Focus page (item 36) is the Pomodoro
+  timer. No test referenced the fake card controls.
+- **Sidebar demo data removed.** `app-sidebar.svelte` still carried the
+  shadcn template's fake `data.user` (m@example.com) and `data.teams` (Acme
+  Inc / Acme Corp. / Evil Corp.), feeding `NavUser` (footer menu with dead
+  Upgrade/Account/Billing/Notifications/Log out items) and `TeamSwitcher`
+  (fake "Add team"). Both components were deleted; the header is now a
+  collapse-aware brand header (Activity icon + "Activity Tracker", same
+  name as the title bar). The only functional piece NavUser offered — the
+  theme toggle — already exists as the always-visible `ThemeModeToggle` in
+  the title bar, so nothing was lost (`theme.spec.ts` locates the theme
+  control by its "Theme: " name, which was already unique).
+- **Scaffold routes deleted.** `src/routes/second`, `src/routes/sidebar-07`
+  and the empty `src/routes/blank` directory were template leftovers,
+  referenced nowhere in `src/` or the tests (accessibility.spec.ts walks a
+  hardcoded list of real routes).
+- **Dead calendar stores removed.** `dailyTotals`, `calendarLoading`,
+  `calendarError`, `monthWindowMs` and `refreshCalendar` in
+  `activityDataService.ts` were item-41 remnants: the main-page calendar
+  they fed was removed in item 41 (pinned by `calendar.spec.ts`), and these
+  exports had zero callers. Their unit tests went with them. The `DailyTotal`
+  type stays — `WeeklyReport.days` is typed with it.
+- **`get_daily_totals` kept, frontend-dead.** With the calendar stores
+  gone, no frontend code calls the `get_daily_totals` command anymore
+  (`calendar.spec.ts` actively pins the main page away from it). The
+  command, its DB method and its tests stay deliberately: the method has
+  a production consumer in the collector (`core/collector.rs`), and
+  removing a registered command plus its test coverage is outside item
+  47's scope. The `get_daily_totals: []` keys in the E2E fixtures are
+  likewise inert and kept so the mock answers any command a page might
+  still issue.
+- **MANUAL_CHECKS.md onboarding section removed.** The "First-run onboarding
+  (item 38)" steps described a feature that was dropped from the ROADMAP and
+  never built — stale guidance for a manual check nobody could perform (it
+  also caused the CHANGELOG overclaim fixed in item 46).
+- **E2E added.** `settings.spec.ts`: an idle-slider round-trip (600 s →
+  ArrowRight → `set_settings` with 660 s, badge 10 min → 11 min) — the one
+  wired control that had no coverage — plus a dead-controls-absent pin
+  (positive control: the Settings heading renders). `dashboard.spec.ts`: a
+  sidebar demo-data-absent pin with a real nav link ("Timeline") as the
+  positive control.

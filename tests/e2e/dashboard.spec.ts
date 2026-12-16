@@ -194,3 +194,31 @@ test("the dashboard chart surfaces its own backend failures", async ({
     page.getByText("No activity recorded for selected range.")
   ).toHaveCount(0);
 });
+
+test("the sidebar carries no template demo data", async ({ page }) => {
+  await mockTauriIPC(page, {
+    get_daily_totals: [],
+    get_grouped_data: [],
+    get_dashboard_summary: EMPTY_DASHBOARD,
+  });
+
+  await page.goto("/");
+
+  // Positive control: the real navigation is still there.
+  await expect(page.getByRole("link", { name: "Timeline" })).toBeVisible();
+
+  // Roadmap item 47: the shadcn template's fake user, teams and footer menu
+  // are gone — none of their names or dead items may render.
+  for (const fake of [
+    "Acme",
+    "Evil Corp",
+    "m@example.com",
+    "shadcn",
+    "Upgrade to Pro",
+    "Add team",
+    "Log out",
+    "Billing",
+  ]) {
+    await expect(page.getByText(fake)).toHaveCount(0);
+  }
+});
