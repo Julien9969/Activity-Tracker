@@ -1182,6 +1182,9 @@ without asking, with the reason.
 - **Icon assets deferred** — the session cards use lucide components; a
   per-app icon cache would need the asset protocol and is noted in
   MANUAL_CHECKS.md as "once wired" rather than guessed at here.
+  (Superseded by item 45: the cache is now implemented and tested in
+  per-platform app-data; it still has no frontend consumer, so the
+  "once wired" caveat stands.)
 - **No new dependencies.**
 
 ## Calendar (roadmap item 25)
@@ -2321,3 +2324,47 @@ exposed (a doubled error prefix and a silent autostart write).
   samples per day, 9,257 tracked rows per 30 days, the search LIMIT of
   500, 247 "App7" starts per 30 days), so a query that silently stops
   matching rows fails even while staying fast.
+
+## Item 45: Icon cache storage and non-Windows extraction (M6)
+
+- **The cache moved from the exe directory to per-platform app-data.**
+  The old location (`<exe dir>/assets`) fails on installed builds whose
+  exe directory is read-only, and the old code turned that failure into
+  a panic (`.expect("Failed to create assets directory")`) that took the
+  whole `get_icons` command down. New resolution order: an
+  `ACTIVITY_ASSETS_DIR` override (trim, non-empty — the same contract as
+  `ACTIVITY_DB_PATH`) → platform app-data (`%LOCALAPPDATA%`,
+  `~/Library/Application Support`, `$XDG_DATA_HOME`/`~/.local/share`,
+  each under `activity-tracker/icons`) → an exe-dir fallback when app-data
+  cannot be resolved at all. `extract_app_icon` now returns
+  `Option<PathBuf>` and never panics for icon-resolution reasons (a
+  poisoned DB lock still propagates, as everywhere else in the
+  codebase): an unusable directory or a failed extraction degrades to
+  "no icon for this app" (warn, no DB write, no stray file), and
+  `get_icons_path` filters those entries out.
+- **A cache hit is served before the cache directory is touched.** The
+  lookup was reordered so existing icons keep working even when the
+  directory cannot be created — the old order panicked even on a pure
+  cache hit. A test pins this (override pointed at a regular file).
+- **Extraction beyond Windows is best-effort, cfg-gated, and never
+  guessed at.** macOS: walk up to the `.app` bundle, take the first
+  `.icns` in `Contents/Resources`, convert with `sips`. Linux: match
+  `.desktop` entries' `Exec=` against the executable's stem, then search
+  icon-theme directories for `<name>.png` (lowercase tried as well; SVG
+  is skipped because copying an `.svg` into a `.png` cache file would be
+  a lie). A bare executable outside a bundle has no icon resource
+  reachable on macOS without launching the app, and both platforms fail
+  gracefully. The `get_icons` command is still dormant (no frontend
+  callers — session cards use lucide), so nothing user-visible changes;
+  the macOS/Linux code does not compile or run on this Windows machine
+  and is only claimed after each platform's own `cargo test` run
+  (MANUAL_CHECKS.md carries the steps).
+- **Tests (temp DB, no real app launch).** Five new tests in
+  `core/icons.rs`: the override/default contract (via the pure resolver,
+  no env mutation), graceful directory errors, the cache hit with an
+  unusable directory, extraction failure leaving no DB entry and no
+  stray files, and the full Windows chain on a shipped binary (real
+  PowerShell extraction → PNG magic bytes → DB upsert → second call
+  served from cache). macOS and Linux each have a cfg-gated end-to-end
+  test that runs on those platforms (Finder.app + `sips`; an injected
+  desktop-entry/theme fixture tree).
