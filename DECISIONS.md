@@ -2287,3 +2287,36 @@ exposed (a doubled error prefix and a silent autostart write).
   already pinned by the per-route specs, which together satisfy the
   "E2E per route with mocked empty and failing responses" acceptance
   criterion.
+
+## Item 44: Performance test on a large database (M6)
+
+- **What is automated and what is not.** Query speed on a large database
+  is now guarded by two `cargo test` cases sharing one 150k-row "year
+  scale" fixture (5-second samples every 210 s across ~365 days, 50
+  apps, seeded by a single bulk `INSERT … SELECT … FROM generate_series`
+  — row-by-row inserts through `insert_entries` would measure the
+  collector's write path instead of the read queries, and the seed
+  carries explicit ids to keep the post-v6 invariant that every live row
+  has one): `year_scale_aggregation_stays_fast` (full-year grouping) and
+  the new `page_queries_on_a_large_database_stay_fast`, which times the
+  remaining page queries — dashboard summary (full year), timeline (1
+  day), trends (30 days), weekly report (7 days), search (LIMIT 500)
+  and one app's sessions (30 days). Idle CPU, memory behaviour and UI
+  responsiveness of the real process cannot be measured from tests —
+  and launching the real app would open the real activity database,
+  which the project rules forbid during testing — so those stay manual
+  steps in MANUAL_CHECKS.md, and nothing there is claimed to work until
+  checked.
+- **Budgets are regression guards, not benchmarks.** Measured run times
+  are ~11–151 ms per query depending on the machine (dev machine:
+  dashboard summary ~151 ms, weekly ~140 ms, search ~66 ms, trends ~36
+  ms, timeline ~27 ms, app sessions ~17 ms; a review run on another
+  machine saw 11–96 ms); the budgets are 2 s — 5 s for the dashboard
+  summary,
+  which runs four scans — at least an order of magnitude of headroom,
+  so only a pathological plan (a missed index, an accidental O(n²)
+  rewrite) can cross them and slow machines never flake. Alongside the
+  budgets, exact result counts pin the fixture's arithmetic (411
+  samples per day, 9,257 tracked rows per 30 days, the search LIMIT of
+  500, 247 "App7" starts per 30 days), so a query that silently stops
+  matching rows fails even while staying fast.

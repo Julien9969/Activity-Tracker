@@ -108,7 +108,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: interactive elements are reachable and labelled (E2E keyboard-navigation checks); contrast/visual audit is in `MANUAL_CHECKS.md`.
 - [x] 43. Empty, loading and error states on every page
   - Accept: every route renders defined empty/loading/error states (E2E per route with mocked IPC returning empty and failing responses).
-- [ ] 44. Low resource use: measure CPU and memory while idle, and add a performance test on a large database
+- [x] 44. Low resource use: measure CPU and memory while idle, and add a performance test on a large database
   - Accept: a performance test over a large synthetic database (temp DB) stays within a budget; idle CPU/memory measurement is in `MANUAL_CHECKS.md`.
 - [ ] 45. Better icon storage, and icon extraction beyond Windows
   - Accept: icon cache storage is tested (temp DB); non-Windows extraction is in `MANUAL_CHECKS.md` and only claimed for tested platforms.

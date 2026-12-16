@@ -561,9 +561,35 @@ as title, app you returned to) in the recorded data.
 → Expected: the banner stays readable in every theme.
 
 ### Performance feel (item 44)
-1. With a large database (import a year of synthetic data), watch Task Manager
-   while the app idles.
-→ Expected: negligible CPU while idle; memory stable; UI stays responsive.
+The query side is guarded automatically: `cargo test` runs
+`year_scale_aggregation_stays_fast` and
+`page_queries_on_a_large_database_stay_fast`, which seed a 150k-row
+year-scale fixture in a temp database and assert every page query stays
+far inside a generous budget (measured run times are ~11–151 ms on the
+machines tested, against 2–5 s budgets). What no automated test can
+cover is the real process —
+idle CPU, memory behaviour and UI responsiveness with your own data —
+so check those by hand. A bigger database is a stronger signal: let the
+collector run for a while (the JSON import exists as a backend command
+but has no UI yet, so there is no in-app way to load synthetic data).
+
+1. Start the app and leave it idle (no input, window open or in tray).
+   Watch its entry in Task Manager → Processes for a couple of minutes.
+→ Expected: CPU stays negligible — brief spikes only when a collector
+  tick lands, no sustained busy loop.
+2. Keep Task Manager open for 10–15 minutes, watching the app's Memory
+  column (add the "Commit size" column on the Details tab for a second
+  view).
+→ Expected: memory stays flat; a leak would show as a steady climb
+  minute after minute. The tray tooltip keeps updating (item 40).
+3. Browse every page with the large database: dashboard, timeline (scroll
+   a full day), trends (switch ranges), weekly, a category page, an app
+   page, and a search for a common letter.
+→ Expected: pages render quickly with no multi-second freezes; scrolling
+   and range switches stay smooth.
+4. While a heavy page is rendering, keep working in another window.
+→ Expected: the rest of the machine stays responsive; the app never pins
+   a whole core.
 
 ## Icon extraction
 
