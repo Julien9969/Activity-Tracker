@@ -394,8 +394,8 @@ reappears in `daily_summaries`.
 ## Frontend / visuals
 
 ### Themes (item 39)
-1. Switch light/dark/system on the settings page, reboot the OS theme in system
-   mode.
+1. Use the title-bar theme toggle (see "Theme toggle" below) to check light
+   and dark, and with the mode set to system, flip the OS theme.
 → Expected: charts, tooltips and text stay readable in every theme.
 
 ### Dashboard donut (item 31)
@@ -560,13 +560,19 @@ missing icons fall back gracefully (no crash, no blank broken image loops).
 1. On Linux/macOS builds, verify icons are stored/copied by the fallback path.
 → Expected: no crashes; icons appear where the platform supports it.
 ### Theme toggle (item 39)
-The toggle button and its persistence are E2E-tested; the visual appearance
-of every page in each theme is not.
-1. Click the sun/moon icon in the title bar to toggle between light and dark.
-→ Expected: the entire app switches theme immediately; the icon changes
-between sun (light) and moon (dark); the choice persists across restarts.
-2. Set the OS theme to "system" (if supported) and toggle the app.
-→ Expected: the app follows the OS preference when in system mode.
+The light → dark → system cycle, the state announcement and the persistence
+across reloads are E2E-tested (`tests/e2e/theme.spec.ts`); the visual
+appearance of every page in each theme is not.
+1. Click the theme icon in the title bar repeatedly; the icon and the
+   button's accessible name cycle sun (light) → moon (dark) → monitor
+   (system).
+→ Expected: the entire app switches theme immediately; the choice survives
+a page reload and an app restart.
+2. Cycle to system ("Theme: System"), then change the Windows theme in
+   Settings → Personalization → Colors ("Choose your mode") while the app
+   stays open.
+→ Expected: in system mode the app follows the OS preference live; picking
+light or dark pins that choice until system is selected again.
 3. Visit every page (dashboard, timeline, trends, weekly, categories, focus,
    search, settings) in both light and dark themes.
 → Expected: all text, icons, charts, and UI elements remain readable with

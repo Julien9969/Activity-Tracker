@@ -64,7 +64,10 @@
 .titlebar {
   height: var(--titlebar-height);
   display: grid;
-  grid-template-columns: 1fr auto;
+  /* Three explicit columns: drag area, theme toggle, window controls. With
+     only two columns the third child wrapped to an implicit second row and
+     overflowed the fixed-height header (item 39 review finding). */
+  grid-template-columns: 1fr auto auto;
   align-items: center;
   gap: 0.5rem;
   padding: 0 0.5rem;
