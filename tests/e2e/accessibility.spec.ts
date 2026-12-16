@@ -428,7 +428,7 @@ test.describe("keyboard navigation and the delete dialog", () => {
     // The failure surfaces, the dialog stays open, and focus returns to
     // Cancel — disabling the focused Delete button at request start had
     // dropped it to <body>.
-    await expect(page.getByText("Error: database is locked")).toBeVisible();
+    await expect(page.getByText("database is locked")).toBeVisible();
     await expect(page.getByRole("dialog")).toBeVisible();
     await expect(page.locator("button[data-modal-cancel]")).toBeFocused();
 

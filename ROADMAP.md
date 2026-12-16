@@ -106,7 +106,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
 
 - [x] 42. Accessibility: keyboard navigation, labels, contrast
   - Accept: interactive elements are reachable and labelled (E2E keyboard-navigation checks); contrast/visual audit is in `MANUAL_CHECKS.md`.
-- [ ] 43. Empty, loading and error states on every page
+- [x] 43. Empty, loading and error states on every page
   - Accept: every route renders defined empty/loading/error states (E2E per route with mocked IPC returning empty and failing responses).
 - [ ] 44. Low resource use: measure CPU and memory while idle, and add a performance test on a large database
   - Accept: a performance test over a large synthetic database (temp DB) stays within a budget; idle CPU/memory measurement is in `MANUAL_CHECKS.md`.

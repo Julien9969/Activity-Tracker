@@ -461,7 +461,7 @@
         {#if $categoriesLoading}
           <p class="text-sm text-muted-foreground">Loading categories...</p>
         {:else if $categoriesError}
-          <p class="text-sm text-red-600">Error: {$categoriesError}</p>
+          <p class="text-sm text-red-600">{$categoriesError}</p>
         {:else if $categories.length === 0}
           <p class="text-sm text-muted-foreground">
             No categories yet. Click "New Category" to create one.
@@ -577,7 +577,7 @@
         {#if $categorizationRulesLoading}
           <p class="text-sm text-muted-foreground">Loading rules...</p>
         {:else if $categorizationRulesError}
-          <p class="text-sm text-red-600">Error: {$categorizationRulesError}</p>
+          <p class="text-sm text-red-600">{$categorizationRulesError}</p>
         {:else if $categorizationRules.length === 0}
           <p class="text-sm text-muted-foreground">
             No rules yet. Click "New Rule" to create one.

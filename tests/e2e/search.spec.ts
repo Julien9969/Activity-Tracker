@@ -214,7 +214,8 @@ test("backend failures surface as the error state", async ({ page }) => {
 
   await page.goto("/search?q=code");
 
-  // refreshSearch stores String(err), which is "Error: search exploded".
+  // The store holds the command's raw rejection string (Tauri rejects with
+  // the `Err(String)` payload as-is) and the branch renders it bare.
   await expect(page.getByText("search exploded")).toBeVisible();
   await expect(page.locator("[data-search-result]")).toHaveCount(0);
 });

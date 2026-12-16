@@ -154,7 +154,8 @@ test("surfaces backend failures on the trends page", async ({ page }) => {
 
   await page.goto("/trends");
 
-  // refreshTrends stores String(err), which is "Error: trends exploded".
+  // The store holds the command's raw rejection string (Tauri rejects with
+  // the `Err(String)` payload as-is) and the branch renders it bare.
   await expect(page.getByText("trends exploded")).toBeVisible();
   await expect(
     page.getByText("No activity recorded in the last 30 days.")

@@ -166,7 +166,31 @@ test("dashboard stats surface backend failures", async ({ page }) => {
 
   await page.goto("/");
 
-  // refreshDashboard stores String(err), which is "Error: dashboard exploded".
+  // The store holds the command's raw rejection string (Tauri rejects with
+  // the `Err(String)` payload as-is — no "Error: " prefix) and the branch
+  // renders it bare.
   await expect(page.getByText("dashboard exploded")).toBeVisible();
   await expect(page.getByText("No activity recorded today.")).toHaveCount(0);
+});
+
+test("the dashboard chart surfaces its own backend failures", async ({
+  page,
+}) => {
+  // The donut has its own error path (refreshData → get_grouped_data),
+  // separate from the stats tiles — item 43 requires every defined
+  // state to be reachable and tested.
+  await mockTauriIPC(page, {
+    get_daily_totals: [],
+    get_grouped_data: { __throws: "grouped exploded" },
+    get_dashboard_summary: EMPTY_DASHBOARD,
+  });
+
+  await page.goto("/");
+
+  // refreshData stores the raw rejection string and the donut branch renders
+  // it bare — same contract as the stats tiles above.
+  await expect(page.getByText("grouped exploded")).toBeVisible();
+  await expect(
+    page.getByText("No activity recorded for selected range.")
+  ).toHaveCount(0);
 });

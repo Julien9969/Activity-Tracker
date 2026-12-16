@@ -240,7 +240,8 @@ test("surfaces backend failures on the weekly page", async ({ page }) => {
 
   await page.goto("/weekly");
 
-  // refreshWeeklyReport stores String(err), which is "Error: weekly exploded".
+  // The store holds the command's raw rejection string (Tauri rejects with
+  // the `Err(String)` payload as-is) and the branch renders it bare.
   await expect(page.getByText("weekly exploded")).toBeVisible();
   await expect(
     page.getByText("No activity recorded this week.")

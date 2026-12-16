@@ -195,7 +195,8 @@ test("the app detail page surfaces backend failures", async ({ page }) => {
 
   await page.goto("/apps/Code");
 
-  // refreshAppDetail stores String(err), which is "Error: app detail exploded".
+  // The store holds the command's raw rejection string (Tauri rejects with
+  // the `Err(String)` payload as-is) and the branch renders it bare.
   await expect(page.getByText("app detail exploded")).toBeVisible();
   await expect(
     page.getByText("No tracked activity for this app in the last 30 days.")
@@ -315,6 +316,23 @@ test("the category detail page surfaces backend failures", async ({ page }) => {
   await expect(
     page.getByText("No tracked activity for this category in the last 30 days.")
   ).toHaveCount(0);
+});
+
+test("the category detail page surfaces category-list failures", async ({
+  page,
+}) => {
+  await mockTauriIPC(page, {
+    get_categories: { __throws: "list exploded" },
+  });
+
+  await page.goto("/categories/Work");
+
+  // The store holds the raw rejection string and the branch renders it
+  // bare — no literal "Error: " prefix is added in front of it.
+  await expect(page.getByText("list exploded")).toBeVisible();
+  // Without the list the name never resolves, so the session query is
+  // never sent — the detail error branch stays untouched.
+  expect(await findCall(page, "get_category_sessions")).toBeNull();
 });
 
 test("the dashboard's top lists link to the detail pages", async ({ page }) => {

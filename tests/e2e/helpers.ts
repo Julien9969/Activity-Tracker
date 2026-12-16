@@ -29,8 +29,12 @@ export const EMPTY_DASHBOARD = {
  * the app sent — including calls whose response is a canned value.
  *
  * A scenario value of the shape `{ __throws: "message" }` makes that command
- * reject with `Error("message")`, so failure paths (save errors, retry and
- * skip behaviour) are testable instead of only the happy path.
+ * reject with the bare string `"message"` — matching production, where every
+ * command returns `Result<T, String>` and Tauri rejects the JS promise with
+ * that `Err(String)` payload as-is (no "Error: " prefix). Failure paths
+ * (save errors, retry and skip behaviour) are testable instead of only the
+ * happy path, and the app's `String(err)` handling sees exactly what it sees
+ * in production.
  *
  * Module scripts execute in document order, and this block sits at the top of
  * `<head>`, so the mocks are always in place before the SvelteKit entry module
@@ -56,7 +60,7 @@ function bootstrapScript(scenario: Scenario): string {
     "  }" +
     "  const value = scenario[cmd];" +
     "  if (value !== null && typeof value === 'object' && typeof value.__throws === 'string') {" +
-    "    return Promise.reject(new Error(value.__throws));" +
+    "    return Promise.reject(value.__throws);" +
     "  }" +
     "  return value;" +
     "}, { shouldMockEvents: true });" +
