@@ -2368,3 +2368,40 @@ exposed (a doubled error prefix and a silent autostart write).
   served from cache). macOS and Linux each have a cfg-gated end-to-end
   test that runs on those platforms (Finder.app + `sips`; an injected
   desktop-entry/theme fixture tree).
+
+## Item 48: Migration cleanup — the 972ed6a path audited, chain kept (M6)
+
+- **Audit: nothing dead to remove.** All eleven `migrate_vN` functions
+  are referenced from `MIGRATIONS`, and `read_schema_version`'s legacy
+  branch (no `schema_meta` → version 0), the `version > current` guard
+  and the newer-schema warnings in `open`/`restore_from` are all
+  load-bearing (clippy `--all-targets -D warnings` stays clean). The
+  default database file and location are unchanged since commit
+  972ed6a832eaf3f1c3bef85abcfc8a3f63b3af6b — `<exe dir>/activity_records.duckdb`,
+  the same path that commit's `initialize_database` used — so the one
+  legacy database the roadmap requires upgrading already opens through
+  the current chain.
+- **The legacy upgrade test is now a faithful 972ed6a reproduction.**
+  Its fixture used to omit the `idx_start_time` index that the commit's
+  DDL created; it now mirrors that DDL — the old `IF NOT EXISTS` clauses
+  are no-ops because the fixture starts from a fresh file — and pins the
+  commit hash, and a new assertion pins that migrate_v1's
+  `CREATE INDEX IF NOT EXISTS` neither fails on nor duplicates the
+  pre-existing index. The test's version walkthrough comment had gone
+  stale at v10; it now names v11 too.
+- **The chain is deliberately not squashed.** Collapsing v2–v11 into one
+  migration would force rewriting or deleting the nine per-version
+  upgrade tests (`v1_database_is_upgraded_...` through
+  `v10_database_is_upgraded_...` — nine tests covering ten steps, since
+  v2 has no standalone test and its behavior is pinned inside the v1
+  test) plus the two bookkeeping-retry tests —
+  they exist precisely to pin each step's idempotency discipline
+  (roadmap item 1), and deleting or weakening tests to fit a new design
+  is against the house rules. Squashing also buys no runtime benefit:
+  the version guard already makes every completed step free, and a
+  database left at an intermediate version by a dev build keeps working
+  under the retained chain — a squash would strand it above the new
+  current version, where the merged migration never runs. The 11-step
+  chain is the honest history of the schema; the
+  only path the roadmap requires — 972ed6a → current — is tested end to
+  end.

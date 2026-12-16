@@ -5937,8 +5937,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("legacy.duckdb");
 
-        // Build a database the way an old app version would have left it:
-        // the baseline tables exist, but there is no schema_meta at all.
+        // Build a database the way commit 972ed6a832eaf3f1c3bef85abcfc8a3f63b3af6b
+        // ("IA start") would have left it: that commit's `initialize_database`
+        // created the baseline tables and the start-time index, with no
+        // schema_meta at all. ROADMAP item 48: this is the only legacy
+        // database the migration system needs to support, so the fixture
+        // mirrors its DDL (the old commit's `IF NOT EXISTS` clauses are
+        // no-ops here — the fixture starts from a fresh file).
         {
             let conn = duckdb::Connection::open(&path).unwrap();
             conn.execute(
@@ -5951,6 +5956,11 @@ mod tests {
                     is_idle BOOLEAN,
                     is_audio_playing BOOLEAN
                 )",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_start_time ON activityRecords(start_time)",
                 params![],
             )
             .unwrap();
@@ -5976,10 +5986,25 @@ mod tests {
         // the categories' productivity level, v6 adds the entry ids,
         // projects, tags and their link tables, v7 adds the `manual`
         // flag for hand-made entries, v8 adds the goals table, v9 adds
-        // `goals.created_at` (roadmap item 33) and v10 adds the
-        // `goal_notifications` claim table (roadmap item 34).
+        // `goals.created_at` (roadmap item 33), v10 adds the
+        // `goal_notifications` claim table (roadmap item 34) and v11 adds
+        // the `daily_summaries` claim table (roadmap item 37).
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), 11);
+
+        // The legacy index survived migrate_v1's `CREATE INDEX IF NOT
+        // EXISTS`: re-creating an index that already exists must neither
+        // fail (the open above proves that) nor duplicate it.
+        let index_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM duckdb_indexes()
+                 WHERE table_name = 'activityRecords' AND index_name = 'idx_start_time'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 1, "the legacy index must survive exactly once");
 
         // Every pre-existing row survived the migration.
         let latest = db.get_latest_entry().unwrap().unwrap();
