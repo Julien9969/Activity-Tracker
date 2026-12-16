@@ -39,7 +39,12 @@
   // "backfill" button re-applies all rules to historical activity.
 
   let status = $state<{ ok: boolean; text: string } | null>(null);
-  let saving = $state(false);
+  // One in-flight flag per form: a single shared flag let a category save in
+  // flight disable the rule form's buttons and cross-post status text (item
+  // 49 review). Both forms save through the same backend, but the UI state
+  // should not leak between them.
+  let categorySaving = $state(false);
+  let ruleSaving = $state(false);
   let deleting = $state(false);
   let backfilling = $state(false);
 
@@ -53,6 +58,10 @@
 
   // Rule form state
   let ruleForm = $state<CategorizationRule | null>(null);
+  // Bound with explicit value/oninput in the markup, not bind:value: Svelte 5
+  // coerces bind:value on type="number" to a number (an empty field binds
+  // null), so the .trim() call on ruleFormPriority in saveRule would throw
+  // on any typed value. Keeping the state a string avoids the coercion.
   let ruleFormPriority = $state("100");
   let ruleFormAppPattern = $state("");
   let ruleFormProcessPattern = $state("");
@@ -91,25 +100,8 @@
     return "secondary";
   }
 
-  function ruleMatchesCategory(rule: CategorizationRule, categoryId: number): boolean {
-    return rule.categoryId === categoryId;
-  }
-
   function getCategoryForRule(rule: CategorizationRule): Category | undefined {
     return $categories.find(c => c.id === rule.categoryId);
-  }
-
-  function categoryColor(name: string): string {
-    // Match the seed colors from database.rs (101-107), fallback to gray
-    const seeds: Record<string, string> = {
-      Work: "#3b82f6",
-      Meetings: "#8b5cf6",
-      Communication: "#06b6d4",
-      Learning: "#f59e0b",
-      Personal: "#10b981",
-      Other: "#6b7280",
-    };
-    return seeds[name] ?? "#6b7280";
   }
 
   async function loadAll() {
@@ -144,7 +136,7 @@
       return;
     }
 
-    saving = true;
+    categorySaving = true;
     status = null;
 
     try {
@@ -169,7 +161,7 @@
     } catch (err) {
       status = { ok: false, text: String(err) };
     } finally {
-      saving = false;
+      categorySaving = false;
     }
   }
 
@@ -206,14 +198,22 @@
   }
 
   async function saveRule() {
-    if (!ruleForm || ruleFormCategoryId === null) {
+    // Falsy check, not just === null: category IDs start at 1 (SQLite
+    // rowid), and a select binding could yield "" for the placeholder
+    // option under some Svelte code paths — reject both rather than send
+    // an invalid categoryId to the backend.
+    if (!ruleForm || !ruleFormCategoryId) {
       status = { ok: false, text: "Category selection is required." };
       return;
     }
 
-    const priority = parseInt(ruleFormPriority, 10);
-    if (Number.isNaN(priority)) {
-      status = { ok: false, text: "Priority must be a number." };
+    // `parseInt` would silently truncate "1.5" to 1 and "12abc" to 12, so the
+    // rule would save with a priority different from what was typed (item 49
+    // review). Require a whole number and say so when it isn't.
+    const priorityText = ruleFormPriority.trim();
+    const priority = Number(priorityText);
+    if (!priorityText || !Number.isInteger(priority)) {
+      status = { ok: false, text: "Priority must be a whole number." };
       return;
     }
 
@@ -226,7 +226,7 @@
       return;
     }
 
-    saving = true;
+    ruleSaving = true;
     status = null;
 
     try {
@@ -252,7 +252,7 @@
     } catch (err) {
       status = { ok: false, text: String(err) };
     } finally {
-      saving = false;
+      ruleSaving = false;
     }
   }
 
@@ -302,9 +302,9 @@
       } else {
         status = { ok: true, text: `Re-categorized ${count} row(s).` };
       }
-      // The rules didn't change, but the categories' total tracked time may
-      // have shifted, so a refresh is cheap and keeps the UI consistent.
-      await refreshCategories();
+      // No refresh here: this page's category rows carry id/name/color/level
+      // only — no tracked totals that backfill could have shifted (item 49
+      // review). The category detail page refetches on its own.
     } catch (err) {
       status = { ok: false, text: String(err) };
     } finally {
@@ -396,7 +396,7 @@
         {/if}
 
         {#if categoryForm}
-          <div class="space-y-4 rounded-lg border p-4" data-category-form>
+          <div class="space-y-4 rounded-lg border p-4">
             <h3 class="font-medium">
               {categoryForm.id === -1 ? "New Category" : "Edit Category"}
             </h3>
@@ -437,10 +437,10 @@
               </select>
             </div>
             <div class="flex gap-2">
-              <Button onclick={saveCategory} disabled={saving}>
-                {saving ? "Saving..." : "Save"}
+              <Button onclick={saveCategory} disabled={categorySaving}>
+                {categorySaving ? "Saving..." : "Save"}
               </Button>
-              <Button variant="outline" onclick={cancelCategoryForm} disabled={saving}>
+              <Button variant="outline" onclick={cancelCategoryForm} disabled={categorySaving}>
                 Cancel
               </Button>
             </div>
@@ -524,7 +524,7 @@
         {/if}
 
         {#if ruleForm}
-          <div class="space-y-4 rounded-lg border p-4" data-rule-form>
+          <div class="space-y-4 rounded-lg border p-4">
             <h3 class="font-medium">
               {ruleForm.id === -1 ? "New Rule" : "Edit Rule"}
             </h3>
@@ -532,7 +532,8 @@
               <Label.Label for="rule-priority">Priority (lower = higher precedence)</Label.Label>
               <Input
                 id="rule-priority"
-                bind:value={ruleFormPriority}
+                value={ruleFormPriority}
+                oninput={(e) => (ruleFormPriority = e.currentTarget.value)}
                 type="number"
                 min="0"
                 max="999"
@@ -579,10 +580,10 @@
               At least one pattern must be non-empty.
             </p>
             <div class="flex gap-2">
-              <Button onclick={saveRule} disabled={saving}>
-                {saving ? "Saving..." : "Save"}
+              <Button onclick={saveRule} disabled={ruleSaving}>
+                {ruleSaving ? "Saving..." : "Save"}
               </Button>
-              <Button variant="outline" onclick={cancelRuleForm} disabled={saving}>
+              <Button variant="outline" onclick={cancelRuleForm} disabled={ruleSaving}>
                 Cancel
               </Button>
             </div>
@@ -621,7 +622,8 @@
       <p class="mt-2 text-sm text-muted-foreground">
         Are you sure you want to delete "{pendingDelete.name}"?
         {#if pendingDelete.kind === "category"}
-          This will also remove any rules that route to this category. Activity already
+          This will also remove any rules that route to this category, and any
+          goals scoped to it (with their notification history). Activity already
           categorized will become "Uncategorized".
         {/if}
       </p>

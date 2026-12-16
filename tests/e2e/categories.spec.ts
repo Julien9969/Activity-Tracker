@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mockTauriIPC, updateScenario } from "./helpers";
+import { mockTauriIPC } from "./helpers";
 
 /**
  * E2E tests for the custom app groups management page (roadmap item 49).
@@ -400,14 +400,101 @@ test.describe("Categories management page", () => {
     expect(finalRuleCalls).toBeGreaterThan(initialRuleCalls);
   });
 
-  test("rule form cannot save without category selection", async ({ page }) => {
+  test("New Rule is disabled when no categories exist", async ({ page }) => {
     await mockTauriIPC(page, {
       get_categories: [],
       get_categorization_rules: [],
     });
 
     await page.goto("/categories");
-    // With no categories, "New Rule" button should be disabled
+    // Wait for the empty state first: the button is also disabled while
+    // categories are loading, so a bare toBeDisabled could pass during the
+    // loading phase and hide a regression in the empty-categories guard.
+    await expect(page.locator("text=No categories yet")).toBeVisible();
+    // Without any category to route to, the rule form cannot be opened.
     await expect(page.locator("button:has-text('New Rule')")).toBeDisabled();
+  });
+
+  test("rule form cannot save without category selection", async ({ page }) => {
+    await mockTauriIPC(page, {
+      get_categories: CATEGORIES,
+      get_categorization_rules: RULES,
+    });
+
+    await page.goto("/categories");
+    await page.click("button:has-text('New Rule')");
+    // Pick the "Select a category..." option — the one that binds a null
+    // categoryId, which is the guard saveRule actually checks.
+    await page.selectOption("#rule-category", {
+      label: "Select a category...",
+    });
+    await page.fill("#rule-app", "Slack");
+    await page.click("button:has-text('Save')");
+
+    await expect(
+      page.locator("text=Category selection is required.")
+    ).toBeVisible();
+    const calls = await page.evaluate(() => {
+      const w = window as unknown as {
+        __E2E_CALLS__?: Array<{ cmd: string; args: unknown }>;
+      };
+      return w.__E2E_CALLS__ ?? [];
+    });
+    expect(
+      calls.filter((c: any) => c.cmd === "create_categorization_rule")
+    ).toHaveLength(0);
+  });
+
+  test("rule priority must be a whole number", async ({ page }) => {
+    await mockTauriIPC(page, {
+      get_categories: CATEGORIES,
+      get_categorization_rules: RULES,
+    });
+
+    await page.goto("/categories");
+    await page.click("button:has-text('New Rule')");
+    // "1.5" used to be silently truncated to priority 1 by parseInt.
+    await page.fill("#rule-priority", "1.5");
+    await page.fill("#rule-app", "Slack");
+    await page.click("button:has-text('Save')");
+
+    await expect(
+      page.locator("text=Priority must be a whole number.")
+    ).toBeVisible();
+    const calls = await page.evaluate(() => {
+      const w = window as unknown as {
+        __E2E_CALLS__?: Array<{ cmd: string; args: unknown }>;
+      };
+      return w.__E2E_CALLS__ ?? [];
+    });
+    expect(
+      calls.filter((c: any) => c.cmd === "create_categorization_rule")
+    ).toHaveLength(0);
+  });
+
+  test("category save rejection keeps the form open and shows the error", async ({
+    page,
+  }) => {
+    await mockTauriIPC(page, {
+      get_categories: CATEGORIES,
+      get_categorization_rules: RULES,
+      create_category: { __throws: "A category with that name already exists" },
+    });
+
+    await page.goto("/categories");
+    await page.click("button:has-text('New Category')");
+    await page.fill("#category-name", "Work");
+    await page.click("button:has-text('Save')");
+
+    // The backend rejection surfaces and no false success is shown: the
+    // form stays open with the typed value intact.
+    await expect(
+      page.locator("text=A category with that name already exists")
+    ).toBeVisible();
+    // The rejection path resets the in-flight flag: Save is operable again
+    // (a stuck "Saving..." would mean the finally block never ran).
+    await expect(page.locator("button:has-text('Save')")).toBeEnabled();
+    await expect(page.locator("#category-name")).toBeVisible();
+    await expect(page.locator("#category-name")).toHaveValue("Work");
   });
 });
