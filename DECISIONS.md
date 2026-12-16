@@ -15,6 +15,11 @@ without asking, with the reason.
   requires UI tests against the Vite dev server with Tauri IPC mocked. Chromium is
   downloaded into the Playwright cache (outside the repo, standard tooling
   behaviour, not a project dependency).
+- **`mode-watcher` (npm, added in d2e7340 for item 39)** — light/dark/system
+  theming: runes-based state, follows the OS preference in system mode, and
+  persists the choice in localStorage. Recorded here late — the dependency
+  predates the review pass that found the toggle could not reach "system"
+  (see "Item 39 follow-up" below).
 
 - **`tauri-plugin-single-instance` (runtime plugin)** — added for roadmap item
   5: exactly one collector process may ever write to the database, and the
@@ -2099,3 +2104,36 @@ missing until now. This item builds the management layer on top:
   feature that does not exist under the current numbering. It was deleted
   rather than left to mislead a future manual-check run. Item 41 is pure
   frontend and fully E2E-covered, so it needs no manual check.
+
+## Item 39 follow-up: theme toggle correctness fixes (M6)
+
+A fresh-context review of item 39's commit found one layout bug and two
+claim/implementation gaps. All fixes are frontend-only; no new dependencies.
+
+- **The title bar wrapped its own controls.** `.titlebar` is a fixed-height
+  (38 px) grid with `grid-template-columns: 1fr auto`, but `TitleBar`
+  renders three children (drag area, theme toggle, window controls) — the
+  controls landed on an implicit second row and overflowed the header on
+  every page. Fixed to `1fr auto auto`, and `tests/e2e/theme.spec.ts` now
+  pins that the Close button sits inside the title bar's box.
+- **System mode was unreachable after the first toggle.** mode-watcher has
+  no cycle export: `toggleMode` writes only "light"/"dark", so once a user
+  toggled there was no UI path back to the persisted "system" default
+  (`resetMode` is never called in `src/`), while the roadmap item's title
+  promises system themes. `ThemeModeToggle` now cycles light → dark →
+  system via `setMode`/`userPrefersMode` (the persisted preference;
+  `mode.current` is only the resolved light/dark and cannot distinguish
+  system), with a sun/moon/monitor icon per preference and a dynamic
+  accessible name ("Theme: Dark. Switch to System.") so the state is
+  announced to assistive tech.
+- **The persistence claim is now actually tested.** The old spec only
+  checked that the `dark` class flipped, while ROADMAP `[x]` and
+  MANUAL_CHECKS claimed persistence. The rewritten spec seeds
+  `mode-watcher-mode`, walks all three modes (asserting stored value, html
+  class and accessible name at each step) and reloads to prove the choice
+  survives. MANUAL_CHECKS' unexecutable "set the OS theme to system (if
+  supported) and toggle the app" step became concrete Windows steps.
+- **The scaffolded nav-user dropdown keeps its own toggle.** `nav-user.svelte`
+  (demo avatar, "Upgrade to Pro") still calls `toggleMode` from its
+  "Theme: Light/Dark" item. It is template leftover for the cleanup pass,
+  so it was left alone rather than half-migrated.
