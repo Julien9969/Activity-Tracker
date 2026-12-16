@@ -179,11 +179,6 @@ the command layer, verify the real registration here.
 → Expected: the second launch focuses the existing window (or exits) instead of
 starting a second collector; only one process writes to the database.
 
-### First-run onboarding (item 38)
-1. Delete the app's settings storage, launch.
-→ Expected: onboarding appears once, explains what is recorded and where;
-dismissing it does not show it again.
-
 ### Goal notifications (item 34)
 The trigger logic is unit-tested (nine tests in `core/collector.rs` plus
 three real-database tests in `database.rs`: the v10 migration, per-period
