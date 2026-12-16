@@ -602,8 +602,41 @@ but has no UI yet, so there is no in-app way to load synthetic data).
 missing icons fall back gracefully (no crash, no blank broken image loops).
 
 ### Non-Windows extraction (item 45)
-1. On Linux/macOS builds, verify icons are stored/copied by the fallback path.
-→ Expected: no crashes; icons appear where the platform supports it.
+The backend side is automated: the icon cache now lives in per-platform
+app-data (`%LOCALAPPDATA%\activity-tracker\icons` on Windows,
+`~/Library/Application Support/activity-tracker/icons` on macOS,
+`~/.local/share/activity-tracker/icons` on Linux), overridable with
+`ACTIVITY_ASSETS_DIR` (same trim/non-empty contract as `ACTIVITY_DB_PATH`).
+`cargo test` in `src-tauri` covers, on this Windows machine: the
+override/default contract, a graceful error when the cache directory is
+unusable (the old code panicked here), cache hits served before the
+directory is touched, extraction failure degrading to "no icon" with no
+DB write and no stray files, and the full Windows extraction chain on a
+shipped binary (real PNG, DB upsert, second call served from cache).
+
+What is **not** claimed: the macOS and Linux extraction code only
+compiles on those platforms and has not been run here, and `get_icons`
+still has no frontend consumer (session cards use lucide — see
+DECISIONS.md), so there is no in-app way to see icons. Verification is
+through each platform's own test suite:
+
+1. On macOS: run `cargo test` in `src-tauri`. The macOS-gated test
+   converts a bundle app's icon (`/System/Library/CoreServices/Finder.app`)
+   to PNG via `sips`.
+→ Expected: the test passes; if the Finder.app bundle is missing the test
+  reports a skip instead of failing. A missing `sips` fails the test —
+  it ships with every macOS, so that counts as a broken system, not a
+  skip.
+2. On Linux: run `cargo test` in `src-tauri`. The Linux-gated test runs
+   the whole desktop-entry + icon-theme lookup against a fixture tree
+   (injected directories, no real system state needed).
+→ Expected: it passes on any Linux machine. On a desktop distro with real
+  `.desktop` entries and icon themes you can additionally watch
+  `extract_icon_linux` find real icons in the logs (the executable-stem
+  fallback covers entries without an `Icon=`).
+3. Only after those runs may extraction be claimed working on that
+   platform; until then it is unverified.
+
 ### Theme toggle (item 39)
 The light → dark → system cycle, the state announcement and the persistence
 across reloads are E2E-tested (`tests/e2e/theme.spec.ts`); the visual
