@@ -2002,10 +2002,20 @@ missing until now. This item builds the management layer on top:
   lucide, placed between Weekly and Focus to group it with the views rather
   than the settings.
 - **Two-step delete confirmation.** Both category and rule deletions go
-  through the same pattern as settings: clicking Delete shows an inline
-  confirmation modal; only the Confirm button triggers the backend call. The
-  modal is plain markup (no Dialog component yet) to stay consistent with the
-  house pattern and avoid a new dependency.
+  through the same two-step pattern as settings: clicking Delete opens a
+  confirmation overlay; only the overlay's Delete button triggers the
+  backend call. The overlay is plain markup (no Dialog component yet) to
+  avoid a new dependency — a review of this item found it lacks the dialog
+  semantics (role/aria-modal/Escape) that the settings page never needed
+  because its confirmation is inline; roadmap item 42 adds them.
+- **The delete confirmation discloses the user-visible cascade.** A review
+  of this item found the modal warned only about rules and uncategorization
+  while `delete_category` (pre-existing backend, unchanged here) also
+  deletes category-scoped goals and their notification claims
+  (`database.rs:938-975`). The modal text now warns about goals too. The
+  cascade also clears `category_projects`/`category_tags` links, but those
+  tables have no UI or seed data (dormant commands only), so the modal does
+  not mention them.
 - **Preset color palette.** The UI offers the six seed colors from
   `database.rs:101-107` (Work blue, Meetings purple, Communication cyan,
   Learning amber, Personal green, Other gray) plus four extras (#e0245e,

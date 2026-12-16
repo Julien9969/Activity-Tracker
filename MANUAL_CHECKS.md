@@ -273,28 +273,18 @@ The state machine, the warning predicate and the page behaviour are tested
 automatically is the real path: real foreground-app tracking feeding
 `get_current_activity`, and how the page behaves across real minutes.
 
-**Prerequisite — make an app "distracting".** The app has no category or rule
-management UI yet (categories ship as storage + IPC in items 16–18), so this
-is a one-time storage-layer step. Quit the app first (DuckDB holds the file
-while it runs), then edit the database next to the executable (dev builds:
-`src-tauri/target/debug/activity_records.duckdb`) with the DuckDB CLI or any
-DuckDB tool:
+**Prerequisite — make an app "distracting".** Item 49 added the management
+UI, so this setup happens in the running app at `/categories` — no quitting,
+no database editing:
 
-```sql
--- Mark the seeded "Other" category as distracting.
-UPDATE categories SET productivity_level = 'distracting' WHERE name = 'Other';
--- Route one app you will test with (replace 'spotify' with a real app name
--- on this machine). Blank patterns match anything, so this is an app-only
--- rule; the id just has to be free.
-INSERT INTO categorization_rules
-  (id, priority, app_pattern, process_pattern, title_pattern, category_id)
-VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM categorization_rules),
-        1, 'spotify', '', '', 6);
-```
+1. In **Categories**, edit the seeded "Other" category (or create one) and
+   set its productivity level to **Distracting**.
+2. In **Rules**, create a rule whose app pattern is `spotify` (replace with
+   a real app name on this machine) routed to that category, then press
+   **Run Backfill** so already-recorded rows are re-categorized too.
 
-Restart the app and switch to that app once — the rule categorizes rows
-inserted *after* it is created, and a session row is written within one
-collector tick (~5 s).
+Switch to that app once — a session row is written within one collector tick
+(~5 s), and new rows are categorized on insert from then on.
 
 1. Open **Focus** from the sidebar and press **Start focus session**.
    → Expected: the card title becomes "Focus", the countdown starts at 25:00
