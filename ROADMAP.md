@@ -116,4 +116,4 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: version is set consistently and a CHANGELOG exists; running the installer is in `MANUAL_CHECKS.md` (never claim it works without it).
 - [ ] 47. Remove or disable any settings control that still does nothing
   - Accept: every control on the settings page is wired to persisted state or removed (audit + E2E); no fake toggles remain.
-- [ ] 48. cleanup database migration, only need to be able to migrate from database of commit 972ed6a832eaf3f1c3bef85abcfc8a3f63b3af6b
+- [x] 48. cleanup database migration, only need to be able to migrate from database of commit 972ed6a832eaf3f1c3bef85abcfc8a3f63b3af6b
