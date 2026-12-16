@@ -112,7 +112,7 @@ An item is marked `[x]` only when a test proves its acceptance criteria (usually
   - Accept: a performance test over a large synthetic database (temp DB) stays within a budget; idle CPU/memory measurement is in `MANUAL_CHECKS.md`.
 - [x] 45. Better icon storage, and icon extraction beyond Windows
   - Accept: icon cache storage is tested (temp DB); non-Windows extraction is in `MANUAL_CHECKS.md` and only claimed for tested platforms.
-- [ ] 46. Installer build that succeeds, with a version number and changelog
+- [x] 46. Installer build that succeeds, with a version number and changelog
   - Accept: version is set consistently and a CHANGELOG exists; running the installer is in `MANUAL_CHECKS.md` (never claim it works without it).
 - [ ] 47. Remove or disable any settings control that still does nothing
   - Accept: every control on the settings page is wired to persisted state or removed (audit + E2E); no fake toggles remain.
