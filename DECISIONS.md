@@ -2257,9 +2257,10 @@ exposed (a doubled error prefix and a silent autostart write).
   silently into `console.error`; a failed load left the placeholder
   defaults indistinguishable from the real document. The page now keeps
   one `settingsError` banner (`role="alert"`) tagged with the failing
-  domain ("settings" vs "autostart") so a success in one half never
-  hides the other half's error, with a "Try again" button that re-runs
-  both loads. The save rollback and the autostart rollback contracts
+  domain ("settings" vs "autostart"); it is a single slot, so when both
+  halves fail the latest failure is the one shown, and clearing is
+  domain-scoped so a success in one half never erases the other half's
+  error. A "Try again" button re-runs both loads. The save rollback and the autostart rollback contracts
   are unchanged. One latent bug fixed along the way: when the autostart
   status read failed, the write effect treated the placeholder `false`
   as "differs from the known state" and would fire
