@@ -61,12 +61,11 @@ Behaviour that cannot be automated (real window tracking, audio-session detectio
 
 - **Dashboard with real numbers** — today's total, active vs idle split, top apps and categories, each compared with the previous period of the same length; every figure comes from a tested query over the real store (temp-DB tests + E2E rendering).
 - **Timeline from recorded activity** — sessions render from backend queries with zoom, filters and per-session details; the fake placeholder data is gone.
-- **Real-data calendar** — per-day totals come from a tested query and hovering a day shows its total.
 - **Date range picker** — day, week, month, year and custom ranges drive every page; the range computation is unit-tested, including month/year boundaries.
 - **Trends** — hours of day, days of week, longest focus blocks and app-switching frequency, each a tested aggregation with rendered pages.
 - **Per-app and per-category detail pages** — breakdowns from tested queries on dedicated routes.
 - **Search across apps and window titles** — a parameterized query that matches case-insensitively and nothing else; SQL-injection attempts are covered by tests.
-- **Weekly report, exportable** — a Monday-first week page with CSV and JSON export; the exported files match the report data (test).
+- **Weekly report, exportable** — a Monday-first week page with per-day bars and CSV and JSON export; the exported files match the report data (test).
 - **Donut chart with a meaningful center label** — the center shows tracked time, and per-app colors are stable across renders (unit-tested assignment).
 
 ## Features (M5 — Goals and focus)
@@ -77,6 +76,18 @@ Behaviour that cannot be automated (real window tracking, audio-session detectio
 - **Break reminders** — one tracked session (same app and state, gaps ≤ 15 s) reaching 60 continuous minutes triggers a "Time for a break" toast, at most once per run; threshold and scheduling logic unit-tested, delivery in MANUAL_CHECKS.md.
 - **Focus sessions (Pomodoro)** — a 25/5/15 timer with a long break every fourth session and a distracting-app warning banner driven by the category productivity level; the state machine is a tested pure fold (17 unit tests + E2E with mocked IPC).
 - **Daily summary with quiet hours** — a morning-recap toast for yesterday's recorded total, at most once per day via a persistent claim; quiet hours (local 22:00–07:00, wrapping midnight) defer every proactive notification without consuming it, so nothing is ever lost (window logic unit-tested including an every-minute sweep, delivery in MANUAL_CHECKS.md).
+
+## Features (M6 — Desktop polish)
+
+- **Themes** — light, dark and system modes behind a title-bar toggle that persists and applies immediately (E2E-tested; the visual appearance of every theme is in MANUAL_CHECKS.md).
+- **Tray status** — the tray tooltip and menu report today's total and the tracking state, produced by a tested function (tray rendering itself is in MANUAL_CHECKS.md).
+- **Accessibility** — interactive elements are reachable and labelled, keyboard navigation is E2E-checked and dialogs manage focus (the contrast and visual audit is in MANUAL_CHECKS.md).
+- **Empty, loading and error states** — every route renders defined states instead of a blank or stale view, E2E-tested per route with mocked empty and failing responses.
+- **Performance guard** — a budgeted performance test runs the page queries over a 150k-row synthetic database (temp DB); idle CPU/memory measurement is in MANUAL_CHECKS.md.
+- **App-data icon cache** — app icons are extracted once into the app-data directory without panicking on bad input (tested end to end on Windows; macOS and Linux extraction is a manual check only).
+- **Installers and versioning** — 0.1.0 is consistent across `package.json`, `tauri.conf.json` and `Cargo.toml`; the NSIS and MSI installers build with `npx tauri build` (running an installer is a pending manual check), and CHANGELOG.md records the history.
+- **Legacy migration proven** — the schema migrates a database from commit 972ed6a in place without data loss, proven by a faithful fixture test.
+- **No dead UI** — every settings control is wired to persisted state or removed, and the template's fake sidebar data and scaffold routes are gone (audited + E2E).
 
 ## Development
 

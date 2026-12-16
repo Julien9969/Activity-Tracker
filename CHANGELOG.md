@@ -63,7 +63,7 @@ autostart, visual appearance — is covered by the manual checks in
 
 - Dashboard with today's total, active vs idle, top apps and categories,
   and comparison with the previous period; timeline with zoom, filters and
-  details; calendar built from real data with per-day totals.
+  details.
 - Date-range picker (day, week, month, year, custom); trends for hours of
   day, days of week, longest focus blocks and app-switch frequency.
 - Per-app and per-category detail pages; search across apps and window
@@ -94,6 +94,9 @@ autostart, visual appearance — is covered by the manual checks in
 
 ### Removed — M6. Desktop polish
 
+- The dashboard's month calendar with per-day totals (item 41), removed as
+  a duplicate of the sidebar's date-range picker; per-day totals remain in
+  the weekly report and the per-app and per-category day charts.
 - Dead template scaffolding from the settings page and sidebar: the
   non-functional "Daily Goals & Limits" card (static inputs and a
   handler-less "Create New Goal" button — goals are managed by the backend
