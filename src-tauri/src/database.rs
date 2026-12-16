@@ -6416,16 +6416,20 @@ mod tests {
         assert_eq!(rows, 2);
     }
 
-    #[test]
-    fn year_scale_aggregation_stays_fast() {
-        let (_dir, db) = test_db();
-
-        // A year of 5-second samples across 50 apps: 150k rows, inserted in a
-        // single bulk statement (row-by-row inserts would measure the wrong
-        // thing — this test is about aggregation speed). The bulk insert
-        // carries explicit ids (the generate_series counter) so the fixture
-        // keeps the post-v6 invariant every live row has an id — otherwise
-        // 150k NULL-id rows would outlive the migration that backfilled them.
+    /// Seeds the shared "year scale" performance fixture: 5-second samples
+    /// every 210 seconds across ~365 days from 2025-01-01 over 50 apps —
+    /// 150k rows, of which the `i % 4 = 0` quarter is flagged idle (never
+    /// audio) and the `i % 4 = 2` quarter is flagged active-with-audio, so
+    /// the tracked predicate `(is_idle = 0 OR is_audio_playing = 1)`
+    /// keeps 75% of rows. Inserted in a single bulk statement: row-by-row
+    /// inserts through `insert_entries` would measure the collector's write
+    /// path instead of the read queries. The bulk insert carries explicit
+    /// ids (the generate_series counter) so the fixture keeps the post-v6
+    /// invariant every live row has an id — otherwise 150k NULL-id rows
+    /// would outlive the migration that backfilled them. Returns how long
+    /// the seed took; the aggregation test asserts it against its own
+    /// insert budget.
+    fn seed_year_scale_rows(db: &Database) -> std::time::Duration {
         let insert_start = std::time::Instant::now();
         db.conn
             .execute(
@@ -6444,7 +6448,36 @@ mod tests {
                 params![],
             )
             .expect("bulk insert");
-        let insert_elapsed = insert_start.elapsed();
+        insert_start.elapsed()
+    }
+
+    /// Runs one query and asserts it stayed inside `budget`. These are
+    /// regression guards, not benchmarks: on the 150k-row fixture every
+    /// page query finishes in well under a second (observed 11–151 ms
+    /// across runs on different machines), while the budgets are 2–5 s —
+    /// more than an order of magnitude of headroom, so only a pathological
+    /// plan (a missed index, an accidental O(n²) rewrite) can cross them
+    /// and slow machines or a busy CI box never produce flaky failures.
+    fn timed<T>(name: &str, budget: std::time::Duration, f: impl FnOnce() -> T) -> T {
+        let start = std::time::Instant::now();
+        let out = f();
+        let elapsed = start.elapsed();
+        eprintln!("[perf] {name}: {elapsed:?} on 150k rows");
+        assert!(
+            elapsed < budget,
+            "{name} took {elapsed:?} on the 150k-row fixture (budget {budget:?})"
+        );
+        out
+    }
+
+    #[test]
+    fn year_scale_aggregation_stays_fast() {
+        let (_dir, db) = test_db();
+
+        // A year of 5-second samples across 50 apps: 150k rows (see the
+        // helper's doc for the fixture layout). This test is about
+        // aggregation speed, so the seed budget is deliberately loose.
+        let insert_elapsed = seed_year_scale_rows(&db);
 
         // Whole-year aggregation grouped by app.
         let agg_start = std::time::Instant::now();
@@ -6475,6 +6508,96 @@ mod tests {
             insert_elapsed < std::time::Duration::from_secs(60),
             "bulk insert of 150k rows took {insert_elapsed:?}"
         );
+    }
+
+    /// Roadmap item 44: every page query the UI issues at scale, timed on
+    /// the 150k-row fixture. `year_scale_aggregation_stays_fast` already
+    /// guards the grouped aggregation; this guards the rest — dashboard
+    /// summary, timeline, trends, weekly report, search and one app's
+    /// sessions. Each window is derived from the fixture's fixed anchor
+    /// (2025-01-01T00:00:00Z), so nothing depends on "now". Alongside the
+    /// budgets, exact result counts pin the fixture's arithmetic: a query
+    /// that silently stops matching rows fails even while staying fast.
+    #[test]
+    fn page_queries_on_a_large_database_stay_fast() {
+        let (_dir, db) = test_db();
+        seed_year_scale_rows(&db);
+
+        let anchor_ms = ts("2025-01-01T00:00:00Z").timestamp_millis();
+        let day_ms: i64 = 86_400_000;
+        let year_end_ms = anchor_ms + 365 * day_ms;
+
+        // Dashboard: the heaviest page query — a full-year summary runs two
+        // `time_split` scans (current and previous period) plus the grouped
+        // app and category breakdowns — so it gets the loosest budget.
+        let summary = timed(
+            "get_dashboard_summary",
+            std::time::Duration::from_secs(5),
+            || db.get_dashboard_summary(anchor_ms, year_end_ms).unwrap(),
+        );
+        assert!(summary.total_ms > 0);
+        assert!(summary.active_ms > 0);
+        assert!(summary.idle_ms > 0);
+        assert_eq!(summary.top_apps.len(), 50, "every app must appear");
+
+        // Timeline: one day holds the first 411 samples (86,400 / 210
+        // truncated); the last one still ends inside the window.
+        let timeline = timed(
+            "get_timeline_sessions",
+            std::time::Duration::from_secs(2),
+            || {
+                db.get_timeline_sessions(anchor_ms, anchor_ms + day_ms)
+                    .unwrap()
+            },
+        );
+        assert_eq!(timeline.len(), 411);
+
+        // Trends: 30 days = the first 12,342 samples, of which the 3,085
+        // idle-without-audio rows drop out (9,257 tracked).
+        let trends = timed(
+            "get_trends_sessions",
+            std::time::Duration::from_secs(2),
+            || {
+                db.get_trends_sessions(anchor_ms, anchor_ms + 30 * day_ms)
+                    .unwrap()
+            },
+        );
+        assert_eq!(trends.len(), 9_257);
+
+        // Weekly report: seven day buckets from the anchor.
+        let day_starts: Vec<i64> = (0..7).map(|d| anchor_ms + d * day_ms).collect();
+        let weekly = timed(
+            "get_weekly_report",
+            std::time::Duration::from_secs(2),
+            || {
+                db.get_weekly_report(&day_starts, anchor_ms + 7 * day_ms)
+                    .unwrap()
+            },
+        );
+        assert_eq!(weekly.days.len(), 7);
+        assert!(weekly.total_ms > 0);
+        assert!(weekly.active_ms > 0);
+        assert!(weekly.idle_ms > 0);
+
+        // Search: "App12" matches exactly one app name, which contributes
+        // 2,250 tracked rows (3,000 total, minus the 750 idle i % 4 = 0
+        // ones), so the LIMIT pins at 500.
+        let found = timed("search_activity", std::time::Duration::from_secs(2), || {
+            db.search_activity("App12", 500).unwrap()
+        });
+        assert_eq!(found.len(), 500);
+
+        // App detail: "App7" starts 247 times in the first 30 days and is
+        // never idle (7 mod 4 = 3, so its rows alternate 3/1 mod 4).
+        let app_sessions = timed(
+            "get_app_sessions",
+            std::time::Duration::from_secs(2),
+            || {
+                db.get_app_sessions("App7", anchor_ms, anchor_ms + 30 * day_ms)
+                    .unwrap()
+            },
+        );
+        assert_eq!(app_sessions.len(), 247);
     }
 
     #[test]
