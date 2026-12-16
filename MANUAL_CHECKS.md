@@ -377,9 +377,49 @@ reappears in `daily_summaries`.
    - `Daily summary for day start <ms> already claimed` (debug level) → the
      claim worked and the absence of a toast is correct.
 
-### Installer (item 46)
-1. Build the installer (`npm run tauri build`), run it on a clean machine/VM.
-→ Expected: install, first run, autostart registration and uninstall all behave.
+### Installer runs (item 46)
+The installers were built on 2026-12-16 from version 0.1.0 with
+`npx tauri build`: `src-tauri/target/release/bundle/nsis/activity-tracker_0.1.0_x64-setup.exe`
+(NSIS) and `src-tauri/target/release/bundle/msi/activity-tracker_0.1.0_x64_en-US.msi`
+(WiX). **Only after the runs below have been performed may the installer be
+claimed working** — a successful build proves the toolchain ran, not that the
+installer installs or the app runs on a real machine. Prefer a clean machine
+or VM; on this machine note that the installed app writes its database next
+to its exe and registers autostart only if the toggle is enabled.
+
+1. **NSIS install run.** Run the setup exe, accept the prompts, then launch
+   the app from its shortcut.
+→ Expected: files land in the chosen install directory; the app starts with
+window and tray icon; recording works (rows accumulate on the dashboard and
+timeline); the app survives a restart.
+2. **Autostart registration on the installed app.** Enable "Launch at
+   startup" in its settings, then reboot or sign out/in; check Task
+   Manager → Startup apps.
+→ Expected: registered exactly when the toggle says so (same expectation
+as the dev-build autostart check above). Disable it and confirm the
+registration is removed.
+3. **Notifications from a packaged build.** Trigger a goal-reached toast
+   (item 34's steps above) with the installed app.
+→ Expected: the toast appears — a packaged build has a real AUMID, so the
+dev-build quirk that can swallow toasts does not apply. If none appears,
+check Focus assist settings and the log at
+`<install dir>/logs/activity-watch.log.<date>`.
+4. **Uninstall.** Uninstall via Settings → Apps (or the uninstaller in the
+   install directory).
+→ Expected: the app's files and shortcuts are gone and no process remains
+in Task Manager. Record what happens to the database file in the install
+directory (deleted with the app, or kept for the user) — either behaviour
+is acceptable, but write down what you observed here.
+5. **MSI run.** Repeat steps 1, 3 and 4 with the `.msi` (double-click or
+   `msiexec /i <file>`; uninstall via `msiexec /x <file>` or Settings →
+   Apps).
+→ Expected: the same behaviour as the NSIS run. A machine-wide MSI install
+(Program Files) may leave the app unable to write its database next to the
+exe for a non-elevated user — if recording then fails, note it here, or set
+`ACTIVITY_DB_PATH` to a writable location for the run (the same opt-in
+override as the dev build).
+6. Record each run's result here (date, machine, what worked, what did
+   not). Until this is done, never state or imply that the installer works.
 
 ## Frontend / visuals
 

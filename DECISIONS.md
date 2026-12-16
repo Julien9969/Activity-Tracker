@@ -2402,6 +2402,44 @@ exposed (a doubled error prefix and a silent autostart write).
   database left at an intermediate version by a dev build keeps working
   under the retained chain — a squash would strand it above the new
   current version, where the merged migration never runs. The 11-step
-  chain is the honest history of the schema; the
-  only path the roadmap requires — 972ed6a → current — is tested end to
-  end.
+  chain is the honest history of the schema; the only path the roadmap
+  requires — 972ed6a → current — is tested end to end.
+
+## Item 46: Installer build, version pinning and changelog (M6)
+
+- **npm packages pinned to the Rust crate versions.** `npx tauri build`
+  refuses to bundle when `@tauri-apps/*` npm packages and their crates sit
+  on different minor versions. The crates had been built and tested at
+  tauri 2.10.2 / tauri-plugin-dialog 2.7.3, while the floating `^2` ranges
+  in `package.json` had drifted to api 2.13.0 / plugin-dialog 2.9.0 — so
+  the installers that were in `src-tauri/target/release/bundle/` (dated
+  2026-05-30) could no longer be reproduced: the first fresh
+  `npx tauri build` failed on exactly this version mismatch. Rather than
+  bump the crates (full recompile plus re-test of the whole Rust stack for
+  a packaging concern), npm was aligned downward: `@tauri-apps/api` →
+  `2.10.1` and `@tauri-apps/plugin-dialog` → `2.7.3`, both exact-pinned so
+  they can no longer silently drift again. The remaining `@tauri-apps/*`
+  packages (`plugin-autostart ^2.5.1`, `plugin-opener ^2`, `cli ^2`) still
+  float; they currently resolve benignly, but the same drift class could
+  recur through them. The frontend only uses stable APIs (`invoke`,
+  `listen`, `getCurrentWindow`, `save`, mocks); svelte-check, tsc and the
+  147 unit tests were re-run green after the pin.
+- **A nested second copy of `@tauri-apps/api` under plugin-dialog.**
+  `plugin-dialog@2.7.3` declares `@tauri-apps/api ^2.11.0`, which the root
+  pin 2.10.1 does not satisfy, so npm installed 2.13.0 nested under
+  `node_modules/@tauri-apps/plugin-dialog/`. Left as-is: the api package
+  is a thin wrapper over `window.__TAURI_INTERNALS__` (no duplicated
+  runtime state), the CLI's version-consistency check looks at the top
+  level and passed, and all gates were green. The bundle ships two copies
+  of the wrapper; a future CLI that scans nested copies would surface this
+  again.
+- **Installer build.** `npx tauri build` succeeded on 2026-12-16: the
+  release build took 2m43s (the cached `libduckdb-sys` artifacts
+  revalidated without a C++ recompile), producing the NSIS (9.7 MB) and
+  MSI (22.2 MB) bundles under `src-tauri/target/release/bundle/`. Building
+  is not running: the installers remain unclaimed until
+  `MANUAL_CHECKS.md` → "Installer runs (item 46)" has been performed by a
+  human.
+- **CHANGELOG.md created** (Keep a Changelog 1.1.0). Honest framing: the
+  project is unreleased; features are grouped by ROADMAP milestone, not by
+  release date, and nothing that requires a manual check is claimed.
