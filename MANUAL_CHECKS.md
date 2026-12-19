@@ -7,6 +7,24 @@ claimed as working.
 
 Format: what to check → steps → expected result.
 
+## macOS platform checks
+
+### Active window and idle detection
+1. Run `npm run tauri dev`; grant Screen Recording access if macOS requests it.
+2. Switch between several apps, then inspect the recorded app names and window
+   titles.
+3. Leave the machine idle past the configured threshold and inspect the
+   recorded state.
+→ Expected: the active app/window is recorded and idle time is marked idle.
+
+### Fullscreen detection
+1. Enable "Audio and Fullscreen Count as Active" in Settings.
+2. Leave a fullscreen app in the foreground past the idle threshold.
+→ Expected: the fullscreen window keeps the activity from being marked idle.
+
+Per-app audio detection is not currently supported on macOS, so audio-only
+playback does not rescue an idle sample.
+
 ## Tracking core (Windows)
 
 ### Real window tracking

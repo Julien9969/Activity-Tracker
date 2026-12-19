@@ -1,89 +1,134 @@
 //! Fullscreen detection for the active window (roadmap item 8).
-//!
-//! `active-win-pos-rs` reports the focused window's handle as the Debug
-//! formatting of an `HWND` in `window_id` — a lowercase, unpadded hex
-//! address (e.g. `HWND(0x7ff6e3a0b2c0)`); uppercase or zero-padded
-//! variants are accepted too, since parsing goes through `from_str_radix`.
-//! We parse that handle back and compare the window rectangle against the
-//! monitor it sits on: a window that exactly covers its monitor counts as
-//! fullscreen — exclusive fullscreen (games) and borderless-fullscreen
-//! video both qualify, while a maximized window does not, because it
-//! leaves the taskbar area uncovered.
-//!
-//! Known limitation: for UWP apps active-win-pos-rs keeps the
-//! `ApplicationFrameHost.exe` handle in `window_id` even though it
-//! swaps in the real app's name and path, so a fullscreen UWP video is
-//! measured against the frame host's rectangle and usually does not
-//! qualify. The audio signal still rescues such playback, and the
-//! failure degrades safely.
-//!
-//! The OS-level calls stay outside the test seam, exactly like the idle
-//! and audio calls: the pure handle parsing is unit-tested, and any
-//! failure degrades to "not fullscreen" for one tick rather than failing
-//! the sample.
+#[cfg(target_os = "windows")]
+mod windows {
+    use active_win_pos_rs::ActiveWindow;
+    use tracing::debug;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-use tracing::debug;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-/// Parses the HWND address out of active-win-pos-rs' `window_id` — the
-/// Debug formatting of an `HWND` via a raw pointer: lowercase and
-/// unpadded (`HWND(0x7ff6e3a0b2c0)`), the shape this crate actually
-/// emits. Returns `None` for anything that is not that shape (including
-/// a changed upstream format), so callers degrade to "not fullscreen"
-/// instead of failing the tick.
-pub(crate) fn parse_window_hwnd(window_id: &str) -> Option<isize> {
-    let inner = window_id
-        .strip_prefix("HWND(")?
-        .strip_suffix(')')?
-        .strip_prefix("0x")?;
-    let address = usize::from_str_radix(inner, 16).ok()?;
-    Some(address as isize)
-}
-
-/// True when the window with this handle exactly covers the monitor it
-/// sits on (exclusive fullscreen, borderless-fullscreen video).
-fn is_fullscreen_handle(hwnd: isize) -> bool {
-    unsafe {
-        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-        let mut window_rect = RECT::default();
-        if GetWindowRect(hwnd, &mut window_rect).is_err() {
-            return false;
-        }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return false;
-        }
-        window_rect == info.rcMonitor
+    /// Parses the HWND address out of active-win-pos-rs' `window_id` debug
+    /// representation. Invalid or changed formats fail closed.
+    pub(crate) fn parse_window_hwnd(window_id: &str) -> Option<isize> {
+        let inner = window_id
+            .strip_prefix("HWND(")?
+            .strip_suffix(')')?
+            .strip_prefix("0x")?;
+        let address = usize::from_str_radix(inner, 16).ok()?;
+        Some(address as isize)
     }
-}
 
-/// True when the window identified by active-win-pos-rs' `window_id`
-/// currently covers its monitor exactly. Never fails the tick: an
-/// unparseable handle or an unreadable window rectangle degrades to
-/// `false` (the audio signal still applies).
-pub fn is_active_window_fullscreen(window_id: &str) -> bool {
-    match parse_window_hwnd(window_id) {
-        Some(hwnd) => is_fullscreen_handle(hwnd),
-        None => {
-            debug!(
-                "Could not parse a window handle from window_id {window_id:?}; assuming not fullscreen"
-            );
-            false
+    fn is_fullscreen_handle(hwnd: isize) -> bool {
+        unsafe {
+            let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+            let mut window_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut window_rect).is_err() {
+                return false;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT::default(),
+                rcWork: RECT::default(),
+                dwFlags: 0,
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return false;
+            }
+            window_rect == info.rcMonitor
+        }
+    }
+
+    pub fn is_active_window_fullscreen(window: &ActiveWindow) -> bool {
+        match parse_window_hwnd(&window.window_id) {
+            Some(hwnd) => is_fullscreen_handle(hwnd),
+            None => {
+                debug!(
+                    "Could not parse a window handle from window_id {:?}; assuming not fullscreen",
+                    window.window_id
+                );
+                false
+            }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(target_os = "windows")]
+pub use windows::is_active_window_fullscreen;
+
+#[cfg(target_os = "windows")]
+pub(crate) use windows::parse_window_hwnd;
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use active_win_pos_rs::{ActiveWindow, WindowPosition};
+    use core_graphics::display::{CGDirectDisplayID, CGDisplayBounds, CGGetActiveDisplayList};
+    use core_graphics::geometry::CGRect;
+    use std::ptr;
+    use tracing::warn;
+
+    const BOUNDS_TOLERANCE: f64 = 1.0;
+
+    fn matches_bounds(position: &WindowPosition, bounds: CGRect) -> bool {
+        (position.x - bounds.origin.x).abs() <= BOUNDS_TOLERANCE
+            && (position.y - bounds.origin.y).abs() <= BOUNDS_TOLERANCE
+            && (position.width - bounds.size.width).abs() <= BOUNDS_TOLERANCE
+            && (position.height - bounds.size.height).abs() <= BOUNDS_TOLERANCE
+    }
+
+    fn matches_display(window: &ActiveWindow, display: CGDirectDisplayID) -> bool {
+        matches_bounds(&window.position, unsafe { CGDisplayBounds(display) })
+    }
+
+    pub fn is_active_window_fullscreen(window: &ActiveWindow) -> bool {
+        let mut count = 0;
+        let result = unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) };
+        if result != 0 || count == 0 {
+            warn!("Could not enumerate macOS displays for fullscreen detection: {result}");
+            return false;
+        }
+
+        let capacity = count;
+        let mut displays = vec![0; capacity as usize];
+        let result = unsafe { CGGetActiveDisplayList(capacity, displays.as_mut_ptr(), &mut count) };
+        if result != 0 {
+            warn!("Could not read macOS displays for fullscreen detection: {result}");
+            return false;
+        }
+        displays.truncate(count as usize);
+
+        displays
+            .into_iter()
+            .any(|display| matches_display(window, display))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::matches_bounds;
+        use active_win_pos_rs::WindowPosition;
+        use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+
+        #[test]
+        fn only_a_window_matching_the_entire_display_is_fullscreen() {
+            let display = CGRect::new(&CGPoint::new(0.0, 0.0), &CGSize::new(1440.0, 900.0));
+            assert!(matches_bounds(
+                &WindowPosition::new(0.0, 0.0, 1440.0, 900.0),
+                display
+            ));
+            assert!(!matches_bounds(
+                &WindowPosition::new(0.0, 0.0, 1440.0, 860.0),
+                display
+            ));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::is_active_window_fullscreen;
+
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::parse_window_hwnd;
 
