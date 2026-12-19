@@ -1604,18 +1604,19 @@ mod tests {
 
     #[test]
     fn excluded_apps_match_case_insensitively_in_any_spelling() {
-        // sample_env("Spotify") has app_name "Spotify", stem "Spotify"
-        // and file name "Spotify.exe": all three spellings match, in
-        // either case.
+        // Use a single filename so `Path` parses it the same way on Windows
+        // and Unix: app name, stem, and file name all match as intended.
+        let mut spotify = sample_env("Spotify");
+        spotify.process_path = PathBuf::from("Spotify.exe");
         assert!(is_excluded(
-            &sample_env("Spotify"),
+            &spotify,
             &Settings {
                 excluded_apps: vec!["SPOTIFY.EXE".to_string()],
                 ..Default::default()
             }
         ));
         assert!(is_excluded(
-            &sample_env("Spotify"),
+            &spotify,
             &Settings {
                 excluded_apps: vec!["spotify".to_string()],
                 ..Default::default()

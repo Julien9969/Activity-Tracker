@@ -38,9 +38,11 @@ without asking, with the reason.
   database test at risk. Known limitations, accepted: the `-FI` flag is
   MSVC-only and the config path is machine-specific, and cargo only discovers
   `.cargo/config.toml` from the working directory upwards (the verify chain
-  runs cargo inside `src-tauri`, so it applies there). Non-Windows builds and
-  checkouts moved elsewhere must adjust or remove it — deferred to roadmap
-  item 45, which is the first item that needs to build off-Windows.
+  runs cargo inside `src-tauri`, so it applies there). The desktop CI workflow
+  supplies the runner-specific shim path on Windows and clears this Windows-only
+  flag on macOS. Non-Windows local builds and checkouts moved elsewhere must
+  adjust or remove it — deferred to roadmap item 45, which is the first item
+  that needs to build off-Windows.
 
 ## Database and testing
 
