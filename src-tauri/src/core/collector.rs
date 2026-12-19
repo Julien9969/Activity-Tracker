@@ -149,7 +149,7 @@ fn sample_environment(idle_threshold_secs: u64) -> Option<Sample> {
     // Fullscreen detection reuses the very window this sample just read —
     // no second foreground-window call, so there is no window-switch race
     // between the two observations.
-    let is_fullscreen = is_active_window_fullscreen(&window_infos.window_id);
+    let is_fullscreen = is_active_window_fullscreen(&window_infos);
     let audio_playing_apps = get_audio_playing_apps();
 
     let is_audio_playing = audio_playing_apps.contains(

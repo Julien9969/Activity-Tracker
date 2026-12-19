@@ -1,6 +1,6 @@
 # Activity Tracker
 
-Privacy-first desktop activity tracking for Windows: a SvelteKit UI over a Tauri (Rust) backend with a local DuckDB store. Everything stays on your machine — the app makes no connections outside it, and there is no cloud sync, telemetry, screenshots, keystroke logging, or media recording.
+Privacy-first desktop activity tracking for Windows and macOS: a SvelteKit UI over a Tauri (Rust) backend with a local DuckDB store. Everything stays on your machine — the app makes no connections outside it, and there is no cloud sync, telemetry, screenshots, keystroke logging, or media recording.
 
 <p align="center">
 	<img alt="Tauri" src="https://img.shields.io/badge/Tauri-2.x-000000?logo=tauri&logoColor=white" />
@@ -33,7 +33,7 @@ Privacy-first desktop activity tracking for Windows: a SvelteKit UI over a Tauri
 - **No phantom time** — sleep, hibernate, screen lock and shutdown gaps are detected by a tested pure function; midnight, time-zone and DST crossings split sessions correctly.
 - **Robust collector** — single-instance app; a failing insert or settings read skips the tick with a local log entry instead of killing the loop.
 - **Persisted settings, wired end to end** — active-window tracking on/off, configurable idle timeout (1–60 minutes, default 5, applied live without a restart), excluded applications; the settings page reads and writes them through the real backend path.
-- **Optional media rescue** — with "Audio and Fullscreen Count as Active" on (default off), audio playback or a truly fullscreen window keeps time active while you watch or listen (videos, calls).
+- **Optional media rescue** — with "Audio and Fullscreen Count as Active" on (default off), audio playback or a truly fullscreen window keeps time active while you watch or listen (videos, calls). Per-app audio detection is currently Windows-only; macOS fullscreen detection is supported.
 
 Behaviour that cannot be automated (real window tracking, audio-session detection, sleep/lock, tray, autostart, visual appearance) is documented with concrete test steps in [MANUAL_CHECKS.md](MANUAL_CHECKS.md) and is never claimed as verified without it.
 
@@ -108,6 +108,15 @@ npm run tauri dev
 npm run build
 npm run tauri build
 ```
+
+GitHub Actions builds Windows and macOS installers on pushes and pull requests in `.github/workflows/desktop-ci.yml`. Push a version tag to create a GitHub Release with the Windows MSI/NSIS installers and macOS DMG:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+These release packages are currently unsigned and macOS builds are not notarized.
 
 ## Checks and Tests
 

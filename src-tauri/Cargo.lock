@@ -23,6 +23,7 @@ dependencies = [
  "active-win-pos-rs",
  "blake3",
  "chrono",
+ "core-graphics 0.23.2",
  "duckdb",
  "env_logger",
  "log",
