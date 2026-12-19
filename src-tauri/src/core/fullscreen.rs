@@ -58,7 +58,7 @@ mod windows {
 #[cfg(target_os = "windows")]
 pub use windows::is_active_window_fullscreen;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 pub(crate) use windows::parse_window_hwnd;
 
 #[cfg(target_os = "macos")]
